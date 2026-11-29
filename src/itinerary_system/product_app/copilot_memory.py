@@ -488,9 +488,14 @@ def guard_contextual_output(context: Any, interpretation: CopilotInterpretationV
         for row in context.capabilities.get("executable_combinations", ())
     ):
         reasons.append("This complete combination is not enabled for evaluated preview on the current accepted plan.")
+    moves = {
+        intent.target_stop_id: intent.destination_day
+        for intent in interpretation.intents
+        if intent.type == "move_day" and intent.target_stop_id and intent.destination_day is not None
+    }
     for intent in interpretation.intents:
         if intent.type in TYPED_CHAT_OPERATIONS:
-            reason = typed_blocking_reason(context, intent)
+            reason = typed_blocking_reason(context, intent, moves)
             if reason:
                 reasons.append(reason)
         elif intent.type in _CAPABILITY_TYPES:

@@ -35,6 +35,9 @@ MAX_FILE_BYTES = 1024 * 1024
 # An oversized result remains recoverable in the journal if transcript append fails.
 DISPATCH_HEADROOM_BYTES = 128 * 1024
 MAX_FILES = 128
+# At capacity, the least recently updated conversation gives way to a new one,
+# but only once it has been idle this long (matches the session store).
+EVICTION_IDLE = timedelta(hours=1)
 CLEANUP_INTERVAL_SECONDS = 60 * 60
 
 _CONVERSATION_ID = re.compile(r"conversation_[0-9a-f]{32}\Z")
@@ -140,7 +143,7 @@ class ConversationRepository:
                 else:
                     conversation_id = self._new_id_locked()
 
-                self._require_capacity_locked()
+                self._require_capacity_locked(now)
                 created_at = self._format_timestamp(now)
                 conversation = ConversationV1(
                     conversation_id=conversation_id,
@@ -312,9 +315,23 @@ class ConversationRepository:
             self._files.fsync_directory()
         return len(expired)
 
-    def _require_capacity_locked(self) -> None:
-        if len(self._conversation_paths_locked()) >= MAX_FILES:
-            raise ConversationError("conversation_capacity_reached")
+    def _require_capacity_locked(self, now: datetime | None = None) -> None:
+        paths = self._conversation_paths_locked()
+        if len(paths) < MAX_FILES:
+            return
+        if now is not None:
+            idle = []
+            for path in paths:
+                conversation = self._load(path, expected_id=path.stem)
+                updated = self._parse_timestamp(conversation.updated_at)
+                if now - updated >= EVICTION_IDLE:
+                    idle.append((updated, path))
+            if idle:
+                _, path = min(idle)
+                self._files.delete(path)
+                self._files.delete(self._dispatch_path(path.stem))
+                return
+        raise ConversationError("conversation_capacity_reached")
 
     def _new_id_locked(self) -> str:
         for _ in range(8):

@@ -2792,21 +2792,35 @@ function normalizePreviewGeography(value, proposal, routeValidation, draft) {
       order.push(operation.target);
     }
   }
+  // A cross-day move takes the stop off its accepted day; an order row may then place it on the new day.
+  const arrivals = new Map();
   for (const operation of draft) {
-    if (operation.type !== "set_stop_order") continue;
+    if (operation.type !== "move_day") continue;
+    const order = [...acceptedByDay.values()].find((ids) => ids.includes(operation.target));
+    if (!order || !acceptedByDay.has(operation.parameters.day)) return null;
+    order.splice(order.indexOf(operation.target), 1);
+    arrivals.set(operation.target, operation.parameters.day);
+  }
+  const orders = draft.filter((operation) => operation.type === "set_stop_order")
+    .sort((left, right) => left.parameters.sequence_index - right.parameters.sequence_index);
+  for (const operation of orders) {
     const order = acceptedByDay.get(operation.parameters.day);
     const current = order?.indexOf(operation.target) ?? -1;
-    if (!order || current < 0 || operation.parameters.sequence_index >= order.length) return null;
-    order.splice(current, 1);
+    if (!order || (current < 0 && arrivals.get(operation.target) !== operation.parameters.day)) return null;
+    if (current >= 0) order.splice(current, 1);
+    arrivals.delete(operation.target);
+    if (operation.parameters.sequence_index > order.length) return null;
     order.splice(operation.parameters.sequence_index, 0, operation.target);
     reorderedDays.add(operation.parameters.day);
   }
   for (const day of reorderedDays) {
     const expectedOrder = acceptedByDay.get(day);
+    // A moved stop without its own order row goes wherever the solver placed it.
     const actualOrder = value.stops.features
       .filter((feature) => feature.properties.day === day)
       .sort((left, right) => left.properties.sequence_index - right.properties.sequence_index)
-      .map((feature) => feature.properties.stop_id);
+      .map((feature) => feature.properties.stop_id)
+      .filter((id) => arrivals.get(id) !== day);
     if (!exactStringArray(actualOrder, expectedOrder)) return null;
   }
   return value;
@@ -3089,7 +3103,10 @@ async function normalizeCombinedRuntimeExecution(value, proposal, draft) {
       || request.user_intent !== "Review the complete staged draft as one independently evaluated child."
       || !sameJson(request.operations, value.operations) || !exactKeys(request.confirmed_constraints, [])
       || await computedStableContentHash(request) !== value.request_content_hash) return null;
-  const selection = draft.filter(operation => ["keep_stop", "replace_nearby", "add_candidate", "remove_stop"].includes(operation.type));
+  // Every edit that is not a direct attribute or order edit runs through the selection optimizer.
+  const selection = draft.filter(operation => ![
+    "set_stop_order", "set_stop_duration", "set_stop_time_window", "set_stop_role",
+  ].includes(operation.type));
   const optimizer = value.optimizer_execution;
   if (selection.length) {
     const certificate = optimizer?.evaluation_certificate;
@@ -3147,7 +3164,10 @@ async function normalizeCombinedRuntimeExecution(value, proposal, draft) {
       || diff.schema_version !== schema || diff.diff_id !== proposal.diff_id
       || diff.parent_plan_id !== proposal.parent_plan_id || diff.child_plan_id !== child.plan_id
       || ![...groups, ...typedKeys].every(key => Array.isArray(diff[key]))
-      || diff.day_moves.length || diff.time_shifts.length || diff.lodging_changes.length
+      // Only the draft's own cross-day moves may appear as day moves.
+      || !diff.day_moves.every(row => draft.some(operation => operation.type === "move_day"
+        && operation.target === row.stop_id && operation.parameters.day === row.to_day))
+      || diff.time_shifts.length || diff.lodging_changes.length
       || !Number.isFinite(diff.weighted_edit_cost)
       || await computedStableContentHash(diff) !== proposal.diff_content_hash) return null;
   if (owned && (certificate.evaluator_version !== "verify-001-plan-evaluator-v3"
@@ -3181,12 +3201,38 @@ async function normalizeCombinedRuntimeExecution(value, proposal, draft) {
       order.push(operation.target);
     }
   }
-  for (const operation of draft.filter(row => row.type === "set_stop_order")) {
+  // A moved stop leaves its accepted day. Without an explicit position the solver chooses where it
+  // goes in the destination day, so there only the other stops must keep their order.
+  const arrivals = new Map();
+  for (const operation of draft.filter(row => row.type === "move_day")) {
+    const order = [...expectedDays.values()].find(ids => ids.includes(operation.target));
+    if (!order || !expectedDays.has(operation.parameters.day)) return null;
+    order.splice(order.indexOf(operation.target), 1);
+    arrivals.set(operation.target, operation.parameters.day);
+  }
+  const orders = draft.filter(row => row.type === "set_stop_order")
+    .sort((a, b) => a.parameters.sequence_index - b.parameters.sequence_index);
+  for (const operation of orders) {
     const order = expectedDays.get(operation.parameters.day);
-    const index = order?.indexOf(operation.target) ?? -1;
-    if (index < 0 || operation.parameters.sequence_index >= order.length) return null;
-    order.splice(index, 1);
+    if (!order) return null;
+    const index = order.indexOf(operation.target);
+    if (index < 0 && arrivals.get(operation.target) !== operation.parameters.day) return null;
+    if (index >= 0) order.splice(index, 1);
+    arrivals.delete(operation.target);
+    if (operation.parameters.sequence_index > order.length) return null;
     order.splice(operation.parameters.sequence_index, 0, operation.target);
+  }
+  const childDays = new Map((child.ordered_days || []).map(row => [row.day, row.stop_ids]));
+  for (const [day, stopIds] of expectedDays) {
+    const actual = childDays.get(day);
+    const arriving = [...arrivals].filter(([, target]) => target === day).map(([id]) => id);
+    if (actual === undefined && !stopIds.length && !arriving.length) {
+      expectedDays.delete(day);  // A move emptied this day.
+      continue;
+    }
+    if (!Array.isArray(actual) || !sameJson(actual.filter(id => !arriving.includes(id)), stopIds)
+        || !arriving.every(id => actual.includes(id))) return null;
+    expectedDays.set(day, [...actual]);
   }
   const orderedDays = [...expectedDays].map(([day, stop_ids]) => ({day, stop_ids}));
   const sequence = orderedDays.flatMap(day => day.stop_ids);
@@ -3233,7 +3279,7 @@ async function normalizeCombinedRuntimeExecution(value, proposal, draft) {
           || change.to_role !== stop.itinerary_role || change.to_source !== stop.itinerary_role_source) return null;
     }
   }
-  const added = selection.filter(row => !["keep_stop", "remove_stop"].includes(row.type)).map(row => row.type === "replace_nearby" ? row.parameters.candidate_id : row.target).sort();
+  const added = selection.filter(row => ["replace_nearby", "add_candidate"].includes(row.type)).map(row => row.type === "replace_nearby" ? row.parameters.candidate_id : row.target).sort();
   const deleted = selection.filter(row => ["replace_nearby", "remove_stop"].includes(row.type)).map(row => row.target).sort();
   const changedDays = diffChangedDays(diff);
   if (!sameJson(diff.added_stops.map(row => row.stop_id).sort(), added)
@@ -3593,7 +3639,7 @@ const API_ERROR_COPY = {
   snap_warning_acknowledgement_required: "Review and acknowledge the long snap before confirming this waypoint.",
   waypoint_insertion_context_mismatch: "This waypoint's route insertion context changed. Restore its selected route and try again.",
   commitment_permission_required: "This protected commitment needs an explicit permission flow that is not enabled yet. No draft was added.",
-  draft_no_effect: "Choose a value that differs from the accepted stop. No draft was added.",
+  draft_no_effect: "The trip already matches this edit, so nothing was added.",
   draft_conflicting_day_moves: "This stop already has a conflicting day change in the draft. Undo or revise that change first.",
   draft_conflicting_day_order: "The selected order conflicts with this stop's drafted day. Use the same day or revise the day change first.",
   draft_contains_non_executable_operation: "This draft contains route- or schedule-impact edits that are not enabled for full evaluation. Undo or revise those edits before running evaluated repair.",
@@ -3602,7 +3648,7 @@ const API_ERROR_COPY = {
   invalid_evaluated_preview: "The evaluated repair response did not match this exact draft, parent, route evidence, or certificate. Nothing was shown as evaluated.",
   unsupported_optimizer_mapping: "This action does not yet have an implemented optimizer mapping. No evaluated repair was run.",
   draft_optimizer_mapping_unsupported: "This draft contains an action without an implemented optimizer mapping. Remove or revise that action before previewing.",
-  draft_evaluated_operation_combination_unsupported: "An evaluated direct edit must run alone. Keep only same-day reorder, exact-duration, time-window, or itinerary-role operations before previewing.",
+  draft_evaluated_operation_combination_unsupported: "These edits cannot be previewed together. Exact durations, time windows, roles and reorders combine with keep, lock, move, remove, replacement and addition edits; remove any other edit, or any non-exact duration, before previewing.",
   draft_order_index_invalid: "Choose a valid position within the stop's accepted day.",
   duration_mode_evaluation_not_supported: "Preferred, minimum, maximum, and range duration rules remain draft only. Choose Exact to run an evaluated preview.",
   invalid_stop_duration: "Enter an exact whole-minute duration from 15 through 480. No draft was added.",
@@ -3916,15 +3962,19 @@ function renderCoreRecovery(health) {
 function renderStartupFailure(error) {
   if ($("#loading-screen")?.querySelector?.(".hosted-login")) return;
   if (isBuildMismatch(error?.code)) return renderBuildRecovery(error.code);
-  const code = error?.message === "invalid_product_health" ? "invalid_product_health" : "health_unavailable";
+  const full = error?.code === "session_capacity_reached";
+  const code = full ? error.code : error?.message === "invalid_product_health" ? "invalid_product_health" : "health_unavailable";
+  const copy = full
+    ? ["Too many trips are open right now", "Every trip workspace on this server was used within the last hour, so a new one could not be started. Return to a tab that is already open, or try again later.", "Try again"]
+    : ["Copilot could not start", "The product health endpoint did not return a valid, matching readiness contract.", "Retry readiness check"];
   $("#loading-screen").classList.add("recovery-screen");
   $("#loading-screen").innerHTML = `<section class="recovery-card" aria-labelledby="recovery-title">
     <span class="recovery-mark" aria-hidden="true">!</span>
     <p class="eyebrow">Local product recovery</p>
-    <h1 id="recovery-title">Copilot could not start</h1>
-    <p>The product health endpoint did not return a valid, matching readiness contract.</p>
+    <h1 id="recovery-title">${copy[0]}</h1>
+    <p>${copy[1]}</p>
     <code>${code}</code>
-    <button class="primary" type="button" id="retry-runtime">Retry readiness check</button>
+    <button class="primary" type="button" id="retry-runtime">${copy[2]}</button>
   </section>`;
   $("#retry-runtime").addEventListener("click", () => location.reload());
 }
@@ -7470,7 +7520,7 @@ function installDraftMutationSession(nextSession, payload = null) {
   interaction.selectionKind = stop ? "stop" : leg ? "route_leg" : null;
 }
 
-async function addDraft(type, parameters, explicitTarget, source = "map") {
+async function addDraft(type, parameters, explicitTarget, source = "map", outcome = null) {
   if (pendingSelection && !(await pendingSelection)) {
     toast("Selection could not be updated. No draft was added.", true);
     return false;
@@ -7505,14 +7555,30 @@ async function addDraft(type, parameters, explicitTarget, source = "map") {
     renderAll();
     if ($("#map-edit-dialog").open) refreshMapEditDialog();
     return true;
-  } catch (error) { if (!(error.status === 409 && error.code === "stale_session_revision" && await refreshStaleWorkspace(error))) toast(error.message, true); return false; }
+  } catch (error) {
+    if (outcome) outcome.code = error.code || null;
+    if (!(error.status === 409 && error.code === "stale_session_revision" && await refreshStaleWorkspace(error))) toast(error.message, true);
+    return false;
+  }
 }
 
 async function addCopilotDraft(intent) {
+  // The chat reads why staging failed: an edit the plan already matches is an
+  // answer ("nothing to change"), not a failure.
+  const outcome = { code: null };
+  state.lastDraftErrorCode = null;
+  try {
+    return await addCopilotDraftOperations(intent, outcome);
+  } finally {
+    state.lastDraftErrorCode = outcome.code;
+  }
+}
+
+async function addCopilotDraftOperations(intent, outcome) {
   if (Array.isArray(intent)) {
     const operations = intent.map(item => copilotOperationForIntent(item));
     if (operations.some(operation => !operation?.target)) return false;
-    return addDraft(operations, null, null, "copilot");
+    return addDraft(operations, null, null, "copilot", outcome);
   }
   const operation = copilotOperationForIntent(
     intent,
@@ -7525,6 +7591,7 @@ async function addCopilotDraft(intent) {
       operation.parameters,
       operation.target,
       "copilot",
+      outcome,
     );
   }
   toast("This Copilot suggestion is advisory and cannot be added as a typed draft.", true);

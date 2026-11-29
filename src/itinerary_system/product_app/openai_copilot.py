@@ -37,6 +37,7 @@ except ImportError:  # pragma: no cover - exercised by integration packaging che
 
 from .copilot import (
     CopilotContractError,
+    is_parser_gap,
     is_stop_removal_request,
     is_stop_replacement_request,
     known_place_clarification,
@@ -46,6 +47,15 @@ from .copilot import (
     validate_copilot_interpretation,
 )
 from .copilot_copy import clarification_examples, describe_proposal
+from .copilot_fidelity import faithful_to_message, named_places
+from .copilot_place_translation import CJK as CJK_TEXT
+from .copilot_place_translation import INSTRUCTIONS as PLACE_TRANSLATION_INSTRUCTIONS
+from .copilot_place_translation import (
+    PlaceTranslationSchemaV1,
+    apply_place_mentions,
+    needs_place_translation,
+)
+from .copilot_place_translation import translation_input as place_translation_input
 from .copilot_prompt import PromptBudgetError, build
 from .models import (
     CopilotContextV1,
@@ -237,6 +247,32 @@ class OpenAIInterpretationSchemaV2(OpenAIInterpretationSchemaV1):
     intents: list[OpenAIIntentSchemaV2] = Field(default_factory=list, max_length=4)
 
 
+def _covers_local_parse(actual: list[dict[str, Any]], expected: list[dict[str, Any]]) -> bool:
+    """True when the provider returned exactly the edits the local parser found, in order.
+
+    One wording difference is allowed: the local parser reads "keep X locked" as a
+    keep only, so a keep may come back as a lock on the same stop, or as that keep
+    followed by the lock. No other edit may be added, dropped, changed or reordered.
+    """
+    position = 0
+    for item in expected:
+        lock = {"type": "lock_stop", "target_stop_id": item.get("target_stop_id")}
+        is_keep = item.get("type") == "keep_stop"
+        if position < len(actual) and actual[position] == item:
+            position += 1
+            if is_keep and position < len(actual) and _without_none(actual[position]) == lock:
+                position += 1
+        elif is_keep and position < len(actual) and _without_none(actual[position]) == lock:
+            position += 1
+        else:
+            return False
+    return position == len(actual)
+
+
+def _without_none(intent: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in intent.items() if value is not None}
+
+
 class OpenAICopilotAdapter:
     """Interpret requests with OpenAI while preserving the local decision boundary."""
 
@@ -292,6 +328,25 @@ class OpenAICopilotAdapter:
             ),
         )
         guarded = request_semantic_guard(context, message)
+        # Places named in Chinese: the provider says which span names which listed place, and the
+        # English names replace those spans before any local check reads the message.
+        if isinstance(context, CopilotContextV2) and CJK_TEXT.search(message) and not named_places(context, message):
+            from .copilot_memory import interpret_context_request as _context_request
+
+            local_gap = is_parser_gap(guarded, message) or (
+                guarded is None and is_parser_gap(_context_request(context, message), message)
+            )
+            if needs_place_translation(context, message, set(), local_gap):
+                translated = await self._translate_place_names(context, message)
+                if translated != message:
+                    message = translated
+                    guarded = request_semantic_guard(context, message)
+        # A clarification that only reflects the bounded parser's wording
+        # coverage goes to the provider instead of back to the traveler. The
+        # provider's edit must then restate the message exactly (see below).
+        wording_gap = guarded if is_parser_gap(guarded, message, context) else None
+        if wording_gap is not None:
+            guarded = None
         combined = (
             guarded if guarded is not None and guarded.state == "proposal_ready" and len(guarded.intents) > 1 else None
         )
@@ -300,6 +355,9 @@ class OpenAICopilotAdapter:
         from .copilot_memory import guard_contextual_output, interpret_context_request, is_local_choice
 
         contextual = interpret_context_request(context, message) if combined is None else None
+        if is_parser_gap(contextual, message, context):
+            wording_gap = wording_gap or contextual
+            contextual = None
         if contextual is not None and contextual.state != "proposal_ready":
             return validate_copilot_interpretation(context=context, interpretation=contextual)
         if contextual is not None and is_local_choice(context, message):
@@ -325,7 +383,12 @@ class OpenAICopilotAdapter:
                 context=context,
                 interpretation=unsupported_stop_removal(context),
             )
-        inclusion = _accepted_stop_inclusion(context, message) if combined is None and contextual is None else None
+        # A wording gap is already headed to the provider; one named stop must not answer for the whole request.
+        inclusion = (
+            _accepted_stop_inclusion(context, message)
+            if combined is None and contextual is None and wording_gap is None
+            else None
+        )
         if inclusion is not None:
             return validate_copilot_interpretation(
                 context=context,
@@ -375,8 +438,21 @@ class OpenAICopilotAdapter:
             intent.type != "review_registered_repair" for intent in interpretation.intents
         ):
             guarded = request_semantic_guard(context, message, proposed_edit=True)
-            if guarded is not None and guarded.state != "proposal_ready":
+            if (
+                guarded is not None
+                and guarded.state != "proposal_ready"
+                and not is_parser_gap(guarded, message, context)
+            ):
                 return validate_copilot_interpretation(context=context, interpretation=guarded)
+            wording_gap = wording_gap or (guarded if is_parser_gap(guarded, message, context) else None)
+        # The traveler asked for an edit the parser could not read. Any proposal, a review-only one
+        # included, must restate that edit; otherwise the request was dropped or changed.
+        if (
+            wording_gap is not None
+            and interpretation.state == "proposal_ready"
+            and not faithful_to_message(context, message, [intent.as_dict() for intent in interpretation.intents])
+        ):
+            return validate_copilot_interpretation(context=context, interpretation=wording_gap)
         resolved_request = combined or contextual
         if resolved_request is not None and interpretation.state == "proposal_ready":
             expected = [
@@ -384,14 +460,15 @@ class OpenAICopilotAdapter:
                 for intent in resolved_request.intents
             ]
             actual = [intent.as_dict() for intent in interpretation.intents]
-            if actual != expected:
+            if not _covers_local_parse(actual, expected):
                 question = "The reply did not preserve every requested change exactly. Please restate the complete edits with each stop name; no part was staged or changed."
                 return CopilotInterpretationV1(
                     state="clarification_required",
                     assistant_message=question,
                     intents=(CopilotIntentV1(type="request_clarification", clarification_question=question),),
                 )
-            interpretation = replace(interpretation, highlights=resolved_request.highlights)
+            if actual == expected:
+                interpretation = replace(interpretation, highlights=resolved_request.highlights)
         # Provider prose is untrusted and never reaches the UI or transcript.
         # The model supplies typed state/intents; user-facing copy is local.
         interpretation = _canonicalize_provider_copy(interpretation, context=context, message=message)
@@ -428,6 +505,33 @@ class OpenAICopilotAdapter:
                 diagnostic_code="transport_unavailable",
             ) from exc
         return self._client
+
+    async def _translate_place_names(self, context: CopilotContextV2, message: str) -> str:
+        """One small provider call that names the message's Chinese place spans; any failure keeps the
+        message unchanged, so the traveler gets the original local question."""
+        try:
+            client = self._require_client()
+            async with asyncio.timeout(self.timeout_seconds):
+                response = await client.responses.parse(
+                    model=self.model,
+                    instructions=PLACE_TRANSLATION_INSTRUCTIONS,
+                    input=place_translation_input(context, message),
+                    text_format=PlaceTranslationSchemaV1,
+                    reasoning={"effort": "low"},
+                    text={"verbosity": "low"},
+                    max_output_tokens=600,
+                    store=False,
+                    tools=[],
+                    timeout=self.timeout_seconds,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return message
+        parsed = getattr(response, "output_parsed", None)
+        if type(parsed) is not PlaceTranslationSchemaV1:
+            return message
+        return apply_place_mentions(context, message, parsed)
 
     async def _request_once(
         self, client: Any, bundle: Any, *, response_schema: Any = OpenAIInterpretationSchemaV1

@@ -982,6 +982,7 @@ export function createCopilotController({
         }
       } else {
         if (getState().mutationRecovery?.blocked) syncPreviewLifecycle();
+        else if (getState().lastDraftErrorCode === "draft_no_effect") setLifecycle("answered", "The trip already matches this suggestion, so there was nothing to change");
         else setLifecycle("failed", "The suggestion was not staged");
       }
     } finally {
@@ -1014,7 +1015,11 @@ export function createCopilotController({
         const added = await addDraft(intent);
         if (!originIsCurrent(origin)) return;
         if (!added) {
-          setLifecycle("failed", "The suggestion was not staged, so preview did not run");
+          if (getState().lastDraftErrorCode === "draft_no_effect") {
+            setLifecycle("answered", "The trip already matches this suggestion, so there was nothing to change");
+          } else {
+            setLifecycle("failed", "The suggestion was not staged, so preview did not run");
+          }
           return;
         }
       }

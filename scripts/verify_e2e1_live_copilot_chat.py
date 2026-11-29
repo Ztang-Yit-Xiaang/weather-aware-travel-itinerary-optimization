@@ -119,7 +119,7 @@ HISTORICAL_CONTEXT_KEYS = {
     "evaluated_proposal",
 }
 CONTEXT_KEYS = HISTORICAL_CONTEXT_KEYS | {"accepted_plan_content_hash", "capabilities", "conversation_memory"}
-EXPECTED_NORMALIZED_CONTEXT_SHA256 = "fa19a06539d4a374b7ac0e52d9a2cd7b76e4b74ce8baf6726002e953d510bf51"
+EXPECTED_NORMALIZED_CONTEXT_SHA256 = "b75f23d207d644856b6aeff03cb701ec1bdf060fbfb33529f43ec24199522b7b"
 AUTHORIZED_HISTORICAL_NORMALIZED_CONTEXT_SHA256 = {
     "9e11b56b6d6e61481f9f4cc55ef6210d7303fa25dd6ea124ae2579ad79f3eb62",
 }
@@ -487,7 +487,8 @@ def _verify_current_context_extensions(context: dict[str, Any]) -> None:
     )
     # The move-leg road delta (2026-11-26) makes candidate additions route-ready
     # and adds the deterministic-repair row for lock and cross-day moves; stop
-    # removal (2026-11-27) joins that row.
+    # removal (2026-11-27) joins that row. Direct edits join it on 2026-11-29:
+    # attributes before the repair, same-day order after it, one evaluation.
     _require(
         caps["executable_combinations"]
         == [
@@ -504,7 +505,18 @@ def _verify_current_context_extensions(context: dict[str, Any]) -> None:
                 "cardinality": 32,
             },
             {
-                "operations": ["add_candidate", "keep_stop", "lock_stop", "move_day", "remove_stop", "replace_nearby"],
+                "operations": [
+                    "add_candidate",
+                    "keep_stop",
+                    "lock_stop",
+                    "move_day",
+                    "remove_stop",
+                    "replace_nearby",
+                    "set_stop_duration",
+                    "set_stop_order",
+                    "set_stop_role",
+                    "set_stop_time_window",
+                ],
                 "cardinality": 32,
             },
             {"operations": ["replan_trip"], "cardinality": 1},

@@ -67,6 +67,10 @@ class WorkspaceStore:
     MAX_PERMISSION_DECISIONS = 32
     MAX_MUTATION_RECEIPTS = 256
     SESSION_TTL = timedelta(days=90)
+    # At capacity, the least recently used session gives way to a new visitor,
+    # but only once it has been idle this long; a burst of new sessions cannot
+    # push out someone who is working right now.
+    SESSION_EVICTION_IDLE = timedelta(hours=1)
     SESSION_RETENTION = timedelta(days=365)
     _CONVERSATION_ID = re.compile(r"conversation_[0-9a-f]{32}\Z")
 
@@ -102,6 +106,8 @@ class WorkspaceStore:
                 with self._snapshots.locked():
                     self._refresh_locked()
                     self._purge_expired_locked()
+                    if sum(not self._is_expired(session) for session in self._sessions.values()) >= self.MAX_SESSIONS:
+                        self._evict_idle_session_locked()
                     if sum(not self._is_expired(session) for session in self._sessions.values()) >= self.MAX_SESSIONS:
                         raise WorkspaceError("session_capacity_reached", 429)
                     raw_token = secrets.token_urlsafe(24)
@@ -430,6 +436,22 @@ class WorkspaceStore:
         if any(row.type == "replan_trip" for row in operations) and len(operations) != 1:
             raise WorkspaceError("trip_planning_requires_separate_draft", 409)
         cls.reduce_confirmed_map_draft(operations)
+        # An order row in the same draft as a cross-day move refers to the days after the move:
+        # the moved stop belongs to its destination day there, and no longer to its old day.
+        moves = {
+            row.target: row.parameters["day"]
+            for row in operations
+            if row.type == "move_day"
+            and isinstance(row.parameters, dict)
+            and isinstance(row.parameters.get("day"), int)
+            and parent_day_by_stop.get(row.target) not in (None, row.parameters["day"])
+        }
+        order_day_by_stop = {**parent_day_by_stop, **moves}
+        order_by_day = {
+            day: tuple(stop for stop in stops if stop not in moves) for day, stops in parent_order_by_day.items()
+        }
+        for stop, day in moves.items():
+            order_by_day[day] = (*order_by_day.get(day, ()), stop)
         for operation in operations:
             if operation.type in cls.CONFIRMED_MAP_OPERATIONS:
                 continue
@@ -437,6 +459,7 @@ class WorkspaceStore:
                 raise WorkspaceError("unsupported_draft_operation", 422)
             if not isinstance(operation.parameters, dict):
                 raise WorkspaceError("invalid_draft_parameters", 422)
+            is_order = operation.type == DraftOperationTypeV2.SET_STOP_ORDER.value
             cls._validate_operation_domain(
                 operation.type,
                 operation.target,
@@ -447,8 +470,8 @@ class WorkspaceStore:
                 day_count=day_count,
                 route_leg_ids=route_leg_ids,
                 protected_stop_ids=protected_stop_ids,
-                parent_day_by_stop=parent_day_by_stop,
-                parent_order_by_day=parent_order_by_day,
+                parent_day_by_stop=order_day_by_stop if is_order else parent_day_by_stop,
+                parent_order_by_day=order_by_day if is_order else parent_order_by_day,
                 parent_duration_by_stop=parent_duration_by_stop or {},
                 parent_time_window_by_stop=parent_time_window_by_stop or {},
                 parent_role_by_stop=parent_role_by_stop or {},
@@ -1445,6 +1468,24 @@ class WorkspaceStore:
         except ValueError:
             return True
         return datetime.now(UTC) - last_accessed > (WorkspaceStore.SESSION_TTL if lifetime is None else lifetime)
+
+    def _evict_idle_session_locked(self) -> None:
+        # The caller holds the shared layout lock and has just refreshed every
+        # session, so last_accessed_at is current across processes.
+        def idle_since(session: ProductSession) -> datetime:
+            try:
+                return datetime.fromisoformat(session.last_accessed_at)
+            except ValueError:
+                return datetime.min.replace(tzinfo=UTC)
+
+        active = [session for session in self._sessions.values() if not self._is_expired(session)]
+        if not active:
+            return
+        oldest = min(active, key=idle_since)
+        if datetime.now(UTC) - idle_since(oldest) < self.SESSION_EVICTION_IDLE:
+            return
+        self._snapshots.delete(oldest.session_id)
+        self._sessions.pop(oldest.session_id, None)
 
     def _purge_expired_locked(self) -> None:
         # The caller holds the shared layout lock. Another store may have

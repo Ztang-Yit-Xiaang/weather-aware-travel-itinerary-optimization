@@ -23,7 +23,9 @@ _ANCHOR_WORDS = re.compile(
     r"(?:before|after|following|than|leaving|behind|ahead of|next to|then|until)\W+(?:\w+\W+){0,2}$", re.IGNORECASE
 )
 # Chinese puts "before/after" after the noun: "排在 wharf 後面" (place it after the wharf).
-_CJK_RELATION_AFTER = re.compile(r"^[a-z]+(?:[\s'-]+[a-z]+){0,3}\s*的?\s*(?:后面|後面|之后|之後|以后|以後|前面|之前|以前)")
+_CJK_RELATION_AFTER = re.compile(
+    r"^[a-z]+(?:[\s'-]+[a-z]+){0,3}\s*的?\s*(?:后面|後面|之后|之後|以后|以後|前面|之前|以前)"
+)
 
 
 def _relation_anchor(text: str, start: int) -> bool:
@@ -400,7 +402,8 @@ def faithful_to_message(context: Any, message: str, intents: list[dict[str, Any]
     # "X before/after Y" asks for an order; a reply without an order edit dropped that clause.
     for starts in named.values():
         if any(
-            re.search(r"\b(?:before|after)\W+(?:\w+\W+){0,2}$", text[:start]) or _CJK_RELATION_AFTER.search(text[start:])
+            re.search(r"\b(?:before|after)\W+(?:\w+\W+){0,2}$", text[:start])
+            or _CJK_RELATION_AFTER.search(text[start:])
             for start in starts
         ):
             if not any(i["type"] == "set_stop_order" for i in edits):

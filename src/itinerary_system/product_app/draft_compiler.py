@@ -275,19 +275,25 @@ class FrozenDraftCompiler:
                     "status": "no_applicable_replacement_candidates",
                 }
                 capabilities["executable_combinations"][0]["operations"].remove("replace_nearby")
-            # Lock and cross-day moves run through deterministic repair together
-            # with keep, replacement and addition edits, not with direct edits.
+            # Lock, cross-day moves and removal run through deterministic repair
+            # together with keep, replacement and addition edits. Direct edits
+            # join them: visit attributes are set before the repair, explicit
+            # order after it, and the complete child is evaluated once.
             repair_operations = sorted(
                 name
                 for name in ("keep_stop", "lock_stop", "move_day", "replace_nearby", "add_candidate", "remove_stop")
                 if capabilities["operations"].get(name, {}).get("preview_executable") is True
             )
             if {"lock_stop", "move_day", "remove_stop"} & set(repair_operations):
+                # The direct edits the atomic combination already runs.
+                direct_operations = sorted(
+                    set(ATOMIC_DIRECT_EDIT_OPERATIONS) & set(capabilities["executable_combinations"][0]["operations"])
+                )
                 capabilities["executable_combinations"].append(
                     {
-                        "operations": repair_operations,
+                        "operations": sorted({*repair_operations, *direct_operations}),
                         "cardinality": 32,
-                        "description": "Lock, cross-day move, removal, keep, replacement and addition edits run together through deterministic repair and independent evaluation.",
+                        "description": "Lock, cross-day move, removal, keep, replacement and addition edits run together through deterministic repair; exact-duration, time-window and role edits are applied before the repair and same-day order after it; the complete child is independently evaluated.",
                     }
                 )
         if self._coherent_product and self.planning_state_root is not None:
@@ -429,7 +435,7 @@ class FrozenDraftCompiler:
             )
             combined = bool(attribute_ownership_rows(self._parent_artifact.owned_constraints, changed_keys))
         if combined and (
-            not self._coherent_product or any(row["type"] not in ATOMIC_COMPOSABLE_OPERATIONS for row in normalized)
+            not self._coherent_product or any(row["type"] not in self._composable_operations() for row in normalized)
         ):
             raise WorkspaceError("draft_evaluated_operation_combination_unsupported", 409)
         if present_direct_types == {DraftOperationTypeV2.SET_STOP_DURATION.value}:
@@ -583,9 +589,18 @@ class FrozenDraftCompiler:
         removed = {row["target"] for row in operations if row["type"] in {"replace_nearby", "remove_stop"}}
         if any(row["target"] in removed for kind in handlers for row in groups[kind]):
             raise WorkspaceError("draft_conflicts_with_replacement", 409)
+        # A cross-day move changes which stops a day holds, so the accepted plan cannot validate an
+        # order on a day a stop leaves or enters. Those orders are validated on the repaired child.
+        moved_days = {
+            day
+            for row in operations
+            if row["type"] == "move_day"
+            for day in (self._parent_day_by_stop[row["target"]], int(row["parameters"]["day"]))
+        }
+        order_after_repair = any(row["parameters"]["day"] in moved_days for row in groups["set_stop_order"])
         # Validate every typed clause before dispatching the selection optimizer.
         for kind, rows in groups.items():
-            if rows:
+            if rows and not (kind == "set_stop_order" and order_after_repair):
                 # Already satisfied ordering rows must not block another typed
                 # change. Each row has passed target/day/index validation, and
                 # the complete child is still independently checked below.
@@ -684,10 +699,19 @@ class FrozenDraftCompiler:
         if groups["set_stop_order"]:
             # A selection solver may already produce the requested order. It is
             # not an error unless the original draft itself had no effect.
-            for row in groups["set_stop_order"]:
+            # Ascending positions: placing a stop never displaces one already placed before it.
+            for row in sorted(groups["set_stop_order"], key=lambda row: row["parameters"]["sequence_index"]):
                 day = next(day for day in current["ordered_days"] if day["day"] == row["parameters"]["day"])
+                if row["target"] not in day["stop_ids"]:
+                    raise WorkspaceError("draft_conflicting_stop_order", 409)
                 if day["stop_ids"].index(row["target"]) != row["parameters"]["sequence_index"]:
                     current = self.for_parent(current)._compile_stop_order((row,)).child_plan
+            by_day = {day["day"]: day["stop_ids"] for day in current["ordered_days"]}
+            if any(
+                by_day[row["parameters"]["day"]].index(row["target"]) != row["parameters"]["sequence_index"]
+                for row in groups["set_stop_order"]
+            ):
+                raise WorkspaceError("draft_conflicting_stop_order", 409)
         run_id = f"combined_run_{stable_content_hash(seed)}"
         child = replace(
             _plan_artifact(current),
@@ -785,6 +809,18 @@ class FrozenDraftCompiler:
             execution_mode="atomic_combined_independent_evaluation",
             runtime_execution=receipt,
         )
+
+    def _composable_operations(self) -> frozenset[str]:
+        """Operations one combined draft may hold: direct edits plus every executable repair edit.
+
+        Lock, cross-day move and removal join the combined path once the repair runs them: direct
+        attribute edits are applied first, the repair then sees the edited visits, explicit order is
+        applied to the repaired child, and only the complete child is independently evaluated.
+        """
+        repair = {
+            name for name in ("lock_stop", "move_day", "remove_stop") if not self._unsupported_product_operation(name)
+        }
+        return frozenset(ATOMIC_COMPOSABLE_OPERATIONS | repair)
 
     def _unsupported_product_operation(self, operation_type: str) -> bool:
         # lock_stop and move_day run through the evaluated repair (moves use
@@ -1520,13 +1556,9 @@ class FrozenDraftCompiler:
                     expected[row["parameters"]["day"]].append(row["target"])
                 elif row["type"] == "remove_stop":
                     expected[self._parent_day_by_stop[row["target"]]].remove(row["target"])
-            for row in operations:
-                if row["type"] == "set_stop_order":
-                    stops = expected[row["parameters"]["day"]]
-                    stops.remove(row["target"])
-                    stops.insert(row["parameters"]["sequence_index"], row["target"])
             # A moved stop leaves its accepted day; the solver chooses where it
-            # goes in the destination day, so only the other stops keep order.
+            # goes in the destination day, so only the other stops keep order,
+            # unless the draft also places the moved stop explicitly.
             arrivals: dict[int, set[str]] = {}
             for row in operations:
                 if row["type"] in {"move_day", DraftOperationTypeV2.SET_STOP_DAY.value}:
@@ -1534,6 +1566,16 @@ class FrozenDraftCompiler:
                         if row["target"] in stops:
                             stops.remove(row["target"])
                     arrivals.setdefault(int(row["parameters"]["day"]), set()).add(row["target"])
+            orders = sorted(
+                (row for row in operations if row["type"] == "set_stop_order"),
+                key=lambda row: row["parameters"]["sequence_index"],
+            )
+            for row in orders:
+                stops = expected.setdefault(row["parameters"]["day"], [])
+                if row["target"] in stops:
+                    stops.remove(row["target"])
+                arrivals.get(row["parameters"]["day"], set()).discard(row["target"])
+                stops.insert(row["parameters"]["sequence_index"], row["target"])
             expected = {day: stops for day, stops in expected.items() if stops or day in arrivals}
             actual = {row["day"]: list(row["stop_ids"]) for row in child["ordered_days"]}
             stops_without_arrivals = {

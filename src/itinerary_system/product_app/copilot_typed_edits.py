@@ -80,7 +80,11 @@ def arrival_window_clarification(message: str) -> CopilotInterpretationV1 | None
     return None
 
 
-def typed_blocking_reason(context: CopilotContextV2, intent: CopilotIntentV2) -> str | None:
+def typed_blocking_reason(
+    context: CopilotContextV2, intent: CopilotIntentV2, moves: dict[str, int] | None = None
+) -> str | None:
+    """Why one typed edit cannot be previewed. ``moves`` are cross-day moves in the same request:
+    an order row then refers to the days after those moves."""
     operation = context.capabilities["operations"].get(intent.type, {})
     if operation.get("enabled") is not True or operation.get("preview_executable") is not True:
         return "This stop edit is not enabled for evaluated preview on the current accepted plan."
@@ -89,7 +93,10 @@ def typed_blocking_reason(context: CopilotContextV2, intent: CopilotIntentV2) ->
     except (ValueError, TypeError, KeyError):
         return "These edit parameters are invalid or not supported by independent evaluation."
     if intent.type == "set_stop_order":
-        positions = context.capabilities.get("stop_positions", ())
+        positions = [
+            {**row, "day": (moves or {}).get(row["stop_id"], row["day"])}
+            for row in context.capabilities.get("stop_positions", ())
+        ]
         selected = next((row for row in positions if row["stop_id"] == intent.target_stop_id), None)
         parameters = intent.parameters or {}
         day_rows = [row for row in positions if row["day"] == parameters["day"]]

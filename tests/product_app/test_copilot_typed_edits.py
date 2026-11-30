@@ -146,7 +146,6 @@ def test_chat_node_mapper_real_api_and_evaluation_are_connected(api, message, ki
         "Move Kings Canyon National Park to position 1 on day 3.",
         "Set Stearns Wharf time window to 16:00-10:00.",
         "Set Stearns Wharf duration.",
-        "Set Stearns Wharf duration to 90 minutes and remove Golden Gate Bridge.",
         "Set Stearns Wharf duration to 90 minutes and change its role to meal.",
         "Do not spend 90 minutes at Stearns Wharf.",
     ],
@@ -160,6 +159,27 @@ def test_invalid_partial_or_non_evaluated_chat_edit_is_not_proposed(api, message
     )
     assert response.status_code == 200, response.text
     assert response.json()["turn"]["interpretation"]["state"] in {"unsupported", "clarification_required"}
+
+
+def test_a_direct_edit_and_a_removal_are_proposed_together(api):
+    # Removal runs through the repair and direct edits are applied before it (2026-11-29).
+    client, _, session, headers = api
+    response = client.post(
+        f"/api/sessions/{session['session_id']}/copilot/messages",
+        headers=headers,
+        json={
+            "expected_revision": 0,
+            "client_message_id": "client_message_" + uuid4().hex,
+            "message": "Set Stearns Wharf duration to 90 minutes and remove Golden Gate Bridge.",
+        },
+    )
+    assert response.status_code == 200, response.text
+    interpretation = response.json()["turn"]["interpretation"]
+    assert interpretation["state"] == "proposal_ready"
+    assert sorted((intent["type"], intent["target_stop_id"]) for intent in interpretation["intents"]) == [
+        ("remove_stop", "golden_gate_bridge"),
+        ("set_stop_duration", "stearns_wharf"),
+    ]
 
 
 def test_current_provider_schema_contains_closed_typed_parameters_and_uses_one_dispatch(api):

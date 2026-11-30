@@ -198,3 +198,17 @@ test("a status-read failure preserves the original request",async()=>{
   const record=f.values.get("pending");f.setReads(()=>{throw new Error("Offline");});
   await assert.rejects(r.check(),/Offline/);assert.equal(r.blocked,true);assert.equal(f.values.get("pending"),record);
 });
+
+test("initial no-effect rejection clears the never-committed ID so chat is not blocked",async()=>{
+  const f=fixture(),r=f.create();
+  f.setFault({before:()=>{throw Object.assign(new Error("Already matches"),{status:409,code:"draft_no_effect"});}});
+  await assert.rejects(r.submit("operations",bodyFor("operations")),/Already matches/);
+  assert.equal(r.blocked,false);assert.equal(f.values.size,0);assert.equal(f.durable.size,0);
+});
+
+test("a no-effect rejection on a retry does not clear an earlier uncertain attempt",async()=>{
+  const f=fixture(),r=f.create();f.setFault({after:()=>{throw new TypeError("Reply lost");}});
+  await assert.rejects(r.submit("operations",bodyFor("operations")));
+  f.setFault({before:()=>{throw Object.assign(new Error("Already matches"),{status:409,code:"draft_no_effect"});}});
+  await assert.rejects(r.retry(),/Already matches/);assert.equal(r.blocked,true);assert.ok(f.values.get("pending"));
+});

@@ -106,7 +106,6 @@ class FakeClient:
     [
         "Do not add Pfeiffer Big Sur State Park.",
         "Do not mark Golden Gate Bridge flexible.",
-        "Keep Golden Gate Bridge and Bixby Creek Bridge.",
         "Keep Golden Gate Bridge and email me the route.",
         "Keep Golden Gate Bridge, email me the route.",
         "Remove Bixby Creek Bridge and replace it with Pfeiffer Big Sur State Park; email me the route.",
@@ -273,7 +272,50 @@ def test_compound_request_cannot_silently_drop_the_move_clause(provider: str) ->
     assert result.state == "clarification_required"
     assert [intent.type for intent in result.intents] == ["request_clarification"]
     assert "keep" in result.assistant_message.lower() and "move" in result.assistant_message.lower()
-    assert client.calls == []
+    # A compound over known stops may reach the provider (2026-11-28); a reply that drops a clause never stages.
+    assert len(client.calls) == (1 if provider == "openai" else 0)
+
+
+KEEP_GG = {"type": "keep_stop", "target_stop_id": "golden_gate"}
+KEEP_BIXBY = {"type": "keep_stop", "target_stop_id": "bixby"}
+
+
+@pytest.mark.parametrize(
+    "message,intents,expected",
+    [
+        ("Keep Golden Gate Bridge and Bixby Creek Bridge.", [KEEP_GG, KEEP_BIXBY], ["keep_stop", "keep_stop"]),
+        ("Keep Golden Gate Bridge and Bixby Creek Bridge.", [{"type": "review_registered_repair"}], None),
+        ("Keep Golden Gate Bridge and Bixby Creek Bridge.", [KEEP_GG], None),
+        (
+            "Keep Golden Gate Bridge and move Bixby Creek Bridge to day 3.",
+            [KEEP_GG, {"type": "move_day", "target_stop_id": "bixby", "destination_day": 3}],
+            ["keep_stop", "move_day"],
+        ),
+        (
+            "Keep Golden Gate Bridge and move Bixby Creek Bridge to day 3.",
+            [KEEP_BIXBY, {"type": "move_day", "target_stop_id": "golden_gate", "destination_day": 3}],
+            None,
+        ),
+    ],
+)
+def test_provider_compound_is_staged_only_when_it_restates_every_clause(message, intents, expected) -> None:
+    client = FakeClient(
+        {
+            "schema_version": "copilot-interpretation-v2",
+            "state": "proposal_ready",
+            "assistant_message": "x",
+            "intents": intents,
+        }
+    )
+    adapter = OpenAICopilotAdapter(model="fake-model", api_key="unused", client=client)
+    result = asyncio.run(adapter.interpret(context=context(), history=(), message=message))
+    assert len(client.calls) == 1
+    if expected is None:
+        assert result.state == "clarification_required"
+        assert [intent.type for intent in result.intents] == ["request_clarification"]
+    else:
+        assert result.state == "proposal_ready"
+        assert [intent.type for intent in result.intents] == expected
 
 
 @pytest.mark.parametrize("provider", ["deterministic", "openai"])

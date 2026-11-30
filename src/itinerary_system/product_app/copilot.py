@@ -348,6 +348,130 @@ def _bounded_chinese_edit_request(context: CopilotContextV1, message: str) -> Co
     )
 
 
+# Local clarifications that only mean "the bounded parser could not read this
+# wording" (a nickname, a spoken duration, a second clause, another language).
+# A provider can still resolve these; its typed output is validated against the
+# trip, previewed and confirmed like any other edit. Conditions, invalid days,
+# contradictions and signed quantities stay local questions.
+_PARSER_GAP_PREFIXES = (
+    "Which accepted stop should I use",
+    "Please restate every requested edit",
+    "Please restate this one edit",
+)
+_SIGNED_QUANTITY = re.compile(r"\b(?:negative|minus)\b|(?<![\w:.])[-−]\s*\d|负|負", re.IGNORECASE)
+# Actions outside trip editing. A clause asking for one is a real unsupported request, not wording.
+_OFF_PRODUCT_ACTION = re.compile(
+    r"\b(?:e-?mail|send|text|call|phone|book|buy|purchase|reserve|pay|share|print|notify|remind|post|upload|"
+    r"export|download|tweet|message)\b|(?:发送|發送|邮件|郵件|预订|預訂|订票|訂票|购买|購買|付款)",
+    re.IGNORECASE,
+)
+# Negation and conditions change what the edit means; the provider must not resolve them.
+_NEGATION_OR_CONDITION = re.compile(
+    r"\b(?:not|don['’]?t|dont|never|no|without|except|unless|if|when|whenever|until|in\s+case|"
+    r"check-?in|check-?out|hotel|lunch|dinner|breakfast|meals?|free|price|cost|discount|tickets?)\b|"
+    r"不|别|別|勿|如果|假如|要是|若|除非|下雨|当|當|午餐|晚餐|早餐|午饭|午飯|晚饭|晚飯|早饭|早飯|酒店|旅馆|旅館|"
+    r"入住|退房|免费|免費|价格|價格|门票|門票|折扣",
+    re.IGNORECASE,
+)
+# Chinese phrases that only ask to leave the rest of the trip as it is ("其他先別動", "别动其他天",
+# "其他照舊"), or to remove without a replacement at the end of a clause ("…，不替换。"). They are
+# context, not a negation of the edit; "不替换 Bixby" (do not replace Bixby) still is one.
+_LEAVE_THE_REST = re.compile(
+    r"(?:其他|其它|别的|別的)[^，。,.!！]{0,3}(?:别|別|不要|不用)\s*(?:动|動|改)|"
+    r"(?:别|別|不要)\s*(?:动|動|改)\s*(?:其他|其它|别的|別的)[^，。,.!！]{0,3}|"
+    r"(?:其他|其它)\s*照(?:旧|舊)|不\s*(?:替换|替換)(?=\s*(?:[，。,.!！]|$))|"
+    # 别的 / 別處 mean "other" / "elsewhere", not "do not".
+    r"(?:别|別)(?:的|处|處|人)"
+)
+_DAY_WORD = re.compile(r"\bday\b|\btomorrow\b|\bweekend\b|天|日", re.IGNORECASE)
+# Numbers the traveler must restate, decided before any provider call: alternatives or spans
+# ("60 or 90", "1-2"), decimals ("1.5 hours"), mixed units ("1 hour 30 minutes"), and a day
+# named without a move ("90 minutes at the wharf on Day 5" may name the wrong day).
+_CLOCK_SPAN = re.compile(r"\d:\d\d\s*(?:-|–|—|to)\s*\d|\d\s*(?:-|–|—|to)\s*\d{1,2}(?::\d\d)?\s*(?:am|pm)\b", re.I)
+_AMBIGUOUS_NUMBER = re.compile(
+    r"\d\s*(?:or|或者|或|到|至|~|-|–|—)\s*\d|\d\.\d|"
+    r"\d\s*(?:hours?|hrs?|h|小时|小時)\s*(?:and\s*)?\d+\s*(?:minutes?|mins?|分)",
+    re.IGNORECASE,
+)
+_MOVE_WORD = re.compile(r"\b(?:move|moves|shift|put|swap|switch|bring|push|reschedule|to)\b|移|挪|换到|換到|放到", re.I)
+
+
+def _ambiguous_numbers(message: str) -> bool:
+    if _AMBIGUOUS_NUMBER.search(_CLOCK_SPAN.sub(" ", message)):
+        return True
+    return bool(re.search(r"\bday\s*\d", message, re.IGNORECASE)) and not _MOVE_WORD.search(message)
+
+
+def is_parser_gap(
+    interpretation: CopilotInterpretationV1 | None, message: str, context: CopilotContextV1 | None = None
+) -> bool:
+    """True when a local clarification reflects parser coverage, not real ambiguity.
+
+    A single edit qualifies with at most one number. A compound edit over several named places
+    qualifies when no place gets two values of a kind; its provider output is later checked clause by
+    clause (copilot_fidelity). A missing value (no day named at all), no known place, conflicting
+    values and a clause the product cannot do all stay a local question, so the provider is never
+    asked to fill in, combine or drop something the traveler did not say.
+    """
+    if interpretation is None or interpretation.state != "clarification_required":
+        return False
+    windows = re.sub(
+        r"\d{1,2}(?::\d\d)?\s*(?:am|pm)?\s*(?:-|–|—|to)\s*\d{1,2}(?::\d\d)?\s*(?:am|pm)\b|"
+        r"\d{1,2}:\d\d\s*(?:-|–|—|to)\s*\d{1,2}:\d\d",
+        " WINDOW ",
+        message,
+        flags=re.IGNORECASE,
+    )
+    named = 1
+    if context is not None:
+        from .copilot_fidelity import named_places
+
+        named = len(named_places(context, message))
+        if named == 0:
+            return False
+    if named == 1 and len(re.findall(r"\d+(?::\d\d)?|WINDOW", windows)) > 1:
+        # One stop may get one value of each kind ("move it to Day 7 and give it 75 minutes"), and a
+        # move may name the day it leaves ("from Day 4 to Day 6"). Two values of one kind stay local.
+        from .copilot_fidelity import _days, _durations, _numbers_as_digits
+
+        text = _numbers_as_digits(message)
+        days = len(re.findall(r"\bday\s*\d+|\b\d+(?:st|nd|rd|th)?\s+day\b|第\s*\d+\s*[天日]", text))
+        moved_from = bool(re.search(r"\bfrom\s+(?:the\s+)?(?:day\s*\d|\w+\s+day)\b", text))
+        tokens = len(re.findall(r"\d+(?::\d\d)?|WINDOW", windows))
+        if not (
+            days <= 1 + moved_from
+            and len(_durations(text)) <= 1
+            and windows.count("WINDOW") <= 1
+            # A window and a duration on one stop stay local (boundary case B007).
+            and not (_durations(text) and windows.count("WINDOW"))
+            and tokens == days + len(_durations(text)) + windows.count("WINDOW")
+            and len(_days(text, 99)) == days
+        ):
+            return False
+    if named > 1:
+        # A compound edit: each place may carry its own value, but no place may get two of a kind.
+        from .copilot_fidelity import _durations, _numbers_as_digits
+
+        if len(_durations(_numbers_as_digits(message))) > named or windows.count("WINDOW") > named:
+            return False
+    if any(pattern.search(message) for pattern in (_SIGNED_QUANTITY, _OFF_PRODUCT_ACTION)) or (
+        _NEGATION_OR_CONDITION.search(_LEAVE_THE_REST.sub(" ", message))
+    ):
+        return False
+    if _ambiguous_numbers(message):
+        return False
+    text = re.sub(r"^Change \d+:\s*", "", interpretation.assistant_message)
+    if text.startswith("Your request contains ") and " and additional details." in text.split("I have not staged")[0]:
+        return True
+    if text.startswith("Which destination day should I use"):
+        return bool(_DAY_WORD.search(message))
+    if text.startswith(("Your request names multiple places", "Your request names multiple days")):
+        # Several places: a known compound, checked clause by clause. Several days for one stop got
+        # here only as "from Day X to Day Y"; the fidelity check then holds the provider to both days.
+        return named > 1 or (context is not None and text.startswith("Your request names multiple days"))
+    return text.startswith(_PARSER_GAP_PREFIXES)
+
+
 def request_semantic_guard(
     context: CopilotContextV1,
     message: str,
@@ -523,7 +647,15 @@ def request_semantic_guard(
         r"presuming|supposing|depending\s+on|conditional\s+(?:on|upon))\b|"
         r"\b(?:weather|traffic|parking|conditions)\s+permitting\b|"
         r"\bonce\s+(?=\w)|"
-        r"\b(?:before|after)\b(?!\s+(?:copilotplace\d+|\d{2}:\d{2})\b)",
+        # "before/after <event clause>" is a trigger ("after it rains", "before
+        # the park closes"); "before/after <stop>" ("after the wharf", "before
+        # both parks") is the stop order and goes to normal interpretation.
+        r"\b(?:before|after)\s+(?:i|we|you|they|it|he|she)\b|"
+        r"\b(?:before|after)\s+(?:the\s+)?(?:storms?|rain|weather|closures?|forecast|alerts?|warnings?|snow|fog|"
+        r"wind|roads?|traffic|reopening|confirmation|hotel|check-?ins?|check-?outs?|arrival|departure|lunch|"
+        r"dinner|breakfast|sunset|sunrise|dark|noon|midnight|dawn|dusk|work|school|flights?)\b|"
+        r"\b(?:before|after)\s+(?:the\s+|our\s+|my\s+)?\w+(?:\s+\w+)?\s+"
+        r"(?:is|are|was|were|gets?|got|opens?|closes?|clears?|stops?|ends?|starts?|rains?|improves?|passes?)\b",
         condition_text,
         re.I,
     ):

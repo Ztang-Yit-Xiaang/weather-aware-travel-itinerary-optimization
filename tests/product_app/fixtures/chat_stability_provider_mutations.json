@@ -887,7 +887,7 @@
         }
       }
     ],
-    "expected_fake_calls": 0,
+    "expected_fake_calls": 1,
     "expected_local_intents": null
   },
   {

@@ -1,6 +1,6 @@
 <div align="center">
 
-# Weather-Aware Travel Itinerary Optimization
+# Context-Aware Travel Itinerary Optimization
 
 ### Plan less. Adapt smarter. Keep the trip worth taking.
 

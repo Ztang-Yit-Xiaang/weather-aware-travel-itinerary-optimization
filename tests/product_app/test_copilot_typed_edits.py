@@ -350,6 +350,64 @@ def test_recorded_two_row_day_four_order_reaches_independent_evaluation(api):
     assert proposal["child_plan_id"] and proposal["plan_diff"]["reorder_changes"]
 
 
+def test_an_edit_blocked_by_the_unsafe_stop_offers_the_replacement_and_previews_both(api):
+    """While Bixby is unsafe, an unrelated edit is refused with a one-click fix.
+
+    The offer names the registered replacement; staging it next to the edit and
+    previewing again checks both changes together and passes.
+    """
+    client, service, session, headers = api
+    url = f"/api/sessions/{session['session_id']}"
+    staged = client.post(
+        url + "/draft/operations",
+        headers=headers,
+        json={
+            "expected_revision": 0,
+            "type": "move_day",
+            "target": "stearns_wharf",
+            "parameters": {"day": 7},
+            "source": "map",
+            "evidence_refs": [],
+        },
+    )
+    assert staged.status_code == 200, staged.text
+    refused = client.post(url + "/preview", headers=headers, json={"expected_revision": 1})
+    assert refused.status_code == 200, refused.text
+    proposal = refused.json()["proposal"]
+    assert proposal["state"] == "ineligible"
+    fixes = proposal["unsafe_stop_fixes"]
+    assert [fix["stop_id"] for fix in fixes] == ["bixby_creek_bridge_viewpoint"]
+    fix = fixes[0]
+    choices = service.compiler_for_session(service.workspace.get(session["session_id"])).capabilities()[
+        "candidate_choices"
+    ]
+    assert fix["candidate_id"] == next(
+        row["candidate_id"] for row in choices if row["replaces_stop_id"] == "bixby_creek_bridge_viewpoint"
+    )
+    assert fix["day"] == 5
+    assert f'"Also replace {fix["stop_name"]} with {fix["candidate_name"]}"' in proposal["message"]
+
+    added = client.post(
+        url + "/draft/operations",
+        headers=headers,
+        json={
+            "expected_revision": 2,
+            "type": "replace_nearby",
+            "target": fix["stop_id"],
+            "parameters": {"candidate_id": fix["candidate_id"]},
+            "source": "map",
+            "evidence_refs": [],
+        },
+    )
+    assert added.status_code == 200, added.text
+    both = client.post(url + "/preview", headers=headers, json={"expected_revision": 3})
+    assert both.status_code == 200, both.text
+    combined = both.json()["proposal"]
+    assert combined["state"] == "eligible", combined["message"]
+    assert "unsafe_stop_fixes" not in combined
+    assert [row["type"] for row in combined["compiled_request"]["operations"]] == ["move_day", "replace_nearby"]
+
+
 def test_combined_chat_maps_and_stages_every_clause_atomically_then_evaluates(api):
     client, service, session, headers = api
     session_id = session["session_id"]

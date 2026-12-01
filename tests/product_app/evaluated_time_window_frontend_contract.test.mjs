@@ -43,11 +43,13 @@ const proposalKeys = [
   "certificate_schedule_evidence", "decision_eligible", "ranking_eligible",
   "acceptance_eligible", "acceptance_blocking_code",
 ];
+// A refused preview may also offer one replacement per weather-unsafe stop.
+const keysFor = (value, keys) => [...keys, ...(value?.state === "ineligible" && Object.hasOwn(value, "unsafe_stop_fixes") ? ["unsafe_stop_fixes"] : [])];
 
 const normalizeCase = async (row, label) => {
   const proposal = row.preview.proposal;
-  assert.ok(normalizers.exactKeys(proposal, proposalKeys), `${label} proposal keys`);
-  assert.ok(normalizers.exactKeys(row.preview.session.proposal, proposalKeys), `${label} session proposal keys`);
+  assert.ok(normalizers.exactKeys(proposal, keysFor(proposal, proposalKeys)), `${label} proposal keys`);
+  assert.ok(normalizers.exactKeys(row.preview.session.proposal, keysFor(row.preview.session.proposal, proposalKeys)), `${label} session proposal keys`);
   assert.equal(proposal.draft_content_hash, await normalizers.computedDraftContentHash(row.expected.draft));
   assert.equal(
     normalizers.canonicalJson(proposal.compiled_request.operations),

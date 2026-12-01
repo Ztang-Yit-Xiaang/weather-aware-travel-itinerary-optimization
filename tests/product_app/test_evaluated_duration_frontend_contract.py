@@ -40,7 +40,7 @@ def test_duration_editor_is_exact_evaluated_and_other_modes_are_truthfully_draft
     assert "evaluator-owned modeled accounting" in source
     assert "parking/drop-off, walking transfer, queue wait, and service buffer" in source
     assert "Duration changes are ${escapeHtml(diff.schema_version)} evidence" in source
-    assert "Contextual risk delta: ${formatMetric(repair.tradeoffs.weather_risk_delta)}" in source
+    assert "Weather risk change: ${formatMetric(repair.tradeoffs.weather_risk_delta)}" in source
 
 
 def test_actual_api_duration_preview_passes_js_and_forged_variants_fail(

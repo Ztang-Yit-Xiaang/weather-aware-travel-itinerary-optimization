@@ -129,3 +129,26 @@ def test_proposal_copy_names_each_change():
     )
     assert "(1) move Alpha from Day 2 to Day 4; (2) add Beta on Day 3" in both
     assert describe_proposal(context, (intent(type="unknown_kind"),)) is None
+
+
+@pytest.mark.parametrize("follow_up", ["you choose", "Pfeiffer Big Sur State Park"])
+def test_answering_one_clause_of_a_combined_request_keeps_the_other_clause(client, follow_up):
+    # Found on the web page 2026-11-29: the answer staged only the replacement and dropped the move.
+    asked, proposed = _conversation(
+        client, ["Move Stearns Wharf to day 7 and swap Bixby for something safe", follow_up]
+    )
+    assert asked["state"] == "clarification_required"
+    assert asked["assistant_message"].startswith("Change 2:")
+    assert proposed["state"] == "proposal_ready", proposed["assistant_message"]
+    kinds = {(kind, target) for kind, target, _ in _intents(proposed)}
+    assert kinds == {("move_day", "stearns_wharf"), ("replace_nearby", "bixby_creek_bridge_viewpoint")}
+    move = next(row for row in proposed["intents"] if row["type"] == "move_day")
+    assert move["destination_day"] == 7
+
+
+def test_a_new_request_after_a_combined_question_is_not_merged_into_it(client):
+    asked, proposed = _conversation(
+        client, ["Move Stearns Wharf to day 7 and swap Bixby for something safe", "Lock Griffith Observatory"]
+    )
+    assert asked["state"] == "clarification_required"
+    assert [kind for kind, _, _ in _intents(proposed)] == ["lock_stop"]

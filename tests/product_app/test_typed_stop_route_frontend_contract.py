@@ -36,9 +36,12 @@ def test_typed_capabilities_and_impact_are_exact_fail_closed_contracts() -> None
 def test_stop_editor_exposes_only_exact_server_typed_operations() -> None:
     source = APP.read_text(encoding="utf-8")
 
+    # The day form stages set_stop_day when the server enables it, else the evaluated move_day.
+    assert 'data-typed-operation="${dayEditType()}"' in source
+    day_rule = source[source.index("function dayEditType()") :][:300]
+    assert 'typedEditCapability("set_stop_day")?.enabled !== true && operationEnabled("move_day")' in day_rule
     for operation in (
         "set_stop_role",
-        "set_stop_day",
         "set_stop_order",
         "set_stop_duration",
         "set_stop_time_window",

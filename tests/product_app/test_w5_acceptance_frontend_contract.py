@@ -18,7 +18,10 @@ def test_w5_controls_are_confirmed_enabled_and_server_bound() -> None:
     assert "window.confirm(message)" not in source
     assert "dialog.showModal()" in source
     assert 'dialog.addEventListener("close"' in source
-    assert 'confirmation = acceptRepair ? "accept_evaluated_repair" : "keep_original_plan"' in source
+    assert (
+        'confirmation = acceptRepair ? "accept_evaluated_repair" : rollback ? "rollback_to_prior_decision" : "keep_original_plan"'
+        in source
+    )
     assert "idempotency_key: `${endpoint}:${crypto.randomUUID()}`" in source
     assert 'submitAcceptance("accept_repair")' in source
     assert 'submitAcceptance("keep_original")' in source

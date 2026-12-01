@@ -149,20 +149,54 @@ def _preferences(message: str) -> tuple[str, ...]:
     return tuple(name for name, pattern in _PREFERENCE_PATTERNS.items() if re.search(pattern, message, re.IGNORECASE))
 
 
+_ACTIONS = {
+    "replace_nearby": r"\b(?:replace|swap|substitute)\b",
+    "add_candidate": r"\badd\b",
+    "move_day": r"\bmove\b",
+    "lock_stop": r"\block\b",
+    "mark_flexible": r"\bflexible\b",
+    "keep_stop": r"\b(?:keep|retain)\b",
+}
+
+
+def is_slot_answer(context: CopilotContextV2, message: str) -> bool:
+    """A short reply that only fills an open slot: a place, a day, or "you choose"."""
+    from .copilot import request_semantic_guard
+
+    if len(message) > 120 or typed_edit_kind(message) is not None:
+        return False
+    if any(re.search(pattern, message, re.IGNORECASE) for pattern in _ACTIONS.values()):
+        return False
+    if request_semantic_guard(context, message) is not None:
+        return False
+    return True
+
+
+def answer_clause(
+    context: CopilotContextV2, clause: str, answer: str, asking_turn_id: str
+) -> CopilotInterpretationV1 | None:
+    """Apply a slot answer to the one clause of a combined request that asked for it."""
+    spec = _request_spec(context, clause)
+    if not spec or not spec["missing_slots"] or _blocked(context, spec) is not None:
+        return None
+    memory = {
+        **context.conversation_memory,
+        "pending_clarification": {
+            "source_turn_id": asking_turn_id,
+            **{key: spec[key] for key in (*_SLOTS, "missing_slots")},
+            "question": _question(context, spec),
+        },
+    }
+    answered = interpret_context_request(replace(context, conversation_memory=memory), answer)
+    return answered if answered is not None and answered.state == "proposal_ready" else None
+
+
 def _request_spec(context: CopilotContextV2, message: str) -> dict[str, Any] | None:
     from .copilot import matched_known_place, request_semantic_guard
 
     if request_semantic_guard(context, message) is not None or typed_edit_kind(message) is not None:
         return None
-    actions = {
-        "replace_nearby": r"\b(?:replace|swap|substitute)\b",
-        "add_candidate": r"\badd\b",
-        "move_day": r"\bmove\b",
-        "lock_stop": r"\block\b",
-        "mark_flexible": r"\bflexible\b",
-        "keep_stop": r"\b(?:keep|retain)\b",
-    }
-    kinds = [name for name, pattern in actions.items() if re.search(pattern, message, re.IGNORECASE)]
+    kinds = [name for name, pattern in _ACTIONS.items() if re.search(pattern, message, re.IGNORECASE)]
     # "Move our visit time to 9:30 AM" changes when a stop is visited, not its day.
     if "move_day" in kinds and re.search(
         r"\b(?:visit|arrival|departure)\s+time\b|\b\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)(?!\w)|\b\d{1,2}:\d{2}\b",

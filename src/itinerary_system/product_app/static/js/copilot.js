@@ -216,6 +216,24 @@ export function copilotCombinedEligibility(intents, workspace, session) {
     : blocked("Review the existing draft first. A combined suggestion must not silently include unrelated or partial changes.");
 }
 
+// "Undo that" acts on what the page shows now (the staged draft, then the last
+// accepted change), so the page handles it and never sends it to the model.
+// Only a message that is nothing but an undo request matches.
+const UNDO_REQUEST = new RegExp(
+  String.raw`^\s*(?:please\s+)?(?:undo|revert|reverse|take\s+back|roll\s*back|cancel)`
+  + String.raw`(?:\s+(?:that|it|this|(?:the|my)\s+(?:last|latest|previous)(?:\s+(?:change|edit|one|step))?`
+  + String.raw`|(?:the|my)\s+(?:change|edit|move)|(?:last|latest)\s+(?:change|edit|step)))?`
+  + String.raw`(?:\s+please)?\s*[.!]*\s*$`
+  + String.raw`|^\s*(?:请)?(?:撤销|撤回|撤消|复原|還原|还原|取消)(?:一下)?(?:刚才|剛才|上一步|那个|那個|最后一个|最後一個)`
+  + String.raw`(?:的)?(?:修改|改动|改動|更改|操作)?\s*[。！!]*\s*$`
+  + String.raw`|^\s*(?:请)?(?:撤销|撤回|撤消)(?:一下)?\s*[。！!]*\s*$`,
+  "i",
+);
+
+export function isUndoRequest(message) {
+  return UNDO_REQUEST.test(String(message || ""));
+}
+
 const LIFECYCLE_COPY = {
   sending: "Sending",
   interpreting: "Interpreting",
@@ -242,6 +260,7 @@ export function createCopilotController({
   selectContext,
   addDraft,
   clearCopilotDraft = null,
+  undoLastChange = null,
   settleSelection = null,
   previewDraft,
   getPreviewState,
@@ -258,6 +277,8 @@ export function createCopilotController({
   let lastInterpretation = null;
   let lastConversation = null;
   let ephemeralTurn = null;
+  const localNotes = [];
+  let renderedTurnCount = 0;
   let activeRequest = null;
   let requestEpoch = 0;
   let restoreEpoch = 0;
@@ -490,7 +511,18 @@ export function createCopilotController({
         break;
       }
     }
+    // Page-handled turns (chat "undo") stay after the turns that preceded them.
+    const conversationId = conversation?.conversation_id ?? null;
+    const notes = localNotes.filter(note => note.conversationId === conversationId);
+    // The last call also takes notes made before turns that are no longer listed.
+    const appendNotes = (afterTurns) => notes.filter(note => (afterTurns === turns.length
+      ? note.afterTurns >= afterTurns : note.afterTurns === afterTurns)).forEach((note) => {
+      appendMessage("user", note.user_message, "You", null);
+      appendMessage("assistant", note.assistant_message, "This page", null, { pending: note.pending });
+    });
+    appendNotes(0);
     turns.forEach((turn, index) => {
+      if (index > 0) appendNotes(index);
       appendMessage("user", turn.user_message, "You", turn);
       appendMessage(
         "assistant",
@@ -501,6 +533,7 @@ export function createCopilotController({
       );
       if (turn.interpretation) lastInterpretation = turn.interpretation;
     });
+    if (turns.length) appendNotes(turns.length);
     if (ephemeralTurn) {
       appendMessage("user", ephemeralTurn.user_message, "You", ephemeralTurn, { pending: true });
       appendMessage(
@@ -511,8 +544,12 @@ export function createCopilotController({
         { interactive: true, pending: true },
       );
     }
-    if (!turns.length && !ephemeralTurn) renderEmptyConversation();
-    container.scrollTop = wasNearBottom ? container.scrollHeight : previousScrollTop;
+    if (!turns.length && !ephemeralTurn && !notes.length) renderEmptyConversation();
+    // A new turn, or a dock that was hidden, always shows the newest message.
+    const turnCount = turns.length + (ephemeralTurn ? 1 : 0) + notes.length;
+    const grew = turnCount > renderedTurnCount;
+    renderedTurnCount = turnCount;
+    container.scrollTop = wasNearBottom || grew || !container.clientHeight ? container.scrollHeight : previousScrollTop;
   }
 
   function button(label, action, disabled = false) {
@@ -897,6 +934,16 @@ export function createCopilotController({
       card.classList.add("is-error");
     }
     card.append(title, description);
+    if (preview.status === "PREVIEW_INELIGIBLE" && preview.fixLabel) {
+      // app.js owns the click: it stages the replacement and re-runs the preview.
+      const fix = document.createElement("button");
+      fix.type = "button";
+      fix.className = "primary";
+      fix.dataset.unsafeStopFix = "";
+      fix.textContent = preview.fixLabel;
+      fix.disabled = requestActive || previewActionActive;
+      card.append(fix);
+    }
     return card;
   }
 
@@ -1179,6 +1226,35 @@ export function createCopilotController({
     renderConversation(lastConversation);
   }
 
+  // Chat "undo that" runs on this page and is kept only in this tab.
+  async function runLocalUndo(message) {
+    const input = $("#copilot-input");
+    input.value = "";
+    resizeInput();
+    const note = {
+      conversationId: lastConversation?.conversation_id ?? null,
+      afterTurns: (lastConversation?.turns || []).length,
+      user_message: message,
+      assistant_message: "Undoing your last change…",
+      pending: true,
+    };
+    localNotes.push(note);
+    previewActionActive = true;
+    update();
+    renderConversation(lastConversation);
+    try {
+      note.assistant_message = await undoLastChange();
+    } catch (error) {
+      note.assistant_message = `Nothing was undone (${error?.message || "error"}). Your accepted trip stays as it is.`;
+    } finally {
+      note.pending = false;
+      previewActionActive = false;
+      setLifecycle("answered", note.assistant_message);
+      renderConversation(lastConversation);
+      update();
+    }
+  }
+
   async function startMessage(rawMessage, { clientMessageId = null } = {}) {
     const origin = conversationOrigin();
     if (previewActionActive || (getState().undoPending || getState().mutationRecovery?.blocked || getState().workspaceConflict || getState().workspaceSyncPending)) return toast("Wait for the draft action to finish. Your message has not been sent.", true);
@@ -1186,6 +1262,7 @@ export function createCopilotController({
     if (requestActive || !available()) return;
     const message = rawMessage.trim();
     if (!message) return;
+    if (!clientMessageId && undoLastChange && isUndoRequest(message)) return runLocalUndo(message);
     // A map/day click may still be saving; its revision must land first, or the
     // message is sent at a stale revision and rejected.
     if (settleSelection) {
@@ -1320,6 +1397,8 @@ export function createCopilotController({
     const dock = $("#copilot-dock");
     dock.hidden = false;
     updateDockSemantics();
+    const conversation = $("#conversation");
+    conversation.scrollTop = conversation.scrollHeight;
     $("#copilot-input").focus();
   }
 

@@ -43,6 +43,7 @@ from .copilot import (
     known_place_clarification,
     matched_known_place,
     request_semantic_guard,
+    resume_compound_clarification,
     unsupported_stop_removal,
     validate_copilot_interpretation,
 )
@@ -327,10 +328,16 @@ class OpenAICopilotAdapter:
                 assistant_message="Context validation.",
             ),
         )
-        guarded = request_semantic_guard(context, message)
+        resumed = resume_compound_clarification(context, history, message)
+        guarded = resumed or request_semantic_guard(context, message)
         # Places named in Chinese: the provider says which span names which listed place, and the
         # English names replace those spans before any local check reads the message.
-        if isinstance(context, CopilotContextV2) and CJK_TEXT.search(message) and not named_places(context, message):
+        if (
+            resumed is None
+            and isinstance(context, CopilotContextV2)
+            and CJK_TEXT.search(message)
+            and not named_places(context, message)
+        ):
             from .copilot_memory import interpret_context_request as _context_request
 
             local_gap = is_parser_gap(guarded, message) or (

@@ -811,6 +811,9 @@ def test_public_trial_serves_visitors_without_sign_in_and_still_checks_origin(ho
         created = bundle.client.post("/api/sessions", headers=headers, json={})
         assert created.status_code == 200, created.text
         assert not bundle.auth.calls, "a public trial never asks Supabase"
+        assert bundle.app.state.product_runtime.require_service().isolate_session_trips is True
+        second = bundle.client.post("/api/sessions", headers=headers, json={})
+        assert second.json()["session"]["trip_id"] != created.json()["session"]["trip_id"]
         assert f"sessions/{created.json()['session']['session_id']}.json" in bundle.store.durable
         foreign = bundle.client.post("/api/sessions", headers={**headers, "Origin": "https://foreign.example"}, json={})
         assert foreign.status_code == 403

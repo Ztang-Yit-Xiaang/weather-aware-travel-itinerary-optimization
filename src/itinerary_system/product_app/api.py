@@ -282,7 +282,7 @@ def create_product_app(
         if replay:
             return _mutation_response(service, session, replay, x_session_token)
         day = payload.get("selected_day")
-        if day is not None and day not in service.parent_order_by_day(session.run_id):
+        if day is not None and day not in service.parent_order_by_day(session.run_id, trip_id=session.trip_id):
             proposal = session.proposal or {}
             compiler = service.compiler_for_session(session)
             compiled = (
@@ -302,7 +302,7 @@ def create_product_app(
             ):
                 raise WorkspaceError("invalid_selected_day")
         stop_id = payload.get("selected_stop_id")
-        if stop_id and stop_id not in service.valid_stops(session.run_id):
+        if stop_id and stop_id not in service.valid_stops(session.run_id, trip_id=session.trip_id):
             proposal = session.proposal or {}
             preview_stop = False
             if (
@@ -330,7 +330,7 @@ def create_product_app(
                 raise WorkspaceError("invalid_selected_stop")
         candidate_id = payload.get("selected_candidate_id")
         if candidate_id:
-            capabilities = service.workspace_view(session.run_id)["draft_capabilities"]
+            capabilities = service.workspace_view(session.run_id, trip_id=session.trip_id)["draft_capabilities"]
             valid_candidates = {
                 str(row.get("candidate_id") or "")
                 for row in capabilities.get("candidate_choices") or ()
@@ -342,7 +342,8 @@ def create_product_app(
         if (
             segment_id
             and segment_id not in service.valid_segments(session.run_id)
-            and segment_id not in service.valid_segments_for_plan(session.run_id, session.accepted_plan_id)
+            and segment_id
+            not in service.valid_segments_for_plan(session.run_id, session.accepted_plan_id, trip_id=session.trip_id)
         ):
             proposal = session.proposal or {}
             preview_segment = False
@@ -544,13 +545,13 @@ def create_product_app(
                 return _mutation_response(service, session, replay, x_session_token)
             service.ensure_editable_baseline(session)
             _, view = service.load(session.run_id)
-            capabilities = service.workspace_view(session.run_id)["draft_capabilities"]
+            capabilities = service.workspace_view(session.run_id, trip_id=session.trip_id)["draft_capabilities"]
             operation = service.workspace.add_operation(
                 session,
                 {**rows[0], "expected_revision": payload["expected_revision"]},
                 additional_operations=tuple(rows[1:]),
                 mutation_request=payload if "mutation_id" in payload else None,
-                valid_stop_ids=service.valid_stops(session.run_id),
+                valid_stop_ids=service.valid_stops(session.run_id, trip_id=session.trip_id),
                 day_count=view["trip"]["day_count"],
                 parent_stop_ids=set(capabilities.get("parent_targets") or ()),
                 candidate_ids={
@@ -563,14 +564,16 @@ def create_product_app(
                     for row in capabilities.get("candidate_choices") or ()
                     if isinstance(row, dict) and row.get("candidate_id") and row.get("replaces_stop_id")
                 },
-                route_leg_ids=service.valid_segments_for_plan(session.run_id, session.accepted_plan_id),
-                protected_stop_ids=service.protected_stop_ids(session.run_id),
-                parent_day_by_stop=service.parent_day_by_stop(session.run_id),
-                parent_order_by_day=service.parent_order_by_day(session.run_id),
-                parent_duration_by_stop=service.parent_duration_by_stop(session.run_id),
-                parent_time_window_by_stop=service.parent_time_window_by_stop(session.run_id),
-                parent_role_by_stop=service.parent_role_by_stop(session.run_id),
-                role_constraints_by_stop=service.role_constraints_by_stop(session.run_id),
+                route_leg_ids=service.valid_segments_for_plan(
+                    session.run_id, session.accepted_plan_id, trip_id=session.trip_id
+                ),
+                protected_stop_ids=service.protected_stop_ids(session.run_id, trip_id=session.trip_id),
+                parent_day_by_stop=service.parent_day_by_stop(session.run_id, trip_id=session.trip_id),
+                parent_order_by_day=service.parent_order_by_day(session.run_id, trip_id=session.trip_id),
+                parent_duration_by_stop=service.parent_duration_by_stop(session.run_id, trip_id=session.trip_id),
+                parent_time_window_by_stop=service.parent_time_window_by_stop(session.run_id, trip_id=session.trip_id),
+                parent_role_by_stop=service.parent_role_by_stop(session.run_id, trip_id=session.trip_id),
+                role_constraints_by_stop=service.role_constraints_by_stop(session.run_id, trip_id=session.trip_id),
             )
             if "mutation_id" in payload:
                 return _mutation_response(

@@ -86,6 +86,8 @@ class ProductRuntimeConfig:
     openai_history_characters: int = 12_000
     # A rolling 7-day cap on paid model spend in USD; None means no cap (local use).
     openai_weekly_budget_usd: Decimal | None = None
+    # Public trial: each new session gets its own trip instead of the run's shared one.
+    isolate_session_trips: bool = False
     enable_legacy: bool = False
     additional_allowed_authorities: tuple[str, ...] = ()
 

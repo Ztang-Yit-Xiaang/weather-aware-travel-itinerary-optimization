@@ -1461,13 +1461,21 @@ class WorkspaceStore:
         text = str(value or "").strip()
         return text or None
 
-    @staticmethod
-    def _is_expired(session: ProductSession, *, lifetime: timedelta | None = None) -> bool:
+    def _is_expired(self, session: ProductSession, *, lifetime: timedelta | None = None) -> bool:
+        # An instance may shorten SESSION_TTL (public-trial visitors); the class value is the default.
         try:
             last_accessed = datetime.fromisoformat(session.last_accessed_at)
         except ValueError:
             return True
-        return datetime.now(UTC) - last_accessed > (WorkspaceStore.SESSION_TTL if lifetime is None else lifetime)
+        return datetime.now(UTC) - last_accessed > (self.SESSION_TTL if lifetime is None else lifetime)
+
+    def live_trip_ids(self) -> set[str]:
+        """Trips of the sessions that have not expired."""
+        with self._lock:
+            with self._snapshots.locked():
+                self._refresh_locked()
+                self._purge_expired_locked()
+                return {session.trip_id for session in self._sessions.values() if not self._is_expired(session)}
 
     def _evict_idle_session_locked(self) -> None:
         # The caller holds the shared layout lock and has just refreshed every

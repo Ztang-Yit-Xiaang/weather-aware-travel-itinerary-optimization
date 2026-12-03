@@ -317,6 +317,7 @@ def create_hosted_app(
         openai_api_key=settings.openai_api_key,
         openai_model=settings.openai_model,
         openai_weekly_budget_usd=settings.openai_weekly_budget_usd,
+        isolate_session_trips=settings.public_trial,
     )
     runtime = HostedProductRuntime(config, router)
     from .api import create_product_app

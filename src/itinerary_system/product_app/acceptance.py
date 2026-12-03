@@ -7,6 +7,7 @@ import json
 import math
 import os
 import re
+import shutil
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass
@@ -285,6 +286,39 @@ class AcceptanceStore:
         except StateLockTimeoutError:
             raise AcceptanceError("acceptance_lock_timeout", 503) from None
         except OSError:
+            raise AcceptanceError("acceptance_store_unavailable", 503) from None
+
+    def trip_ids(self) -> tuple[str, ...]:
+        """The trip of every stored accepted-trip pointer."""
+        found = []
+        for path in sorted(self.workspaces_dir.glob("*.json")):
+            try:
+                found.append(str(LocalStateLayout._read_json_file(path)["trip_id"]))
+            except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
+                continue
+        return tuple(found)
+
+    def discard_trip(self, trip_id: str) -> None:
+        """Delete one trip's pointer, decision ledger, pending transaction and decision snapshots.
+
+        Used only for public-trial visitor trips whose session is gone; a registered trip is
+        never discarded.
+        """
+        self._validate_identifier(trip_id, "acceptance_trip_invalid")
+        try:
+            with self._lock(trip_id):
+                ledger = self._ledger_path(trip_id)
+                if ledger.is_file():
+                    for line in ledger.read_text(encoding="utf-8").splitlines():
+                        decision_id = json.loads(line).get("decision_id") if line.strip() else None
+                        if isinstance(decision_id, str) and _DECISION_ID.fullmatch(decision_id):
+                            self._snapshot_path(decision_id).unlink(missing_ok=True)
+                    shutil.rmtree(ledger.parent, ignore_errors=True)
+                self._transaction_path(trip_id).unlink(missing_ok=True)
+                self._pointer_path(trip_id).unlink(missing_ok=True)
+        except StateLockTimeoutError:
+            raise AcceptanceError("acceptance_lock_timeout", 503) from None
+        except (OSError, ValueError):
             raise AcceptanceError("acceptance_store_unavailable", 503) from None
 
     def load_snapshot(self, decision_id: str) -> dict[str, Any]:
@@ -705,7 +739,9 @@ class AcceptanceStore:
         handle = temporary.open("x", encoding="utf-8", newline="\n")
         try:
             with handle:
-                handle.write(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
+                # Compact: a snapshot holds the accepted plan's road geometry (about 1.3 MB);
+                # indenting it made each file about 4.6 MB in the size-bounded hosted store.
+                handle.write(json.dumps(payload, separators=(",", ":"), sort_keys=True, ensure_ascii=False) + "\n")
                 handle.flush()
                 os.fsync(handle.fileno())
             os.link(temporary, path)

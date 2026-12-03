@@ -313,7 +313,7 @@ def test_all_current_literal_dynamic_and_responsive_bindings_have_exact_explicit
     registry = json.loads((gates.ROOT / "configs/e2e1_interaction_coverage.json").read_text())
     rows = gates.source_controls()
     mapped, unmatched, stale = gates.binding_inventory(registry, rows)
-    assert len(rows) == len(mapped) == 114 and unmatched == stale == []
+    assert len(rows) == len(mapped) == 121 and unmatched == stale == []
     added = {
         row["binding_id"]: row["required_execution_selectors"]
         for row in mapped
@@ -360,7 +360,7 @@ def test_all_current_literal_dynamic_and_responsive_bindings_have_exact_explicit
     }
     assert all(row["required_execution_selectors"] == [row["source_selector"]] for row in recovery.values())
     dynamic = [row for row in mapped if row["source_selector"] is None]
-    assert len(dynamic) == 16
+    assert len(dynamic) == 17
     assert next(row for row in dynamic if row["binding_id"] == "compare_responsive")["kind"] == "responsive_lifecycle"
     assert next(row for row in mapped if row["binding_id"] == "navigate_global")["required_execution_selectors"] == [
         prefix + '[data-route="/app/' + route + '"]'

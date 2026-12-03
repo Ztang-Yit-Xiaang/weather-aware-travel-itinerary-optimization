@@ -102,6 +102,7 @@ _SAFE_MESSAGES = {
     "openai_timeout": "OpenAI did not respond within the request deadline.",
     "openai_rate_limited": "OpenAI is temporarily rate limited. Try again later.",
     "openai_quota_exhausted": "OpenAI API quota or credits are unavailable.",
+    "copilot_weekly_budget_reached": "This week's Copilot budget is used up. Try again later; nothing was changed.",
     "openai_provider_unavailable": "OpenAI is temporarily unavailable. Try again later.",
     "openai_invalid_structured_output": "OpenAI returned an unusable structured response.",
 }
@@ -109,6 +110,7 @@ _SAFE_MESSAGES = {
 _SAFE_DIAGNOSTIC_CODES = frozenset(
     {
         "local_not_configured",
+        "local_spend_limit_reached",
         "local_timeout",
         "parsed_output_missing",
         "provider_authentication_rejected",
@@ -291,6 +293,7 @@ class OpenAICopilotAdapter:
         history_characters: int = 12_000,
         reasoning_effort: Literal["low", "medium"] = "low",
         client: Any | None = None,
+        spend_budget: Any | None = None,
     ) -> None:
         if not isinstance(model, str) or not model.strip():
             raise ValueError("openai_model_invalid")
@@ -311,6 +314,8 @@ class OpenAICopilotAdapter:
         self.history_characters = history_characters
         self.reasoning_effort = reasoning_effort
         self._client = client
+        self._spend_budget = spend_budget
+        self._budgeted_client: Any | None = None
 
     def __repr__(self) -> str:
         return f"{type(self).__name__}(model={self.model!r}, timeout_seconds={self.timeout_seconds!r})"
@@ -492,6 +497,22 @@ class OpenAICopilotAdapter:
         )
 
     def _require_client(self) -> Any:
+        # With a spend budget every model call is checked before it starts and charged after.
+        if self._spend_budget is not None:
+            if self._budgeted_client is None:
+                from .provider_spend import BudgetedClient
+
+                self._budgeted_client = BudgetedClient(
+                    self._raw_client(),
+                    self._spend_budget,
+                    lambda: OpenAICopilotError(
+                        "copilot_weekly_budget_reached", 429, diagnostic_code="local_spend_limit_reached"
+                    ),
+                )
+            return self._budgeted_client
+        return self._raw_client()
+
+    def _raw_client(self) -> Any:
         if self._client is not None:
             return self._client
         if not self._api_key.strip():

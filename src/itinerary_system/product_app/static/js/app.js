@@ -4080,7 +4080,7 @@ function applyRuntimeAvailability() {
 
 function bindEvents() {
   const signOut = $("#hosted-sign-out");
-  signOut.hidden = window.PRODUCT_DEPLOYMENT?.static_frontend !== true;
+  signOut.hidden = window.PRODUCT_DEPLOYMENT?.static_frontend !== true || window.PRODUCT_DEPLOYMENT?.public_trial === true;
   if (!signOut.hidden) signOut.addEventListener("click", () => {
     signOutHosted();
     location.reload();

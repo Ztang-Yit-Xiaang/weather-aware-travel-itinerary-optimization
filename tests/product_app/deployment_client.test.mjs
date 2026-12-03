@@ -551,3 +551,24 @@ test("explicit sign-in after an API auth denial reloads the workspace without re
   assert.equal(h.calls.length, 3, "only the initial sign-in, denied action, and explicit second sign-in run");
   assert.ok(h.storage.getItem(savedKey(h)));
 });
+
+test("a public trial needs no sign-in and sends API calls to the API origin without a token", async () => {
+  const calls = [];
+  const client = createDeploymentClient({
+    config: {...CONFIG, public_trial: true},
+    location: new URL(PAGE),
+    fetch: async (input, options) => { calls.push({input, options}); return json({ok: true}); },
+    storage: memory(),
+    document: null,
+  });
+  await client.ensureHostedLogin();
+  const response = await client.productFetch("/api/sessions", {method: "POST", body: "{}"});
+  assert.equal(response.status, 200);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].input, "https://api.example.test/api/sessions");
+  assert.equal(new Headers(calls[0].options.headers).has("Authorization"), false);
+  assert.equal(calls[0].options.credentials, "omit");
+  assert.throws(() => createDeploymentClient({
+    config: {...CONFIG, public_trial: "yes"}, location: new URL(PAGE), fetch: async () => json({}),
+  }), /sign-in configuration is invalid/);
+});

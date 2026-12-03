@@ -235,6 +235,16 @@ class _StoredSnapPreview:
     consumed: bool = False
 
 
+def _weekly_spend_budget(runtime_config: ProductRuntimeConfig) -> Any:
+    """The shared weekly cap on paid model spend, or None when the configuration sets no cap."""
+    limit = getattr(runtime_config, "openai_weekly_budget_usd", None)
+    if limit is None:
+        return None
+    from .provider_spend import WeeklySpendBudget
+
+    return WeeklySpendBudget(runtime_config.state_root / "provider_budget" / "openai-spend.json", limit_usd=limit)
+
+
 class ProductService:
     MAX_STORED_SNAP_PREVIEWS = 128
 
@@ -1482,6 +1492,7 @@ class ProductService:
                 timeout_seconds=runtime_config.openai_timeout_seconds,
                 history_messages=runtime_config.openai_history_messages,
                 history_characters=runtime_config.openai_history_characters,
+                spend_budget=_weekly_spend_budget(runtime_config),
             )
         except Exception:  # noqa: BLE001 - construction details remain server-only
             self.copilot_unavailable_code = "openai_transport_unavailable"
@@ -1657,6 +1668,7 @@ class ProductService:
             "openai_timeout",
             "openai_rate_limited",
             "openai_quota_exhausted",
+            "copilot_weekly_budget_reached",
             "openai_provider_unavailable",
             "openai_invalid_structured_output",
             "copilot_interpretation_invalid",
@@ -1670,6 +1682,7 @@ class ProductService:
             "openai_timeout": 504,
             "openai_rate_limited": 429,
             "openai_quota_exhausted": 429,
+            "copilot_weekly_budget_reached": 429,
             "openai_invalid_structured_output": 502,
             "copilot_interpretation_invalid": 422,
         }.get(code, 503)
@@ -1684,6 +1697,7 @@ class ProductService:
             "openai_timeout": "OpenAI Copilot did not respond before the local timeout.",
             "openai_rate_limited": "OpenAI Copilot is temporarily rate limited. Try again later.",
             "openai_quota_exhausted": "OpenAI API quota or credits are unavailable for this project.",
+            "copilot_weekly_budget_reached": "This week's Copilot budget is used up. Try again later; nothing was changed.",
             "openai_invalid_structured_output": "OpenAI returned a response that could not be safely interpreted.",
             "copilot_interpretation_invalid": "The Copilot result referenced unsupported itinerary data.",
         }.get(code, "Copilot is temporarily unavailable. No itinerary state was changed.")

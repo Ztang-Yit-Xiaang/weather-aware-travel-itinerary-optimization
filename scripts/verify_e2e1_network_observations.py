@@ -15,6 +15,97 @@ def require(condition, reason):
     core._require(condition, "e2e1_network_" + reason)
 
 
+def is_fake_sdk_stream_abort(record, chat_urls):
+    """Only the separately verified fake-SDK POST stream can be interrupted."""
+    if not isinstance(record, dict) or set(record) != {
+        "event",
+        "url",
+        "method",
+        "resource_type",
+        "phase",
+        "observed_at",
+        "range",
+        "failure",
+        "http_status",
+    }:
+        return False
+    if not all(
+        isinstance(record[key], str) and record[key]
+        for key in ("url", "method", "resource_type", "phase", "observed_at")
+    ):
+        return False
+    try:
+        timed = datetime.fromisoformat(record["observed_at"]).utcoffset() is not None
+    except (ValueError, TypeError, AttributeError):
+        return False
+    return (
+        timed
+        and record["event"] == "request_failed"
+        and record["method"] == "POST"
+        and record["resource_type"] in {"fetch", "xhr"}
+        and record["phase"] == "conversation_journey"
+        and record["url"] in chat_urls
+        and record["failure"] == "net::ERR_ABORTED"
+        and record["range"] is None
+        and record["http_status"] is None
+    )
+
+
+def verify_settled_map_network(base, base_url, expected_ack, context):
+    """Bind every raw observation to a final real map, then a closed-context seal."""
+    require(base.is_absolute(), "settled_root_not_absolute")
+    records = json.loads((base / "network_failures.json").read_text(encoding="utf-8"))
+    require(isinstance(records, list), "records_invalid")
+    proof = core._load(base / "network_settled.json")
+    require(
+        set(proof)
+        == {"schema_version", "context", "phase", "ack", "raw_record_count", "context_closed", "completed_at"}
+        and proof["schema_version"] == "conversation-network-settled-v1"
+        and proof["context"] == context
+        and proof["phase"] == "network_settled"
+        and proof["ack"] == expected_ack
+        and proof["context_closed"] is True
+        and type(proof["raw_record_count"]) is int
+        and proof["raw_record_count"] == len(records),
+        "settled_scope_unbound",
+    )
+    assets = core._load(base / "map_asset_sources.json")
+    ready = core._load(base / "network_settled.readiness.json")
+    verify_asset_observation(assets, expected_ack, context, phase="network_settled")
+    checked = verify(
+        base,
+        base_url,
+        records,
+        {"sources": assets["vector_sources"], "sprite": assets["sprite"]},
+        asset_observation=assets,
+    )
+    stamp = core._isolation_timestamp
+    # verify() already enforces the exact observed asset URL/method/type/status policy.
+    require(
+        assets["map_dataset"]["mapReadyAt"] == ready["map_ready_at"]
+        and ready["rendered_plan_id"] == expected_ack["active_plan_id"]
+        and ready["rendered_geometry_hash"] == expected_ack["rendered_geometry_hash"]
+        and all(stamp(row["observed_at"]) <= stamp(ready["map_ready_at"]) for row in records)
+        and stamp(ready["map_ready_at"])
+        <= stamp(ready["screenshot_started_at"])
+        <= stamp(ready["screenshot_completed_at"])
+        <= stamp(assets["observed_at"])
+        <= stamp(proof["completed_at"]),
+        "settled_ack_not_fresh",
+    )
+    coverage = ready.get("visible_tile_area_coverage_ratio")
+    require(
+        ready.get("stable_readiness_before_and_after") is True
+        and ready.get("coverage_method") == "loaded_tile_projected_union_area_v1"
+        and type(coverage) in {int, float}
+        and math.isfinite(coverage)
+        and 0.95 <= coverage <= 1
+        and (base / "network_settled.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n"),
+        "settled_capture_not_ready",
+    )
+    return {**checked, "completed_at": proof["completed_at"]}
+
+
 def verify_classification(document, records, configuration, rendered_style):
     """Only exact local-map GET cancellations can be nonblocking observations."""
     require(isinstance(configuration, dict) and isinstance(rendered_style, dict), "source_invalid")

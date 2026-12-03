@@ -127,7 +127,8 @@ export function createMutationRecovery({api, storage, key, getSession, onChange 
       // These initial-request rejections occur before the new ID can commit.
       // Once an attempt times out, a later rejection cannot settle that older
       // attempt: the explicit status/refresh sequence must resolve it instead.
-      if (firstAttempt && error.status === 409 && ["stale_session_revision", "mutation_receipt_limit_reached", "mutation_workspace_changed"].includes(error.code)) clear();
+      if (firstAttempt && error.status === 409 && ["stale_session_revision", "mutation_receipt_limit_reached", "mutation_workspace_changed", "product_client_build_mismatch"].includes(error.code)) clear();
+      if (firstAttempt && error.status === 503 && error.code === "product_server_build_changed") clear();
       if (firstAttempt && record.action === "selection" && [400, 422].includes(error.status)
           && ["invalid_selected_day", "invalid_selected_stop", "invalid_selected_segment", "invalid_selected_candidate", "invalid_selected_alternative"].includes(error.code)) clear();
       throw error;

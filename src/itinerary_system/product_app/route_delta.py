@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
+import re
 from copy import deepcopy
-from dataclasses import asdict
+from dataclasses import asdict, fields
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -13,6 +15,85 @@ from typing import Any
 from ..routing import ROAD_ROUTE_CACHE_FILENAME, freeze_route_evidence_bundle
 from ..routing.matrix import load_route_matrix_from_cache, validate_route_matrix
 from .workspace import WorkspaceError
+
+
+def edit_route_evidence(base: dict[str, Any], cells: list[dict[str, Any]]) -> dict[str, Any]:
+    """Bind only additional directed roads; registered evidence remains immutable."""
+    payload = {
+        "schema_version": "product-edit-route-evidence-v1",
+        "base_matrix_id": base["matrix_id"],
+        "base_content_sha256": base["source_content_sha256"],
+        "context_snapshot_id": base["context_snapshot_id"],
+        "cells": json.loads(json.dumps(cells, allow_nan=False)),
+    }
+    digest = hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    ).hexdigest()
+    return {**payload, "content_hash": digest}
+
+
+def apply_edit_route_evidence(base: dict[str, Any], evidence: dict[str, Any]) -> dict[str, Any]:
+    from ..routing.matrix import RouteMatrixCell
+    from .routing_runtime import valid_runtime_route_provenance
+
+    if (
+        not isinstance(evidence, dict)
+        or not isinstance(evidence.get("cells"), list)
+        or not 1 <= len(evidence["cells"]) <= 256
+    ):
+        raise WorkspaceError("route_edit_evidence_invalid", 409)
+    try:
+        expected = edit_route_evidence(base, evidence["cells"])
+    except (ValueError, TypeError) as exc:
+        raise WorkspaceError("route_edit_evidence_invalid", 409) from exc
+    if evidence != expected or not evidence["cells"]:
+        raise WorkspaceError("route_edit_evidence_invalid", 409)
+    pairs = {(row["origin_id"], row["destination_id"]) for row in base["cells"]}
+    nodes = set(base["entity_ids"])
+    for row in evidence["cells"]:
+        try:
+            if not isinstance(row, dict) or any(
+                type(row.get(k)) not in {int, float} for k in ("distance_m", "duration_s")
+            ):
+                raise ValueError("invalid road values")
+            if set(row) != {field.name for field in fields(RouteMatrixCell)}:
+                raise ValueError("incomplete road evidence")
+            cell = RouteMatrixCell(**row)
+            pair = cell.origin_id, cell.destination_id
+            cell.require_publication_eligible()
+            if (
+                pair in pairs
+                or pair != (row["origin_id"], row["destination_id"])
+                or cell.route_leg_id != f"leg_{cell.origin_id}_{cell.destination_id}"
+                or not isinstance(row["query_hash"], str)
+                or re.fullmatch(r"[0-9a-f]{64}", row["query_hash"]) is None
+                or not set(pair) <= nodes
+                or row.get("road_validated") is not True
+                or row.get("fallback_used") is not False
+                or cell.context_snapshot_id != base["context_snapshot_id"]
+                or not valid_runtime_route_provenance(cell)
+                or len(cell.geometry) < 2
+                or any(
+                    len(point) != 2
+                    or any(
+                        isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in point
+                    )
+                    or not (-90 <= point[0] <= 90 and -180 <= point[1] <= 180)
+                    for point in cell.geometry
+                )
+            ):
+                raise ValueError("invalid additive road")
+            pairs.add(pair)
+        except (ValueError, TypeError, KeyError) as exc:
+            raise WorkspaceError("route_edit_evidence_invalid", 409) from exc
+    digest = evidence["content_hash"]
+    return {
+        **base,
+        "cells": [*base["cells"], *deepcopy(evidence["cells"])],
+        "matrix_id": "route_matrix_edit_" + digest[:16],
+        "source_bundle_id": "route_bundle_edit_" + digest[:16],
+        "source_content_sha256": digest,
+    }
 
 
 def _sha256(path: Path) -> str:

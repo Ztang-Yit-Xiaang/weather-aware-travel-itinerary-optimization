@@ -70,11 +70,30 @@ def _case(orphan=False, count=1):
             "selected_segment_id": None,
             "selected_day": 5 if orphan else 6,
         }
+        request = {
+            "expected_revision": current["revision"],
+            "mutation_id": f"mutation_{current['revision']:032x}",
+        }
+        mutation_receipt = {
+            "mutation_id": request["mutation_id"],
+            "action": "undo",
+            "expected_revision": current["revision"],
+            "committed_revision": after["revision"],
+            "request_sha256": hashlib.sha256(
+                json.dumps(
+                    {"action": "undo", "payload": request},
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    ensure_ascii=False,
+                    allow_nan=False,
+                ).encode("utf-8")
+            ).hexdigest(),
+        }
         wire = _http(
             "POST",
             "/draft/undo",
-            {"expected_revision": current["revision"]},
-            {"undone": current["draft"][-1], "session": after},
+            request,
+            {"undone": current["draft"][-1], "session": after, "mutation_receipt": mutation_receipt},
         )
         undos.append(wire)
         records.append(wire)
@@ -152,16 +171,85 @@ def test_selection_receipt_preserves_valid_context_and_clears_orphans(tmp_path, 
         "extra_api",
         "invented_api_inventory",
         "false_assertions",
+        "missing_mutation_id",
+        "invalid_mutation_id",
+        "extra_request_field",
+        "missing_mutation_receipt",
+        "extra_response_field",
+        "receipt_mutation_id",
+        "receipt_action",
+        "receipt_expected_revision",
+        "receipt_committed_revision",
+        "receipt_request_hash",
+        "receipt_extra_field",
+        "reused_mutation_id",
     ],
 )
 def test_selection_receipt_rejects_inconsistent_or_fabricated_evidence(tmp_path, mutation):
-    case = _case()
+    case = _case(count=2 if mutation == "reused_mutation_id" else 1)
     _, receipt, records, geography = case
     expected_code = None
     if mutation == "before_session":
         receipt["before_session"]["selected_stop_id"] = "foreign"
     elif mutation == "wire_list":
         receipt["undo_http"] = []
+    elif mutation in {
+        "missing_mutation_id",
+        "invalid_mutation_id",
+        "extra_request_field",
+        "missing_mutation_receipt",
+        "extra_response_field",
+        "receipt_mutation_id",
+        "receipt_action",
+        "receipt_expected_revision",
+        "receipt_committed_revision",
+        "receipt_request_hash",
+        "receipt_extra_field",
+        "reused_mutation_id",
+    }:
+        wire = records[-1]
+        request = json.loads(wire["request_body_utf8"])
+        payload = json.loads(wire["response_body_utf8"])
+        if mutation == "missing_mutation_id":
+            request.pop("mutation_id")
+        elif mutation == "invalid_mutation_id":
+            request["mutation_id"] = "mutation_not_hex"
+            payload["mutation_receipt"]["mutation_id"] = request["mutation_id"]
+        elif mutation == "extra_request_field":
+            request["unexpected"] = True
+        elif mutation == "reused_mutation_id":
+            request["mutation_id"] = json.loads(records[-2]["request_body_utf8"])["mutation_id"]
+            payload["mutation_receipt"]["mutation_id"] = request["mutation_id"]
+        elif mutation == "missing_mutation_receipt":
+            payload.pop("mutation_receipt")
+        elif mutation == "extra_response_field":
+            payload["unexpected"] = True
+        else:
+            field, value = {
+                "receipt_mutation_id": ("mutation_id", "mutation_" + "f" * 32),
+                "receipt_action": ("action", "operations"),
+                "receipt_expected_revision": ("expected_revision", 0),
+                "receipt_committed_revision": ("committed_revision", payload["session"]["revision"] + 1),
+                "receipt_request_hash": ("request_sha256", "f" * 64),
+                "receipt_extra_field": ("unexpected", True),
+            }[mutation]
+            payload["mutation_receipt"][field] = value
+        if mutation in {"missing_mutation_id", "invalid_mutation_id", "extra_request_field", "reused_mutation_id"}:
+            payload["mutation_receipt"]["request_sha256"] = hashlib.sha256(
+                json.dumps(
+                    {"action": "undo", "payload": request},
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    ensure_ascii=False,
+                    allow_nan=False,
+                ).encode("utf-8")
+            ).hexdigest()
+        wire["request_body_utf8"] = json.dumps(request)
+        wire["request_body_sha256"] = hashlib.sha256(wire["request_body_utf8"].encode()).hexdigest()
+        wire["response_body_utf8"] = json.dumps(payload)
+        wire["response_body_sha256"] = hashlib.sha256(wire["response_body_utf8"].encode()).hexdigest()
+        receipt["undo_http"] = deepcopy(records[1:])
+        expected_code = "undo_selection_revision_unbound"
     elif mutation in {
         "wire_hash",
         "request_revision",
@@ -175,7 +263,9 @@ def test_selection_receipt_rejects_inconsistent_or_fabricated_evidence(tmp_path,
         if mutation == "wire_hash":
             wire["response_body_sha256"] = "f" * 64
         elif mutation == "request_revision":
-            wire["request_body_utf8"] = json.dumps({"expected_revision": 0})
+            request = json.loads(wire["request_body_utf8"])
+            request["expected_revision"] = 0
+            wire["request_body_utf8"] = json.dumps(request)
             wire["request_body_sha256"] = hashlib.sha256(wire["request_body_utf8"].encode()).hexdigest()
         else:
             payload = json.loads(wire["response_body_utf8"])

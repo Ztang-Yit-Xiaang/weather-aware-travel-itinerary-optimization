@@ -78,12 +78,12 @@ def test_nested_response_callback_does_not_overwrite_exact_io(tmp_path, filename
 
     def read_body(response, *, response_body=None):
         if response.url.endswith("/outer"):
-            namespace["record"](SimpleNamespace(url="http://127.0.0.1:8127/api/inner"))
+            namespace["record"](SimpleNamespace(url="http://127.0.0.1:8127/api/inner", status=200))
         return {"url": response.url, "method": "GET", "response_status_code": 200}
 
     namespace["_http_record"] = read_body
     exec(compile(ast.Module(body=[callback], type_ignores=[]), filename, "exec"), namespace)
-    namespace["record"](SimpleNamespace(url="http://127.0.0.1:8127/api/outer"))
+    namespace["record"](SimpleNamespace(url="http://127.0.0.1:8127/api/outer", status=200))
     assert len(index) == len({row["file"] for row in index}) == 2
     assert len(list(tmp_path.glob("http_*.json"))) == 2
     for row in index:

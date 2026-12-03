@@ -8,8 +8,9 @@ import test from "node:test";
 // production normalizer rather than a test-built approximation of the response.
 const evidenceDir = process.env.RUNTIME_PREVIEW_EVIDENCE_DIR;
 assert.ok(evidenceDir, "RUNTIME_PREVIEW_EVIDENCE_DIR must identify a live_copilot_chat evidence directory");
+assert.ok(process.env.RUNTIME_PREVIEW_WORKSPACE_IO, "RUNTIME_PREVIEW_WORKSPACE_IO must identify the matching captured parent workspace");
 function loadHttp(name) {
-  const record = JSON.parse(readFileSync(path.join(evidenceDir, name), "utf8"));
+  const record = JSON.parse(readFileSync(path.resolve(evidenceDir, name), "utf8"));
   assert.equal(record.response_status_code, 200, name);
   for (const kind of ["request", "response"]) {
     assert.equal(createHash("sha256").update(record[`${kind}_body_utf8`]).digest("hex"), record[`${kind}_body_sha256`], `${name} exact ${kind} bytes`);
@@ -20,6 +21,12 @@ const draft = loadHttp("product_draft_http_io.json");
 const preview = loadHttp("product_preview_http_io.json");
 const actual = preview.payload;
 const before = draft.payload.session;
+const workspace = loadHttp(process.env.RUNTIME_PREVIEW_WORKSPACE_IO);
+assert.equal(workspace.payload.session.session_id, before.session_id);
+assert.equal(workspace.payload.session.accepted_plan_id, before.accepted_plan_id);
+assert.equal(new URL(workspace.record.url).origin, new URL(preview.record.url).origin);
+assert.equal(workspace.payload.workspace.geography.plans.find(plan => plan.plan_id === before.accepted_plan_id)?.content_hash,
+  actual.proposal.parent_plan_content_hash, "Captured workspace binds the exact accepted parent");
 assert.equal(draft.record.method, "POST");
 assert.equal(preview.record.method, "POST");
 assert.equal(new URL(preview.record.url).pathname, `/api/sessions/${before.session_id}/preview`);
@@ -42,7 +49,7 @@ const start = source.indexOf("const TYPED_EDIT_OPERATIONS");
 const end = source.indexOf("function safeExternalLink");
 assert.ok(start >= 0 && end > start);
 const normalize = new Function("state", `${source.slice(start, end)}\nreturn normalizeEvaluatedPreviewResponse;`)(
-  { workspace: { timeline: [] }, session: before },
+  { workspace: workspace.payload.workspace, session: before },
 );
 assert.ok(await normalize(structuredClone(actual), structuredClone(expected)), "Actual website preview must pass the complete production normalizer before adversarial checks");
 

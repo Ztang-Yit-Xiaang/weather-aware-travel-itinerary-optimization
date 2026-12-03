@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -123,3 +124,61 @@ def test_future_runner_normalizes_output_before_execution(tmp_path: Path, monkey
     assert captured["output_dir"] == (tmp_path / relative).resolve()
     assert module.v2.build_source_snapshot is original_builder
     assert "scripts/run_live_copilot_prompt_evaluation_v3.py" in module.SOURCE_INPUTS
+
+
+@pytest.mark.parametrize("exact_io", [False, True])
+def test_live_writers_record_local_guard_without_provider_metadata(
+    monkeypatch: pytest.MonkeyPatch, exact_io: bool
+) -> None:
+    runner = load_runner()
+    base = runner.base
+    target = runner if exact_io else base
+    clients = []
+
+    class NoProviderClient:
+        def __init__(self, **kwargs):
+            self.http_client = kwargs.get("http_client")
+            self.calls = 0
+            self.closed = False
+            self.responses = SimpleNamespace(parse=self.parse)
+            clients.append(self)
+
+        async def parse(self, **kwargs):
+            self.calls += 1
+            raise AssertionError("A local guard must not request a provider response")
+
+        async def close(self):
+            if self.http_client is not None:
+                await self.http_client.aclose()
+            self.closed = True
+
+    # Isolate the real local writer path; the complete mixed corpus is tested separately.
+    monkeypatch.setattr(base, "LIVE_SUBSET_CASE_IDS", ("keep_01",))
+    monkeypatch.setitem(base.evaluate_results.__globals__, "LIVE_SUBSET_CASE_IDS", ("keep_01",))
+    monkeypatch.setattr(target, "AsyncOpenAI", NoProviderClient)
+    corpus = base.load_corpus(base.DEFAULT_CORPUS)
+    evaluate = runner.evaluate_effort if exact_io else base._evaluate_effort
+    output = asyncio.run(
+        evaluate(
+            corpus=corpus,
+            corpus_path=base.DEFAULT_CORPUS,
+            model="gpt-5.4-mini",
+            api_key="unused",
+            timeout_seconds=30,
+            effort="low",
+            source_snapshot=target.build_source_snapshot(),
+        )
+    )
+    summary, document = output[:2]
+    assert summary["total_cases"] == summary["local_guard_cases"] == 1
+    assert summary["provider_attempts_total"] == 0
+    record = document["records"][0]
+    assert record["case_evidence_schema"] == base.LOCAL_GUARD_RECORD_SCHEMA
+    assert record["attempt_count"] == record["input_tokens"] == record["output_tokens"] == 0
+    assert all(
+        record[field] is None for field in ("provider_model", "provider_created_at", "provider_response_id_sha256")
+    )
+    assert len(clients) == 1 and clients[0].calls == 0 and clients[0].closed
+    if exact_io:
+        assert summary["transport_attempts_total"] == 0
+        assert output[2]["records"] == []

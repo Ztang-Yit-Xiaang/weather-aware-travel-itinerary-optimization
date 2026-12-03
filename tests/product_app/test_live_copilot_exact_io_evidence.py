@@ -4,11 +4,14 @@ import hashlib
 import importlib.util
 import json
 from datetime import UTC, datetime
+from importlib import import_module
 from pathlib import Path
 from uuid import uuid4
 
 import pytest
 from test_live_copilot_prompt_evaluation import _live_records
+
+from itinerary_system.product_app.copilot_prompt import PROMPT_VERSION, prompt_sha256
 
 ROOT = Path(__file__).resolve().parents[2]
 VERIFIER = ROOT / "scripts" / "verify_live_copilot_prompt_evidence_v4.py"
@@ -32,7 +35,7 @@ def write_document(verifier, path: Path, document: dict) -> None:
     )
 
 
-def current_fixture(verifier, tmp_path: Path) -> Path:
+def current_fixture(verifier, tmp_path: Path, *, local_guard: bool = False) -> Path:
     """Synthetic verifier input, not rebadged historical paid-call evidence.
 
     The old fixed-24 contract intentionally uses V1 context/schema. Build its
@@ -63,10 +66,13 @@ def current_fixture(verifier, tmp_path: Path) -> Path:
     summaries, exact_hashes = {}, {}
     for effort in ("low", "medium"):
         controls = runner.base.build_request_controls(model="gpt-5.6-terra", effort=effort, timeout_seconds=30)
-        records = _live_records(runner.base, corpus, effort=effort)
+        records = _live_records(runner.base, corpus, effort=effort, local_guard=local_guard)
         transport = []
-        for sequence, record in enumerate(records, 1):
+        for record in records:
             record["source_snapshot_sha256"] = source["content_hash"]
+            if record["case_evidence_schema"] == runner.base.LOCAL_GUARD_RECORD_SCHEMA:
+                continue
+            sequence = len(transport) + 1
             case = cases[record["case_id"]]
             context = runner.base._context(corpus["context_fixtures"][case["context_fixture"]])
             prompt = verifier.build(context, (), case["input"], reasoning_effort=effort)
@@ -108,6 +114,7 @@ def current_fixture(verifier, tmp_path: Path) -> Path:
                 "status": "completed",
                 "model": record["provider_model"],
                 "created_at": record["provider_created_at"],
+                "usage": {field: record[field] for field in ("input_tokens", "output_tokens")},
                 "output": [{"type": "message", "content": [{"type": "output_text", "text": json.dumps(parsed)}]}],
             }
             request_text = json.dumps(request, ensure_ascii=False, separators=(",", ":"))
@@ -208,11 +215,77 @@ def current_fixture(verifier, tmp_path: Path) -> Path:
     return directory
 
 
+def test_exact_io_verifiers_accept_server_canonicalized_clarifications(tmp_path: Path) -> None:
+    verifier = load_verifier()
+    copied = current_fixture(verifier, tmp_path)
+    cases = json.loads((copied / "low_cases.json").read_text(encoding="utf-8"))
+    exact = json.loads((copied / "low_exact_llm_io.json").read_text(encoding="utf-8"))
+    evidence = next(row for row in cases["records"] if row["case_id"] == "ambiguous_01")
+    transport = next(row for row in exact["records"] if row["case_id"] == "ambiguous_01")
+    response = json.loads(transport["response_body_utf8"])
+    parsed = json.loads(verifier.output_text(response))
+    assert parsed["intents"] != evidence["typed_intents"], "Exercise actual server clarification normalization"
+
+    baseline = json.loads((tmp_path / "baseline_verification.json").read_text(encoding="utf-8"))
+    v3 = import_module("verify_live_copilot_prompt_evidence_v3")
+    assert v3.verify_evidence_directory(copied) == baseline["verifier_result"]
+
+
+def test_exact_io_evidence_uses_current_prompt_identity(tmp_path: Path) -> None:
+    verifier = load_verifier()
+    copied = current_fixture(verifier, tmp_path)
+    paths = [copied / "reasoning_comparison.json"]
+    paths.extend(copied / f"{effort}_{kind}.json" for effort in ("low", "medium") for kind in ("cases", "summary"))
+    for path in paths:
+        document = json.loads(path.read_text(encoding="utf-8"))
+        assert document["prompt_version"] == PROMPT_VERSION
+        assert document["prompt_sha256"] == prompt_sha256()
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("prompt_version", "copilot-prompt-v1"),
+        ("prompt_version", "copilot-prompt-unknown"),
+        ("prompt_sha256", "0" * 64),
+    ],
+)
+def test_exact_io_verifiers_reject_coherently_rehashed_prompt_identity(tmp_path: Path, field: str, value: str) -> None:
+    verifier = load_verifier()
+    copied = current_fixture(verifier, tmp_path)
+    v3 = import_module("verify_live_copilot_prompt_evidence_v3")
+    path = copied / "low_cases.json"
+    document = json.loads(path.read_text(encoding="utf-8"))
+    assert document[field] != value
+    document[field] = value
+    if field == "prompt_sha256":
+        # Preserve nested bindings so rejection must identify the wrong prompt.
+        controls = document["request_controls"]
+        controls["prompt_sha256"] = value
+        unsigned_controls = dict(controls)
+        unsigned_controls.pop("content_hash")
+        controls["content_hash"] = verifier.canonical_sha256(unsigned_controls)
+        for record in document["records"]:
+            record["prompt_sha256"] = value
+            record["request_controls_sha256"] = controls["content_hash"]
+    write_document(verifier, path, document)
+
+    for verify in (verifier.verify_evidence_directory, v3.verify_evidence_directory):
+        with pytest.raises(ValueError, match="^case_evidence_prompt_identity_mismatch$"):
+            verify(copied)
+
+
 @pytest.mark.parametrize(
     ("mutation", "error"),
     [
         ("request_input", "exact_request_semantics_mismatch"),
         ("response_projection", "exact_response_projection_mismatch"),
+        ("response_highlights", "exact_response_projection_mismatch"),
+        ("response_target", "exact_response_projection_mismatch"),
+        ("response_permission", "exact_response_projection_mismatch"),
+        ("response_redundant_highlight", "exact_response_projection_mismatch"),
+        ("response_day_type", "exact_response_schema_invalid"),
+        ("response_extra_field", "exact_response_schema_invalid"),
         ("transport_count", "exact_transport_case_universe_mismatch"),
     ],
 )
@@ -231,8 +304,22 @@ def test_exact_io_verifier_rejects_coherently_rehashed_body_tampering(
         body = json.dumps(request, ensure_ascii=False, separators=(",", ":"))
         record["request_body_utf8"] = body
         record["request_body_sha256"] = hashlib.sha256(body.encode()).hexdigest()
-    elif mutation == "response_projection":
-        record = document["records"][0]
+    elif mutation in {
+        "response_projection",
+        "response_highlights",
+        "response_target",
+        "response_permission",
+        "response_redundant_highlight",
+        "response_day_type",
+        "response_extra_field",
+    }:
+        case_id = {
+            "response_target": "move_01",
+            "response_permission": "external_02",
+            "response_redundant_highlight": "move_01",
+            "response_day_type": "move_01",
+        }.get(mutation, "review_01")
+        record = next(row for row in document["records"] if row["case_id"] == case_id)
         response = json.loads(record["response_body_utf8"])
         output = next(
             content
@@ -241,7 +328,20 @@ def test_exact_io_verifier_rejects_coherently_rehashed_body_tampering(
             if content.get("type") == "output_text"
         )
         parsed = json.loads(output["text"])
-        parsed["state"] = "refused"
+        if mutation == "response_projection":
+            parsed["state"] = "refused"
+        elif mutation == "response_highlights":
+            parsed["highlights"]["stop_ids"] = ["stop_park"]
+        elif mutation == "response_target":
+            parsed["intents"][0]["target_stop_id"] = "stop_park"
+        elif mutation == "response_permission":
+            parsed["permission"] = None
+        elif mutation == "response_redundant_highlight":
+            parsed["highlights"]["stop_ids"] = ["stop_museum"]
+        elif mutation == "response_day_type":
+            parsed["intents"][0]["destination_day"] = "3"
+        else:
+            parsed["intents"][0]["unregistered_field"] = "forged"
         output["text"] = json.dumps(parsed, ensure_ascii=False, separators=(",", ":"))
         body = json.dumps(response, ensure_ascii=False, separators=(",", ":"))
         record["response_body_utf8"] = body
@@ -252,8 +352,10 @@ def test_exact_io_verifier_rejects_coherently_rehashed_body_tampering(
         raise AssertionError(mutation)
 
     write_document(verifier, path, document)
-    with pytest.raises(ValueError, match=f"^{error}$") as rejected:
-        verifier.verify_evidence_directory(copied)
+    v3 = import_module("verify_live_copilot_prompt_evidence_v3")
+    for verify in (v3.verify_evidence_directory, verifier.verify_evidence_directory):
+        with pytest.raises(ValueError, match=f"^{error}$") as rejected:
+            verify(copied)
     (tmp_path / "mutation_assertions.json").write_text(
         json.dumps(
             {

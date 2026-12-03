@@ -96,8 +96,18 @@ def plan_deterministic_context_aware_heuristic(
             planner_context_mode=PlannerContextMode.AWARE,
         )
         selected_by_day: dict[int, DayRouteCandidate] = {}
+        constraints = request.confirmed_constraints if hasattr(request, "confirmed_constraints") else {}
+        removal = set(constraints["must_delete"]) if constraints.get("remove_only") is True else set()
         for day in neighborhood.editable_days:
-            result = solve_day_route_subproblem(model, route_matrix, day=day, config=config)
+            sequences = None
+            if removal:
+                assignments = model.metadata["parent_day_by_stop"]
+                sequences = (
+                    tuple(stop for stop in parent_plan.sequence if assignments[stop] == day and stop not in removal),
+                )
+            result = solve_day_route_subproblem(
+                model, route_matrix, day=day, config=config, candidate_sequences=sequences
+            )
             feasible = tuple(candidate for candidate in result.candidates if candidate.feasible)
             scored = sorted(
                 ((_heuristic_score(model, candidate), candidate) for candidate in feasible),
@@ -177,7 +187,11 @@ def _merge_day_candidates(
 ) -> RepairSolution:
     parent = model.metadata["parent_plan"]
     parent_day_by_stop = model.metadata.get("parent_day_by_stop", {})
-    parent_days = sorted(set(int(day) for day in parent_day_by_stop.values()) | set(selected_by_day))
+    parent_days = sorted(
+        {int(row["day"]) for row in parent.ordered_days}
+        | set(int(day) for day in parent_day_by_stop.values())
+        | set(selected_by_day)
+    )
     day_sequences: dict[str, tuple[str, ...]] = {}
     selected_stop_ids: list[str] = []
     day_assignments: dict[str, int] = {}

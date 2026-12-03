@@ -7,7 +7,16 @@ import json
 from pathlib import Path
 
 import verify_e2e1_vertical_slice as core
-from verify_e2e1_self_managed import _http, _lifecycle, _private_input_universe, _proposal, _runtime, load, stamp
+from verify_e2e1_self_managed import (
+    _http,
+    _lifecycle,
+    _private_build_id,
+    _private_input_universe,
+    _proposal,
+    _runtime,
+    load,
+    stamp,
+)
 
 CASES = ("core_not_ready", "invalid_health")
 CONTEXTS = ("original", "accepted_child")
@@ -157,20 +166,9 @@ def source_change(change, restored, case):
 
 
 def fingerprint(rows, override):
-    suffixes = {".css", ".html", ".js", ".json", ".py", ".svg", ".webmanifest"}
-    paths = {"scripts/run_product_app.py", "configs/product_app_registry.json", "configs/product_route_delta.json"}
-    paths.add(core._load(core.ROOT / "configs/product_route_delta.json")["descriptor_path"])
-    paths.update(
-        row["path"]
-        for row in rows
-        if row["path"].startswith("src/itinerary_system/product_app/") and Path(row["path"]).suffix.lower() in suffixes
-    )
-    require(paths <= {row["path"] for row in rows}, "fingerprint_input_missing")
-    digest = hashlib.sha256()
-    for name in sorted(paths, key=lambda name: core.ROOT / name):
-        body = override[name] if name in override else (core.ROOT / name).read_bytes()
-        digest.update(name.encode() + b"\0" + body + b"\0")
-    return digest.hexdigest()[:16]
+    registry = "configs/product_app_registry.json"
+    registry_body = override[registry] if registry in override else (core.ROOT / registry).read_bytes()
+    return _private_build_id(core.ROOT, rows, registry_body, source_overrides=override)
 
 
 def command_binding(commands, private, directory, identity, process, case):
@@ -248,10 +246,18 @@ def blocked_result(blocked, health, case, context="original"):
         )
 
 
-def raw_requests(rows, records, fault, recovered):
+def raw_requests(rows, records, fault, recovered, cancelled):
     require(
         isinstance(rows, list) and rows and [row["sequence"] for row in rows] == list(range(1, len(rows) + 1)),
         "raw_request_sequence_invalid",
+    )
+    require(
+        isinstance(cancelled, frozenset) and all(type(n) is int and n > 0 for n in cancelled),
+        "cancellation_ids_invalid",
+    )
+    require(
+        all(type(row["sequence"]) is int for row in rows) and cancelled <= {row["sequence"] for row in rows},
+        "cancellation_ids_unbound",
     )
     by_sequence = {row["request_sequence"]: row for row in records}
     require(len(by_sequence) == len(records), "duplicate_http_request_binding")
@@ -260,14 +266,62 @@ def raw_requests(rows, records, fault, recovered):
         require(row["phase"] in {"fault", "recovered", "accept_setup"}, "raw_request_phase_invalid")
         lifecycle = fault if row["phase"] == "fault" else recovered
         require(
-            row["failed_at"] is None
-            and row["failure"] is None
-            and type(row["status"]) is int
+            set(row)
+            == {
+                "sequence",
+                "phase",
+                "method",
+                "url",
+                "request_body_sha256",
+                "started_at",
+                "response_at",
+                "finished_at",
+                "failed_at",
+                "status",
+                "failure",
+                "http_file",
+                "resource_type",
+                "is_navigation_request",
+                "is_main_frame_navigation",
+                "network_record",
+            }
+            and isinstance(row["resource_type"], str)
+            and row["resource_type"]
+            and type(row["is_navigation_request"]) is bool
+            and type(row["is_main_frame_navigation"]) is bool
+            and (
+                not row["is_main_frame_navigation"]
+                or (row["is_navigation_request"] and row["resource_type"] == "document")
+            ),
+            "raw_request_metadata_invalid",
+        )
+        if row["sequence"] in cancelled:
+            require(
+                row["method"] == "GET"
+                and row["status"] == 206
+                and row["resource_type"] in {"fetch", "xhr"}
+                and row["is_navigation_request"] is False
+                and row["is_main_frame_navigation"] is False
+                and row["http_file"] is None
+                and row["phase"] in {"recovered", "accept_setup"}
+                and row["failure"] == "net::ERR_ABORTED"
+                and row["finished_at"] is None,
+                "unexpected_cancelled_request",
+            )
+            terminal = row["failed_at"]
+        else:
+            require(
+                row["failed_at"] is None and row["failure"] is None and row["network_record"] is None,
+                "unclassified_failed_request",
+            )
+            terminal = row["finished_at"]
+        require(
+            type(row["status"]) is int
             and 200 <= row["status"] < 400
             and stamp(lifecycle["installed_at"])
             <= stamp(row["started_at"])
             <= stamp(row["response_at"])
-            <= stamp(row["finished_at"])
+            <= stamp(terminal)
             <= stamp(lifecycle["finalized_at"]),
             "orphan_failed_or_out_of_lifecycle_request",
         )
@@ -285,6 +339,77 @@ def raw_requests(rows, records, fault, recovered):
         else:
             require(row["http_file"] is None and row["method"] == "GET", "unexpected_non_api_mutation")
     require(observed == set(by_sequence), "http_without_request")
+
+
+def settled_map_network(directory, rows, records, recovered, context, expected_ack):
+    from verify_e2e1_network_observations import verify, verify_asset_observation
+
+    assets = core._load(directory / "map_asset_sources.json")
+    proof = core._load(directory / "network_settled.json")
+    ready = core._load(directory / "recovered/network_settled.readiness.json")
+    errors = core._load(directory / "browser_errors.json")
+    failed = [row for row in rows if row["failed_at"] is not None]
+    require(errors == {"errors": [], "request_failures": failed}, "browser_errors_unbound")
+    require(
+        proof["schema_version"] == "bootstrap-settled-map-network-v1"
+        and proof["context"] == context
+        and proof["ack"] == expected_ack
+        and expected_ack["preview_state"] == "PARENT_RENDERED"
+        and type(proof["raw_request_count_at_map_proof"]) is int
+        and 0 < proof["raw_request_count_at_map_proof"] <= len(rows),
+        "settled_map_unbound",
+    )
+    count = proof["raw_request_count_at_map_proof"]
+    require(
+        all(stamp(row["started_at"]) <= stamp(proof["observed_at"]) for row in rows[:count])
+        and all(
+            stamp(row["started_at"]) >= stamp(proof["observed_at"]) and row["failed_at"] is None for row in rows[count:]
+        ),
+        "post_proof_requests_unbound",
+    )
+    require(
+        assets["map_configuration_http_file"]
+        == core._load(directory / "network_classification.json")["map_configuration_http_file"]
+        and core._load(core._safe_path(directory, assets["map_configuration_http_file"])) in records,
+        "configuration_not_in_http_inventory",
+    )
+    verify_asset_observation(assets, expected_ack, context, phase="network_settled")
+    style = {"sources": assets["vector_sources"], "sprite": assets["sprite"]}
+    verify(
+        directory, "http://127.0.0.1:8127", [row["network_record"] for row in failed], style, asset_observation=assets
+    )
+    require(
+        stamp(recovered["installed_at"])
+        <= stamp(proof["network_idle_at"])
+        <= stamp(ready["screenshot_started_at"])
+        <= stamp(ready["screenshot_completed_at"])
+        <= stamp(assets["observed_at"])
+        <= stamp(proof["observed_at"])
+        <= stamp(recovered["finalized_at"])
+        and ready["stable_readiness_before_and_after"] is True
+        and ready["rendered_plan_id"] == expected_ack["rendered_map_plan_id"]
+        and ready["rendered_geometry_hash"] == expected_ack["rendered_geometry_hash"]
+        and len(ready["visible_maps"]) == 1
+        and ready["visible_maps"][0]["plan_content_hash"] == expected_ack["active_plan_content_hash"]
+        and set(ready["visible_maps"][0]["marker_ids"]) == set(expected_ack["rendered_marker_ids"]),
+        "post_idle_map_not_current",
+    )
+    for row in failed:
+        event = row["network_record"]
+        require(
+            event["url"] == row["url"]
+            and event["method"] == row["method"]
+            and event["resource_type"] == row["resource_type"]
+            and event["failure"] == row["failure"]
+            and event["phase"] == row["phase"]
+            and row["phase"] in {"recovered", "accept_setup"}
+            and stamp(row["response_at"])
+            <= stamp(row["failed_at"])
+            <= stamp(event["observed_at"])
+            <= stamp(proof["network_idle_at"]),
+            "cancelled_request_not_bound_to_settlement",
+        )
+    return frozenset(row["sequence"] for row in failed)
 
 
 def retry_observer(observer, blocked, result, recovered, ready):
@@ -430,7 +555,7 @@ def verify_scenarios(root, run_id, process, nodes):
             "blocked_health_or_time_unbound",
         )
         records = _http(directory, "http://127.0.0.1:8127")
-        raw_requests(load(directory / "browser_requests.json"), records, fault, recovered)
+        raw_rows = load(directory / "browser_requests.json")
         require(
             stamp(probe["observed_at"])
             == stamp(core._load(directory / "fault/server_lifecycle.json")["fault_observed_at"])
@@ -532,7 +657,9 @@ def verify_scenarios(root, run_id, process, nodes):
             ),
             "unexpected_mutation",
         )
-        labels = ["recovered_parent"] + (["evaluated_setup", "accepted_setup"] if plan_context == "original" else [])
+        labels = ["recovered_parent", "network_settled"] + (
+            ["evaluated_setup", "accepted_setup"] if plan_context == "original" else []
+        )
         ids = {plan["plan_id"]}
         if plan_context == "original":
             ids.add(core._load(directory / "accepted_transition.json")["proposal"]["child_plan_id"])
@@ -541,6 +668,11 @@ def verify_scenarios(root, run_id, process, nodes):
         if plan_context == "original":
             transition = core._load(directory / "accepted_transition.json")
             capture_acks.update(evaluated_setup=transition["preview_map"], accepted_setup=transition["accepted_map"])
+        capture_acks["network_settled"] = transition["accepted_map"] if plan_context == "original" else parent
+        cancelled = settled_map_network(
+            directory, raw_rows, records, recovered, plan_context, capture_acks["network_settled"]
+        )
+        raw_requests(raw_rows, records, fault, recovered, cancelled)
         for label, ack in capture_acks.items():
             capture = core._load(directory / "recovered" / f"{label}.readiness.json")
             require(
@@ -558,9 +690,6 @@ def verify_scenarios(root, run_id, process, nodes):
             and not list(directory.glob("*.png"))
             and not list((directory / "fault").glob("*.png")),
             "pre_ready_screenshot",
-        )
-        require(
-            core._load(directory / "browser_errors.json") == {"errors": [], "request_failures": []}, "browser_errors"
         )
         llm = core._load(directory / "llm_io.json")
         require(

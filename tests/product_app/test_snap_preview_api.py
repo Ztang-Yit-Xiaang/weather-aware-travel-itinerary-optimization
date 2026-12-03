@@ -1,11 +1,17 @@
 from __future__ import annotations
 
+import asyncio
+import json
+import threading
+import time
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
+from fastapi import HTTPException, Request
 from fastapi.testclient import TestClient
 
 from itinerary_system.product_app.api import create_product_app
@@ -392,3 +398,260 @@ def test_snap_preview_sanitizes_provider_failure(
 
     assert response.status_code == 503
     assert response.json() == {"detail": "routing_timeout"}
+
+
+@pytest.mark.parametrize("pause_at", ["readiness", "nearest", "route"])
+def test_snap_preview_keeps_cached_health_responsive_while_routing_is_paused(
+    app_client: tuple[TestClient, ProductRuntime],
+    monkeypatch: pytest.MonkeyPatch,
+    pause_at: str,
+) -> None:
+    """Local ASGI event-loop responsiveness, not hosted middleware throughput."""
+    client, runtime = app_client
+    entered, release = threading.Event(), threading.Event()
+    router = FakeRouter(snap_result())
+    runtime.routing = router  # type: ignore[assignment]
+    owner, method = (runtime, "require_routing") if pause_at == "readiness" else (router, pause_at)
+    original = getattr(owner, method)
+
+    def paused(*args: Any, **kwargs: Any) -> Any:
+        entered.set()
+        assert release.wait(5), "controlled routing pause was not released"
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(owner, method, paused)
+    with client:
+        session, headers = create_session(client)
+        properties = _accepted_segment(client, session, headers)["properties"]
+
+        async def journey() -> None:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=client.app), base_url="http://testserver"
+            ) as asynchronous:
+                pending = asyncio.create_task(
+                    asynchronous.post(
+                        f"/api/sessions/{session['session_id']}/map/snap-preview",
+                        headers=headers,
+                        json=request_body(
+                            selected_day=properties["day"],
+                            selected_route_segment_id=properties["route_leg_id"],
+                        ),
+                    )
+                )
+                try:
+                    assert await asyncio.to_thread(entered.wait, 5), "routing did not reach the controlled pause"
+                    warm = await asynchronous.get("/api/health")
+                    started = time.monotonic()
+                    health = await asynchronous.get("/api/health")
+                    elapsed = time.monotonic() - started
+                    health_completed_while_paused = not release.is_set() and not pending.done()
+                finally:
+                    release.set()
+                    response = await pending
+
+                assert health_completed_while_paused
+                assert warm.status_code == health.status_code == 200
+                assert warm.json()["components"]["routing"] == health.json()["components"]["routing"]
+                assert elapsed < 0.8, "cached health waited for the paused routing request"
+                assert response.status_code == 200, response.text
+                assert response.json()["validation_state"] == "route_checked"
+                assert response.json()["session_revision"] == session["revision"]
+                assert response.json()["persisted"] is False
+
+        asyncio.run(journey())
+
+
+def test_snap_preview_rejects_selection_changed_during_paused_routing(
+    app_client: tuple[TestClient, ProductRuntime],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, runtime = app_client
+    entered, release = threading.Event(), threading.Event()
+    router = FakeRouter(snap_result())
+    runtime.routing = router  # type: ignore[assignment]
+    original = router.route
+
+    def paused(request: RouteLegRequest) -> RouteLegResult:
+        entered.set()
+        assert release.wait(5), "controlled routing pause was not released"
+        return original(request)
+
+    monkeypatch.setattr(router, "route", paused)
+    with client:
+        session, headers = create_session(client)
+        properties = _accepted_segment(client, session, headers)["properties"]
+        changed_day = 2 if properties["day"] != 2 else 1
+        url = f"/api/sessions/{session['session_id']}"
+
+        async def journey() -> None:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=client.app), base_url="http://testserver"
+            ) as asynchronous:
+                pending = asyncio.create_task(
+                    asynchronous.post(
+                        f"{url}/map/snap-preview",
+                        headers=headers,
+                        json=request_body(
+                            selected_day=properties["day"],
+                            selected_route_segment_id=properties["route_leg_id"],
+                        ),
+                    )
+                )
+                try:
+                    assert await asyncio.to_thread(entered.wait, 5), "routing did not reach the controlled pause"
+                    selection = await asynchronous.post(
+                        f"{url}/selection",
+                        headers=headers,
+                        json={"expected_revision": session["revision"], "selected_day": changed_day},
+                    )
+                    selection_completed_while_paused = not release.is_set() and not pending.done()
+                finally:
+                    release.set()
+                    response = await pending
+
+                assert selection_completed_while_paused
+                assert selection.status_code == 200, selection.text
+                assert response.status_code == 409, response.text
+                assert response.json() == {"detail": "stale_session_revision"}
+                restored = await asynchronous.get(url, headers=headers)
+                assert restored.status_code == 200
+                assert restored.json()["session"]["revision"] == selection.json()["session"]["revision"] == 1
+                assert restored.json()["session"]["selected_day"] == changed_day
+                assert restored.json()["session"]["accepted_plan_id"] == session["accepted_plan_id"]
+                assert restored.json()["session"]["draft"] == []
+                assert runtime.require_service()._map_snap_previews == {}
+                assert len(router.route_requests) == 2
+
+        asyncio.run(journey())
+
+
+@pytest.mark.parametrize("interruption", ["cancel", "disconnect"])
+def test_interrupted_snap_preview_cannot_store_after_completed_routing(
+    app_client: tuple[TestClient, ProductRuntime],
+    monkeypatch: pytest.MonkeyPatch,
+    interruption: str,
+) -> None:
+    """Exercise local handler cancellation and an actual ASGI HTTP-disconnect message."""
+    client, runtime = app_client
+    router = FakeRouter(snap_result())
+    runtime.routing = router  # type: ignore[assignment]
+    entered, release, finished = (threading.Event() for _ in range(3))
+    auth_calls, store_calls = [], []
+    endpoint = next(
+        route.endpoint
+        for route in client.app.routes
+        if getattr(route, "path", None) == "/api/sessions/{session_id}/map/snap-preview"
+    )
+    with client:
+        session, headers = create_session(client)
+        properties = _accepted_segment(client, session, headers)["properties"]
+        service = runtime.require_service()
+        trip_id = service.registry.get(session["run_id"]).trip_id
+        before_pointer = service.acceptance.load_pointer(trip_id)
+        url = f"/api/sessions/{session['session_id']}"
+        before = client.get(url, headers=headers).json()["session"]
+        original_auth = service.workspace.authenticate
+        original_route = router.route
+        original_store = service.store_map_snap_preview
+
+        def authenticate(*args: Any, **kwargs: Any) -> Any:
+            auth_calls.append(args[0])
+            if interruption == "cancel" and len(auth_calls) == 2:
+                entered.set()
+                try:
+                    assert release.wait(5), "publication authentication pause was not released"
+                    return original_auth(*args, **kwargs)
+                finally:
+                    finished.set()
+            return original_auth(*args, **kwargs)
+
+        def route(request: RouteLegRequest) -> RouteLegResult:
+            if interruption == "disconnect" and not router.route_requests:
+                entered.set()
+                assert release.wait(5), "controlled routing pause was not released"
+            return original_route(request)
+
+        def store(*args: Any, **kwargs: Any) -> Any:
+            store_calls.append(kwargs["preview"].snap_preview_id)
+            return original_store(*args, **kwargs)
+
+        def publication_settled() -> None:
+            # The cancelled publication owns this lock throughout authentication
+            # and the final guard. Observe storage only after that worker exits.
+            assert service._map_preview_lock.acquire(timeout=5), "publication worker did not release its lock"
+            service._map_preview_lock.release()
+
+        monkeypatch.setattr(service.workspace, "authenticate", authenticate)
+        monkeypatch.setattr(router, "route", route)
+        monkeypatch.setattr(service, "store_map_snap_preview", store)
+
+        async def journey() -> None:
+            messages: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+            received = []
+            body = json.dumps(
+                request_body(
+                    selected_day=properties["day"],
+                    selected_route_segment_id=properties["route_leg_id"],
+                )
+            ).encode("utf-8")
+            await messages.put({"type": "http.request", "body": body, "more_body": False})
+
+            async def receive() -> dict[str, Any]:
+                message = await messages.get()
+                received.append(message["type"])
+                return message
+
+            request = Request(
+                {
+                    "type": "http",
+                    "method": "POST",
+                    "path": f"{url}/map/snap-preview",
+                    "scheme": "http",
+                    "query_string": b"",
+                    "headers": [
+                        (b"host", b"testserver"),
+                        (b"content-type", b"application/json"),
+                        (b"content-length", str(len(body)).encode("ascii")),
+                    ],
+                    "server": ("testserver", 80),
+                    "client": ("127.0.0.1", 1),
+                },
+                receive=receive,
+            )
+            pending = asyncio.create_task(endpoint(session["session_id"], request, headers["X-Session-Token"]))
+            try:
+                assert await asyncio.to_thread(entered.wait, 5), "request did not reach the interruption point"
+                assert not pending.done()
+                if interruption == "cancel":
+                    pending.cancel()
+                    cancelled = await asyncio.gather(pending, return_exceptions=True)
+                    assert isinstance(cancelled[0], asyncio.CancelledError)
+                else:
+                    await messages.put({"type": "http.disconnect"})
+            finally:
+                release.set()
+                results = await asyncio.gather(pending, return_exceptions=True)
+                if interruption == "cancel":
+                    assert await asyncio.to_thread(finished.wait, 5), "publication authentication did not finish"
+                await asyncio.to_thread(publication_settled)
+
+            if interruption == "cancel":
+                assert isinstance(results[0], asyncio.CancelledError)
+                assert len(auth_calls) == 2
+            else:
+                assert isinstance(results[0], HTTPException)
+                assert results[0].status_code == 499
+                assert results[0].detail == "preview_client_disconnected"
+                assert received == ["http.request", "http.disconnect"]
+                assert len(auth_calls) == 1, "disconnected request must not begin publication authentication"
+
+        asyncio.run(journey())
+        after = client.get(url, headers=headers)
+        assert after.status_code == 200
+        assert after.json()["session"]["revision"] == before["revision"]
+        assert after.json()["session"]["draft"] == before["draft"] == []
+        assert after.json()["session"]["accepted_plan_id"] == before["accepted_plan_id"]
+        assert service.acceptance.load_pointer(trip_id) == before_pointer
+        assert store_calls == []
+        assert service._map_snap_previews == {}
+        assert len(router.route_requests) == 2

@@ -1,10 +1,10 @@
 {
   "schema_version": "interest-exploration-manifest-v1",
   "file": "exploration_catalog.json",
-  "sha256": "7789594b11100b609fa05051813b7a3a6b3b02e2e48365d626eb8faf991edf45",
+  "sha256": "aeea173fd2e68f4e52ec9bf38885a57e5c6767aa7ecb6a6ff88f60a1345139d1",
   "source_file": "results\\outputs\\production_enriched_poi_catalog.csv",
   "source_sha256": "2cd06b29103a04fb7d52cadbad5786c9eed87b0953764fded6893e407608fb3d",
-  "count": 380,
+  "count": 397,
   "data_role": "existing_POI_metadata_not_user_feedback",
   "routing_status": "not_evaluated",
   "local_sources": [
@@ -23,6 +23,14 @@
       "attribution": "OpenStreetMap contributors",
       "license_url": "https://www.openstreetmap.org/copyright",
       "retrieved_at": "2026-10-29T17:53:14.912916+00:00"
+    },
+    {
+      "file": "coastal_access_places.json",
+      "sha256": "45d255e5d4838ce7f6666e0d993971244964312ff014eb90b89022e2559458a9",
+      "count": 17,
+      "attribution": "California State Parks and National Park Service",
+      "license_url": null,
+      "retrieved_at": "2026-11-11T22:09:45+00:00"
     }
   ],
   "visitor_areas": [

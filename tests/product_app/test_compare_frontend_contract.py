@@ -11,6 +11,14 @@ APP = STATIC / "js" / "app.js"
 CSS = STATIC / "css" / "app.css"
 
 
+def test_compare_assessment_numbers_and_reference_ownership() -> None:
+    subprocess.run(
+        ["node", str(Path(__file__).with_name("plan_assessment_compare_contract.test.mjs"))],
+        check=True,
+        cwd=ROOT,
+    )
+
+
 def _resolve_with_node(
     selected: str | None, *, plan_hash: str = "hash-child", evidence_hash: str = "hash-child"
 ) -> dict[str, object]:

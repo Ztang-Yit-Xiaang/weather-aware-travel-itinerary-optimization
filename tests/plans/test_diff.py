@@ -235,7 +235,7 @@ class PlanDiffTests(unittest.TestCase):
             "maximum_minutes": 60,
         }
         child = replace(parent, plan_id="malformed", selected_stops=tuple(malformed))
-        with self.assertRaisesRegex(ValueError, "canonical exact"):
+        with self.assertRaisesRegex(ValueError, "duration_constraint and scalar duration disagree"):
             compute_plan_diff(parent, child, default_visit_minutes=45)
 
         conflicting = [dict(stop) for stop in parent.selected_stops]

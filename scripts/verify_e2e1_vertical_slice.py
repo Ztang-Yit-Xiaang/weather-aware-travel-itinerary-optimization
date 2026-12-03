@@ -874,6 +874,246 @@ def _map_markers(value: dict[str, Any]) -> set[str]:
     return set(markers)
 
 
+def _verify_cohort_map_network(
+    base, base_url, expected, *, lifecycles=None, requests=None, fake_sdk_chat_urls=(), declared_stale_http=None
+):
+    """Bind raw ownership and closed-domain evidence to the existing map policy."""
+    from verify_e2e1_network_observations import is_fake_sdk_stream_abort, verify_settled_map_network
+
+    base = base.resolve()
+    raw = json.loads((base / "network_observations.json").read_text(encoding="utf-8"))
+    configs = json.loads((base / "network_config_index.json").read_text(encoding="utf-8"))
+    partition = _load(base / "network_partitions.json")
+    stamp = _isolation_timestamp
+    _require(
+        isinstance(raw, list)
+        and isinstance(configs, list)
+        and configs
+        and set(partition)
+        == {
+            "schema_version",
+            "raw_observation_count",
+            "domains",
+            "fake_sdk_stream_abort_indexes",
+            "declared_stale_preview_http_error_indexes",
+            "context_closed",
+            "completed_at",
+        }
+        and partition["schema_version"] == "cohort-map-network-partitions-v2"
+        and type(partition["raw_observation_count"]) is int
+        and partition["raw_observation_count"] == len(raw)
+        and partition["context_closed"] is True,
+        "e2e1_cohort_raw_scope_invalid",
+    )
+    completed = stamp(partition["completed_at"])
+    stale = partition["declared_stale_preview_http_error_indexes"]
+    _require(
+        isinstance(stale, list)
+        and (
+            stale == []
+            if declared_stale_http is None
+            else base.name == "stale_response"
+            and len(stale) == 1
+            and type(stale[0]) is int
+            and 0 <= stale[0] < len(raw)
+            and raw[stale[0]] == declared_stale_http
+        ),
+        "e2e1_cohort_declared_stale_http_unbound",
+    )
+    captures = {}
+    for ordinal, item in enumerate(configs, 1):
+        _require(
+            set(item) == {"file", "phase", "observed_at", "method", "url", "status"}
+            and item["file"] == f"network_config/http_{ordinal:03d}.json"
+            and isinstance(item["phase"], str)
+            and item["phase"],
+            "e2e1_cohort_config_index_invalid",
+        )
+        path = _safe_path(base, item["file"])
+        capture = _load(path)
+        _verify_product_http_capture(capture)
+        _require(
+            item["method"] == capture["method"] == "GET"
+            and item["url"] == capture["url"] == base_url + "/api/map/config"
+            and type(item["status"]) is int
+            and item["status"] == capture["response_status_code"]
+            and 200 <= item["status"] < 400
+            and stamp(item["observed_at"]) <= completed,
+            "e2e1_cohort_config_http_unbound",
+        )
+        captures[item["file"]] = (item, path)
+        if requests is not None:
+            _require(
+                any(
+                    row["phase"] == item["phase"]
+                    and row["method"] == "GET"
+                    and row["url"] == item["url"]
+                    and row["status"] == item["status"]
+                    and row["http_file"] is not None
+                    and stamp(row["started_at"]) <= stamp(item["observed_at"])
+                    and all(
+                        _load(_safe_path(base, row["http_file"])).get(key) == value for key, value in capture.items()
+                    )
+                    for row in requests
+                ),
+                "e2e1_cohort_config_not_in_request_inventory",
+            )
+    _require(
+        {item["file"] for item in configs}
+        == {"network_config/" + path.name for path in (base / "network_config").glob("http_*.json")},
+        "e2e1_cohort_config_inventory_unbound",
+    )
+    domains = partition["domains"]
+    _require(
+        isinstance(domains, list)
+        and [row["name"] for row in domains] == list(expected)
+        and set(expected) in ({"main"}, {"generation_a", "generation_b"})
+        and {path.name for path in (base / "network").iterdir() if path.is_dir()} == set(expected),
+        "e2e1_cohort_domain_inventory_invalid",
+    )
+    used = []
+    cancelled = set()
+    failed = [] if requests is None else [row for row in requests if row["failed_at"] is not None]
+    if requests is not None:
+        _require(
+            len(failed) == len(raw)
+            and all(sum(row["network_record"] == event for row in failed) == 1 for event in raw),
+            "e2e1_cohort_raw_request_projection_unbound",
+        )
+        _require(
+            all(sum(event == row["network_record"] for event in raw) == 1 for row in failed),
+            "e2e1_cohort_failed_request_omitted",
+        )
+        failed = [next(row for row in failed if row["network_record"] == event) for event in raw]
+    for domain in domains:
+        name = domain["name"]
+        _require(
+            set(domain)
+            == {
+                "name",
+                "directory",
+                "observation_indexes",
+                "configuration_http_file",
+                "ack",
+                "network_idle_at",
+                "proof_observed_at",
+                "raw_request_count_at_map_proof",
+            }
+            and domain["directory"] == "network/" + name
+            and domain["ack"] == expected[name],
+            "e2e1_cohort_domain_unbound",
+        )
+        directory = _safe_path(base, domain["directory"])
+        indexes = domain["observation_indexes"]
+        _require(
+            isinstance(indexes, list)
+            and all(type(index) is int and 0 <= index < len(raw) for index in indexes)
+            and indexes == sorted(set(indexes)),
+            "e2e1_cohort_domain_indexes_invalid",
+        )
+        subset = [raw[index] for index in indexes]
+        _require(
+            json.loads((directory / "network_failures.json").read_text(encoding="utf-8")) == subset,
+            "e2e1_cohort_domain_raw_unbound",
+        )
+        used.extend(indexes)
+        item, source = captures[domain["configuration_http_file"]]
+        _require(
+            item["status"] == 200 and (directory / "http_001.json").read_bytes() == source.read_bytes(),
+            "e2e1_cohort_config_copy_unbound",
+        )
+        checked = verify_settled_map_network(directory, base_url, expected[name], name)
+        ready = _load(directory / "network_settled.readiness.json")
+        assets = _load(directory / "map_asset_sources.json")
+        idle, observed = stamp(domain["network_idle_at"]), stamp(domain["proof_observed_at"])
+        _require(
+            stamp(item["observed_at"])
+            <= idle
+            <= stamp(ready["screenshot_started_at"])
+            <= stamp(ready["screenshot_completed_at"])
+            <= stamp(assets["observed_at"])
+            <= observed
+            <= completed
+            and checked["completed_at"] == partition["completed_at"]
+            and all(stamp(row["observed_at"]) <= idle for row in subset),
+            "e2e1_cohort_post_idle_proof_unbound",
+        )
+        _require(
+            len(ready["visible_maps"]) == 1
+            and ready["visible_maps"][0]["plan_id"] == expected[name]["rendered_map_plan_id"]
+            and ready["visible_maps"][0]["plan_content_hash"] == expected[name]["active_plan_content_hash"]
+            and ready["visible_maps"][0]["geometry_hash"] == expected[name]["rendered_geometry_hash"]
+            and sorted(ready["visible_maps"][0]["marker_ids"]) == sorted(expected[name]["rendered_marker_ids"]),
+            "e2e1_cohort_current_capture_identity_unbound",
+        )
+        if lifecycles is not None:
+            lifecycle = lifecycles[name]
+            installed, finalized = stamp(lifecycle["installed_at"]), stamp(lifecycle["finalized_at"])
+            _require(
+                installed <= stamp(item["observed_at"]) <= observed <= finalized
+                and all(installed <= stamp(row["observed_at"]) <= idle for row in subset)
+                and (name == "main" or ("generation_a" if item["phase"] == "generation_a" else "generation_b") == name),
+                "e2e1_cohort_generation_lifecycle_unbound",
+            )
+        if requests is None:
+            _require(domain["raw_request_count_at_map_proof"] is None, "e2e1_cohort_unexpected_request_prefix")
+        else:
+            count = domain["raw_request_count_at_map_proof"]
+            _require(
+                type(count) is int
+                and 0 < count <= len(requests)
+                and all(stamp(row["started_at"]) <= observed for row in requests[:count])
+                and all(stamp(row["started_at"]) >= observed for row in requests[count:]),
+                "e2e1_cohort_request_prefix_unbound",
+            )
+            for index in indexes:
+                row = failed[index]
+                event = raw[index]
+                _require(
+                    ("generation_a" if row["phase"] == "generation_a" else "generation_b") == name
+                    and row["sequence"] <= count
+                    and all(event[key] == row[key] for key in ("url", "method", "resource_type", "phase", "failure"))
+                    and stamp(row["response_at"]) <= stamp(row["failed_at"]) <= stamp(event["observed_at"]) <= idle,
+                    "e2e1_cohort_request_owner_unbound",
+                )
+                cancelled.add(row["sequence"])
+    sdk = partition["fake_sdk_stream_abort_indexes"]
+    _require(
+        isinstance(sdk, list)
+        and all(type(index) is int and 0 <= index < len(raw) for index in sdk)
+        and sdk == sorted(set(sdk))
+        and (not sdk or fake_sdk_chat_urls)
+        and all(is_fake_sdk_stream_abort(raw[index], fake_sdk_chat_urls) for index in sdk),
+        "e2e1_cohort_fake_sdk_partition_invalid",
+    )
+    if sdk:
+        lifecycle = lifecycles["main"]
+        _require(
+            all(
+                stamp(lifecycle["installed_at"])
+                <= stamp(raw[index]["observed_at"])
+                <= stamp(domains[0]["network_idle_at"])
+                <= stamp(lifecycle["finalized_at"])
+                for index in sdk
+            ),
+            "e2e1_cohort_fake_sdk_lifecycle_unbound",
+        )
+    if stale:
+        _require(
+            not sdk
+            and requests is None
+            and list(expected) == ["main"]
+            and stamp(raw[stale[0]]["observed_at"]) <= stamp(domains[0]["network_idle_at"]),
+            "e2e1_cohort_stale_response_outside_proof",
+        )
+    _require(
+        len(used + sdk + stale) == len(set(used + sdk + stale)) == len(raw)
+        and sorted(used + sdk + stale) == list(range(len(raw))),
+        "e2e1_cohort_raw_partition_incomplete",
+    )
+    return frozenset(cancelled)
+
+
 def _verify_registered(root: Path, read: Callable[[Path], dict[str, Any]]) -> None:
     base = root / "registered_replacement"
     copilot_request = read(base / "copilot_message_request.json")
@@ -980,7 +1220,13 @@ def _verify_registered(root: Path, read: Callable[[Path], dict[str, Any]]) -> No
         and not any(url.endswith("/accept") for url in browser["post_requests"]),
         "e2e1_registered_browser_request_sequence_invalid",
     )
-    _require(browser["console_errors"] == [] and browser["request_failures"] == [], "e2e1_browser_errors")
+    _require(browser["console_errors"] == [], "e2e1_browser_errors")
+    _verify_cohort_map_network(base / "network_evaluated", read(root / MANIFEST_NAME)["base_url"], {"main": map_ack})
+    raw = json.loads((base / "network_evaluated/network_observations.json").read_text(encoding="utf-8"))
+    _require(
+        browser["request_failures"] == [f"{row['method']} {row['url']}: {row['failure']}" for row in raw],
+        "e2e1_browser_failure_projection_unbound",
+    )
     _require(
         browser["initial"]["rendered_geometry_hash"] != map_ack["rendered_geometry_hash"],
         "e2e1_geometry_did_not_change",
@@ -1097,8 +1343,7 @@ def _verify_one_click_registered(
         and trace["repair_post_sequence"] == ["draft", "preview"]
         and trace["accept_or_keep_invoked"] is False
         and trace["assertions_passed"] is True
-        and browser["console_errors"] == []
-        and browser["request_failures"] == [],
+        and browser["console_errors"] == [],
         "e2e1_one_click_browser_sequence_invalid",
     )
     _require(
@@ -1108,8 +1353,18 @@ def _verify_one_click_registered(
         "e2e1_one_click_map_transition_invalid",
     )
 
+    _verify_cohort_map_network(
+        base / "network_one_click", read(base.parent / MANIFEST_NAME)["base_url"], {"main": map_ack}
+    )
+    raw = json.loads((base / "network_one_click/network_observations.json").read_text(encoding="utf-8"))
+    _require(
+        browser["request_failures"] == [f"{row['method']} {row['url']}: {row['failure']}" for row in raw],
+        "e2e1_one_click_failure_projection_unbound",
+    )
+
 
 def _verify_poi(root: Path, read: Callable[[Path], dict[str, Any]]) -> None:
+    from verify_e2e1_network_observations import verify_settled_map_network
     from verify_e2e1_poi_controls import verify as verify_poi_controls
 
     base = root / "poi_discovery"
@@ -1135,12 +1390,19 @@ def _verify_poi(root: Path, read: Callable[[Path], dict[str, Any]]) -> None:
     _require(browser["parent_map"] == browser["staged_map"], "e2e1_poi_staging_changed_map")
     _require(browser["rendered_map"] == map_ack, "e2e1_poi_browser_map_mismatch")
     _require(
-        browser["console_errors"] == []
-        and browser["request_failures"] == []
-        and browser["http_errors"] == []
+        browser["console_errors"] == json.loads((base / "console_errors.json").read_text(encoding="utf-8")) == []
+        and browser["request_failures"] == json.loads((base / "network_failures.json").read_text(encoding="utf-8"))
+        and browser["http_capture_errors"]
+        == json.loads((base / "capture_errors.json").read_text(encoding="utf-8"))
+        == []
+        and browser["network_settled"] == map_ack
+        and browser["http_errors"] == json.loads((base / "response_errors.json").read_text(encoding="utf-8")) == []
         and browser["llm_call_made"] is False,
         "e2e1_poi_browser_errors",
     )
+
+    _new_journey_http(base, "http://127.0.0.1:8127")
+    verify_settled_map_network(base.resolve(), "http://127.0.0.1:8127", map_ack, "route_poi_discovery")
 
 
 def _verify_unsupported(root: Path, read: Callable[[Path], dict[str, Any]]) -> None:
@@ -1153,7 +1415,10 @@ def _verify_unsupported(root: Path, read: Callable[[Path], dict[str, Any]]) -> N
     map_ack = read(base / "map_render_ack.json")
     turn = response["turn"]
     intents = turn["interpretation"]["intents"]
-    _require(body["message"] == "I do not want to go to Stearns Wharf.", "e2e1_unsupported_input_mismatch")
+    _require(
+        body["message"] in {"I do not want to go to Stearns Wharf.", "Skip Stearns Wharf and move Yosemite to Day 2."},
+        "e2e1_unsupported_input_mismatch",
+    )
     _require(
         request["headers"]["Accept"] == "text/event-stream"
         and request["headers"]["X-Session-Token"] == "OMITTED_SECRET",
@@ -1182,6 +1447,8 @@ def _verify_unsupported(root: Path, read: Callable[[Path], dict[str, Any]]) -> N
         map_ack["preview_state"] == "PARENT_RENDERED" and _map_markers(map_ack) == PARENT_MARKERS,
         "e2e1_unsupported_map_changed",
     )
+
+    _verify_cohort_map_network(base, read(root / MANIFEST_NAME)["base_url"], {"main": map_ack})
 
 
 def _verify_ineligible(root: Path, read: Callable[[Path], dict[str, Any]]) -> None:
@@ -1212,12 +1479,15 @@ def _verify_ineligible(root: Path, read: Callable[[Path], dict[str, Any]]) -> No
         "e2e1_ineligible_diff_invalid",
     )
 
+    _verify_cohort_map_network(base, read(root / MANIFEST_NAME)["base_url"], {"main": map_ack})
+
 
 def _verify_stale(root: Path, read: Callable[[Path], dict[str, Any]]) -> None:
     base = root / "stale_response"
     trace = read(base / "trace.json")
     older = read(base / "preview_a_response.json")
-    newer = read(base / "preview_b_response.json")["proposal"]
+    newer_payload = read(base / "preview_b_response.json")
+    newer = newer_payload["proposal"]
     map_ack = read(base / "map_render_ack.json")
     _require(
         trace["assertions_passed"] is True
@@ -1231,6 +1501,51 @@ def _verify_stale(root: Path, read: Callable[[Path], dict[str, Any]]) -> None:
         and map_ack["rendered_geometry_hash"] == trace["rendered_geometry_hash"],
         "e2e1_stale_response_overwrote_newer",
     )
+
+    first = read(base / "first_preview_http.json")
+    second = read(base / "second_preview_http.json")
+    for receipt in (first, second):
+        _verify_product_http_capture(receipt)
+    old_request = read(base / "preview_a_request.json")
+    new_request = read(base / "preview_b_request.json")
+    base_url = read(root / MANIFEST_NAME)["base_url"]
+    session_id = _request_session_id(first)
+    _require(
+        first["method"] == second["method"] == "POST"
+        and first["url"] == second["url"] == f"{base_url}/api/sessions/{session_id}/preview"
+        and newer_payload["session"]["session_id"] == session_id
+        and first["response_status_code"] == 409
+        and second["response_status_code"] == 200
+        and first["phase"] == second["phase"] == "stale_response"
+        and json.loads(first["request_body_utf8"]) == old_request
+        and json.loads(second["request_body_utf8"]) == new_request
+        and json.loads(first["response_body_utf8"]) == older == {"detail": "stale_session_revision"}
+        and json.loads(second["response_body_utf8"]) == newer_payload
+        and set(old_request) == set(new_request) == {"expected_revision"}
+        and type(old_request["expected_revision"]) is int
+        and type(new_request["expected_revision"]) is int
+        and type(trace["older_expected_revision"]) is int
+        and trace["older_expected_revision"] == old_request["expected_revision"]
+        and 0 <= old_request["expected_revision"] < new_request["expected_revision"]
+        and _isolation_timestamp(second["observed_at"]) <= _isolation_timestamp(first["observed_at"])
+        and trace["newer_request_id"] == newer["compiled_request"]["source_request_id"]
+        and trace["before_release"] == trace["after_release"] == map_ack
+        and trace["rendered_map_plan_id"] == map_ack["rendered_map_plan_id"],
+        "e2e1_stale_http_boundary_unbound",
+    )
+    _verify_plan_ack(map_ack, newer)
+    declared = {
+        "event": "http_error",
+        "url": first["url"],
+        "method": "POST",
+        "resource_type": "fetch",
+        "phase": first["phase"],
+        "observed_at": first["observed_at"],
+        "range": None,
+        "failure": None,
+        "http_status": 409,
+    }
+    _verify_cohort_map_network(base, base_url, {"main": map_ack}, declared_stale_http=declared)
 
 
 def _verify_accepted(root: Path, read: Callable[[Path], dict[str, Any]]) -> None:
@@ -1316,6 +1631,8 @@ def _verify_accepted(root: Path, read: Callable[[Path], dict[str, Any]]) -> None
         "e2e1_accepted_reload_projection_invalid",
     )
 
+    _verify_cohort_map_network(base, read(root / MANIFEST_NAME)["base_url"], {"main": map_ack})
+
 
 def _verify_scenarios(
     root: Path,
@@ -1340,7 +1657,7 @@ def _verify_map_recovery_case(base: Path, base_url: str, context: str) -> None:
     active_response = _load(base / "active_session_response.json")
     session = active_response["session"]
     _require(
-        trace["schema_version"] == "map-config-recovery-browser-v2"
+        trace["schema_version"] == "map-config-recovery-browser-v3"
         and trace["context"] == context
         and trace["assertions_passed"] is True
         and trace["normal_unmodified_reloads"] == 3
@@ -1349,7 +1666,7 @@ def _verify_map_recovery_case(base: Path, base_url: str, context: str) -> None:
         and trace["new_sessions_after_initial"] == 0
         and trace["chat_messages_submitted"] == 0
         and trace["screenshots_require_stable_map_ready"] is True
-        and all(trace[name] == [] for name in ("console_errors", "request_failures", "http_errors")),
+        and all(trace[name] == [] for name in ("console_errors", "http_errors")),
         "e2e1_recovery_trace_invalid",
     )
     if context == "accepted_child":
@@ -1544,9 +1861,60 @@ def _verify_map_recovery_case(base: Path, base_url: str, context: str) -> None:
         and row["method"] == "GET"
         and row["url"] == base_url + "/api/map/config"
     ]
+    retry_health = [
+        row
+        for row in records
+        if row["phase"] == "explicit_retry_after_fault_removed"
+        and row["method"] == "GET"
+        and row["url"] == base_url + "/api/health"
+    ]
+    retry_attempts = json.loads((base / "retry_attempts.json").read_text(encoding="utf-8"))
     _require(
-        len(retry_inputs) == len(retries) == 1
-        and all(retry_response[key] == retries[0][key] for key in retry_response)
+        len(retry_inputs) == 1
+        and 1 <= len(retries) <= 3
+        and all(type(item["attempt"]) is int for item in retry_attempts)
+        and retry_attempts
+        == [
+            {"attempt": number, "http_file": item["file"]}
+            for number, item in enumerate(
+                [
+                    item
+                    for item in index
+                    if item["phase"] == "explicit_retry_after_fault_removed"
+                    and item["method"] == "GET"
+                    and item["url"] == base_url + "/api/map/config"
+                ],
+                1,
+            )
+        ]
+        and [(row["method"], row["url"]) for row in requests if row["phase"] == "explicit_retry_after_fault_removed"]
+        == [("GET", base_url + path) for _ in retries for path in ("/api/health", "/api/map/config")]
+        and len(retry_health) == len(retries)
+        and all(
+            row["response_status_code"] == 200
+            and json.loads(row["response_body_utf8"]).get("schema_version") == "product-health-v2"
+            and json.loads(row["response_body_utf8"]).get("product_id") == "itinerary-repair-copilot"
+            and json.loads(row["response_body_utf8"]).get("core_ready") is True
+            for row in retry_health
+        )
+        and json.loads(retry_health[-1]["response_body_utf8"])["components"]["map"]["status"] == "ready"
+        and all(
+            _isolation_timestamp(health["observed_at"]) <= _isolation_timestamp(config["observed_at"])
+            for health, config in zip(retry_health, retries, strict=True)
+        )
+        and all(
+            row["response_status_code"] == 200
+            and json.loads(row["response_body_utf8"]).get("schema_version") == "product-map-configuration-v2"
+            for row in retries
+        )
+        and all(
+            not (
+                json.loads(config["response_body_utf8"])["status"] == "ready"
+                and json.loads(health["response_body_utf8"])["components"]["map"]["status"] == "ready"
+            )
+            for health, config in zip(retry_health[:-1], retries[:-1], strict=True)
+        )
+        and all(retry_response[key] == retries[-1][key] for key in retry_response)
         and json.loads(retry_response["response_body_utf8"])["status"] == "ready",
         "e2e1_recovery_retry_response_unbound",
     )
@@ -1561,8 +1929,17 @@ def _verify_map_recovery_case(base: Path, base_url: str, context: str) -> None:
         and retry_input["map_stage"].get("activePlanContentHash") == child_hash
         and _isolation_timestamp(blocked["observed_at"])
         <= _isolation_timestamp(retry_input["clicked_at"])
+        <= _isolation_timestamp(retry_health[0]["observed_at"])
         <= _isolation_timestamp(retries[0]["observed_at"])
-        <= _isolation_timestamp(ready["screenshot_started_at"]),
+        and all(
+            _isolation_timestamp(config["observed_at"]) <= _isolation_timestamp(health["observed_at"])
+            for config, health in zip(retries[:-1], retry_health[1:], strict=True)
+        )
+        and all(
+            _isolation_timestamp(left["observed_at"]) < _isolation_timestamp(right["observed_at"])
+            for left, right in zip(retries, retries[1:], strict=False)
+        )
+        and _isolation_timestamp(retries[-1]["observed_at"]) <= _isolation_timestamp(ready["screenshot_started_at"]),
         "e2e1_recovery_retry_input_unbound",
     )
     _require(
@@ -1596,6 +1973,59 @@ def _verify_map_recovery_case(base: Path, base_url: str, context: str) -> None:
             and readiness["coverage_method"] == "loaded_tile_projected_union_area_v1",
             "e2e1_recovery_capture_before_ready",
         )
+
+    from verify_e2e1_network_observations import verify as verify_network
+    from verify_e2e1_network_observations import verify_asset_observation
+
+    network_records = json.loads((base / "network_failures.json").read_text(encoding="utf-8"))
+    network_assets = _load(base / "map_asset_sources.json")
+    network_completion = _load(base / "network_completion.json")
+    _require(
+        trace["request_failures"] == [f"{row['method']} {row['url']}: {row['failure']}" for row in network_records]
+        and network_completion["context"] == context
+        and network_completion["context_closed"] is True
+        and type(network_completion["raw_record_count"]) is int
+        and network_completion["raw_record_count"] == len(network_records)
+        and network_completion["final_state"] == "ready"
+        and all(
+            _isolation_timestamp(row["observed_at"]) <= _isolation_timestamp(network_completion["completed_at"])
+            for row in network_records
+        ),
+        "e2e1_recovery_network_complete",
+    )
+    verify_asset_observation(
+        network_assets, trace["final_map_ack"], context, phase="explicit_retry_after_fault_removed"
+    )
+    verify_network(
+        base,
+        base_url,
+        network_records,
+        {"sources": network_assets["vector_sources"], "sprite": network_assets["sprite"]},
+        asset_observation=network_assets,
+    )
+    _require(
+        trace["final_map_ack"]
+        == {
+            "preview_state": "PARENT_RENDERED",
+            "active_plan_id": child_id,
+            "active_plan_content_hash": child_hash,
+            "rendered_map_plan_id": child_id,
+            "rendered_geometry_hash": trace["rendered_geometry_hash"],
+            "rendered_marker_ids": trace["rendered_marker_ids"],
+        }
+        and json.loads((base / "response_errors.json").read_text(encoding="utf-8")) == []
+        and network_assets["map_dataset"]["mapReadyAt"] == ready["map_ready_at"]
+        and ready["rendered_plan_id"] == child_id
+        and ready["rendered_geometry_hash"] == trace["rendered_geometry_hash"]
+        and all(
+            _isolation_timestamp(row["observed_at"]) <= _isolation_timestamp(ready["map_ready_at"])
+            for row in network_records
+        )
+        and _isolation_timestamp(ready["screenshot_completed_at"])
+        <= _isolation_timestamp(network_assets["observed_at"])
+        <= _isolation_timestamp(network_completion["completed_at"]),
+        "e2e1_recovery_network_final_ready",
+    )
 
 
 def _verify_map_recovery(root: Path, base_url: str) -> None:
@@ -1633,8 +2063,14 @@ def _verify_map_recovery(root: Path, base_url: str) -> None:
         and tiles["before"]["rendered_map_plan_id"] == tiles["after"]["rendered_map_plan_id"]
         and tiles["before"]["rendered_geometry_hash"] == tiles["after"]["rendered_geometry_hash"]
         and tiles["before"]["rendered_marker_ids"] == tiles["after"]["rendered_marker_ids"]
-        and tiles["console_errors"] == tiles["request_failures"] == [],
+        and tiles["console_errors"] == [],
         "e2e1_visible_tile_coverage_invalid",
+    )
+    _verify_cohort_map_network(base / "tile_coverage", base_url, {"main": tiles["after"]})
+    raw = json.loads((base / "tile_coverage/network_observations.json").read_text(encoding="utf-8"))
+    _require(
+        tiles["request_failures"] == [f"{row['url']}: {row['failure']}" for row in raw],
+        "e2e1_visible_tile_failures_unbound",
     )
     for name in ("before_tile_fault", "after_tile_recovery"):
         readiness = _load(base / f"tile_coverage/{name}.readiness.json")
@@ -1889,7 +2325,8 @@ def _verify_workspace_visibility(value, checkpoint, completed_at, expected_text)
             ):
                 _require(parent["overflow_" + axis] in {"visible", "hidden", "clip", "scroll", "auto", "overlay"}, code)
                 if parent["overflow_" + axis] != "visible":
-                    lower = parent["rect"][near] + parent[offset]
+                    # HTML is the viewport scrollport in the app's standards-mode document.
+                    lower = 0 if parent.get("tag") == "HTML" else parent["rect"][near] + parent[offset]
                     clip[near], clip[far] = max(clip[near], lower), min(clip[far], lower + parent[extent])
         _require(
             set(row["clip"]) == set(clip)
@@ -2190,11 +2627,11 @@ def _verify_workspace_stability(root: Path, base_url: str) -> None:
             "e2e1_workspace_console_errors",
         )
         network = json.loads((base / "network_events.json").read_text(encoding="utf-8"))
+        raw = json.loads((base / "network_observations.json").read_text(encoding="utf-8"))
         _require(
-            all(
-                row["classification"] == "browser_cancelled" and row["failure"] == "net::ERR_ABORTED" for row in network
-            ),
-            "e2e1_workspace_network_failure",
+            [{key: row[key] for key in ("url", "failure")} for row in network]
+            == [{key: row[key] for key in ("url", "failure")} for row in raw],
+            "e2e1_workspace_network_projection_unbound",
         )
         index = json.loads((base / "browser_http_index.json").read_text(encoding="utf-8"))
         records = []
@@ -2245,6 +2682,7 @@ def _verify_workspace_stability(root: Path, base_url: str) -> None:
         if width == 1440:
             expected_labels += ["resized_1024", "resized_1440"]
         _require([row["label"] for row in checkpoints] == expected_labels, "e2e1_workspace_checkpoint_universe_invalid")
+        _verify_cohort_map_network(base, base_url, {"main": trace["initial"]})
         compare_option = None
         for checkpoint in checkpoints:
             label = checkpoint["label"]
@@ -2738,13 +3176,47 @@ def _verify_direct_edits(root, base_url):
             "e2e1_direct_edit_evidence_scope_invalid",
         )
         _require(
-            json.loads((base / "console_errors.json").read_text(encoding="utf-8")) == []
-            and json.loads((base / "network_failures.json").read_text(encoding="utf-8")) == [],
+            json.loads((base / "console_errors.json").read_text(encoding="utf-8")) == [],
             "e2e1_direct_edit_browser_error",
+        )
+        from verify_e2e1_network_observations import verify as verify_network
+        from verify_e2e1_network_observations import verify_asset_observation
+
+        failures = json.loads((base / "network_failures.json").read_text(encoding="utf-8"))
+        assets = _load(base / "map_asset_sources.json")
+        ready = _load(base / "network_settled.readiness.json")
+        _require(trace["network_settled"] == trace["accepted"], "e2e1_direct_edit_network_ack_changed")
+        verify_asset_observation(assets, trace["accepted"], kind, phase="network_settled")
+        verify_network(
+            base,
+            base_url,
+            failures,
+            {"sources": assets["vector_sources"], "sprite": assets["sprite"]},
+            asset_observation=assets,
+        )
+        _require(
+            assets["map_dataset"]["mapReadyAt"] == ready["map_ready_at"]
+            and ready["rendered_plan_id"] == trace["accepted"]["rendered_map_plan_id"]
+            and ready["rendered_geometry_hash"] == trace["accepted"]["rendered_geometry_hash"]
+            and all(
+                datetime.fromisoformat(row["observed_at"]) <= datetime.fromisoformat(ready["map_ready_at"])
+                for row in failures
+            )
+            and datetime.fromisoformat(ready["screenshot_completed_at"])
+            <= datetime.fromisoformat(assets["observed_at"])
+            <= datetime.fromisoformat(trace["completed_at"]),
+            "e2e1_direct_edit_cancellation_ack_not_fresh",
         )
         _verify_journey_captures(
             base,
-            ("screenshot_before", "screenshot_after", "compare", "after_reload", "accepted_after_reload"),
+            (
+                "screenshot_before",
+                "screenshot_after",
+                "compare",
+                "after_reload",
+                "accepted_after_reload",
+                "network_settled",
+            ),
             {proposal["parent_plan_id"], proposal["child_plan_id"]},
         )
     _require(
@@ -2765,11 +3237,20 @@ def _verify_addition_continuation(root, base_url):
         and assertions["session_creation_count"] == 1
         and assertions["acceptance_count"] == 2
         and all(
-            assertions[name] == trace[name] == []
-            for name in ("console_errors", "request_failures", "http_errors", "http_capture_errors")
+            assertions[name] == trace[name] == [] for name in ("console_errors", "http_errors", "http_capture_errors")
         ),
         "e2e1_addition_assertions_invalid",
     )
+    from verify_e2e1_network_observations import verify_settled_map_network
+
+    _require(
+        assertions["request_failures"]
+        == trace["request_failures"]
+        == json.loads((base / "network_failures.json").read_text(encoding="utf-8"))
+        and assertions["network_settled"] == assertions["a"],
+        "e2e1_addition_network_binding_invalid",
+    )
+    verify_settled_map_network(base.resolve(), base_url, assertions["a"], "addition_continuation")
     records = _new_journey_http(base, base_url)
     from verify_e2e1_control_actions import decision_controls
 
@@ -2914,6 +3395,7 @@ def _verify_addition_continuation(root, base_url):
         for context in ("accepted_child", "original")
         for suffix in ("rendered", "reloaded")
     ]
+    labels.append("network_settled")
     _verify_journey_captures(base, labels, plan_ids)
     _require(
         re.search(r"\b1 passed in \d+\.\d+s", (root / "pytest_output.txt").read_text(encoding="utf-8")) is not None,
@@ -3200,11 +3682,13 @@ def _verify_mobile_chat(root, base_url):
             _load(base / f"{label}.readiness.json")["viewport"] == {"width": 390, "height": 844},
             "e2e1_mobile_viewport_invalid",
         )
+    _require(json.loads((base / "console_errors.json").read_text(encoding="utf-8")) == [], "e2e1_mobile_browser_errors")
+    _verify_cohort_map_network(base, base_url, {"main": trace["reloaded"]})
+    raw = json.loads((base / "network_observations.json").read_text(encoding="utf-8"))
     _require(
-        json.loads((base / "console_errors.json").read_text(encoding="utf-8"))
-        == json.loads((base / "network_failures.json").read_text(encoding="utf-8"))
-        == [],
-        "e2e1_mobile_browser_errors",
+        json.loads((base / "network_failures.json").read_text(encoding="utf-8"))
+        == [{key: row[key] for key in ("url", "failure")} for row in raw],
+        "e2e1_mobile_network_projection_unbound",
     )
 
 

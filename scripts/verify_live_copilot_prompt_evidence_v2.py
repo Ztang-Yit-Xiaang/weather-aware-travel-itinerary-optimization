@@ -18,7 +18,12 @@ REPOSITORY_ROOT = SCRIPT_ROOT.parent
 if str(SCRIPT_ROOT) not in sys.path:
     sys.path.insert(0, str(SCRIPT_ROOT))
 
-from evaluate_copilot_prompt import evaluate_results, load_corpus  # noqa: E402
+from evaluate_copilot_prompt import (  # noqa: E402
+    LOCAL_GUARD_RECORD_SCHEMA,
+    PROVIDER_REJECTION_RECORD_SCHEMA,
+    evaluate_results,
+    load_corpus,
+)
 from run_live_copilot_prompt_evaluation import (  # noqa: E402
     DEFAULT_CORPUS,
     _canonical_sha256,
@@ -28,6 +33,8 @@ from run_live_copilot_prompt_evaluation import (  # noqa: E402
     choose_effort,
     prompt_sha256,
 )
+
+from itinerary_system.product_app.copilot_prompt import PROMPT_VERSION  # noqa: E402
 
 _CASE_FIELDS = {
     "schema_version",
@@ -68,9 +75,11 @@ def _validate_record_bindings(document: dict[str, Any], controls: dict[str, Any]
             raise ValueError("record_control_binding_mismatch")
         if record.get("source_snapshot_sha256") != document["source_snapshot"]["content_hash"]:
             raise ValueError("record_source_binding_mismatch")
+        if record.get("case_evidence_schema") == LOCAL_GUARD_RECORD_SCHEMA:
+            continue  # Exact local metadata and semantic replay are checked by evaluate_results.
         if record.get("provider_model") != document["model"]:
             raise ValueError("record_provider_model_mismatch")
-        if record.get("structured_valid") is not True:
+        if record.get("provider_response_id_sha256") is None:
             continue
         created_value = record.get("provider_created_at")
         if not isinstance(created_value, (int, float)) or isinstance(created_value, bool):
@@ -91,6 +100,33 @@ def _validate_record_bindings(document: dict[str, Any], controls: dict[str, Any]
     return response_hashes
 
 
+def validate_unique_response_hashes(documents: list[dict[str, Any]]) -> None:
+    hashes = [
+        record["provider_response_id_sha256"]
+        for document in documents
+        for record in document["records"]
+        if record.get("provider_response_id_sha256") is not None
+    ]
+    if len(hashes) != len(set(hashes)):
+        raise ValueError("duplicate_provider_response_hash_across_efforts")
+
+
+def verify_rejection_witness(path: Path, document: dict[str, Any], corpus: dict[str, Any], effort: str) -> None:
+    if any(
+        record.get("case_evidence_schema") == PROVIDER_REJECTION_RECORD_SCHEMA
+        or record.get("safe_failure_code") == "copilot_interpretation_invalid"
+        for record in document["records"]
+    ):
+        # Sanitized projections alone cannot prove that an adapter rejected the
+        # response. Require the independently captured exact transport witness.
+        from verify_live_copilot_prompt_evidence_v3 import validate_exact_io
+
+        exact_path = path.with_name(f"{effort}_exact_llm_io.json")
+        if not exact_path.is_file():
+            raise ValueError("provider_rejection_exact_witness_required")
+        validate_exact_io(path=exact_path, effort=effort, corpus=corpus, case_document=document)
+
+
 def _verify_case_document(*, path: Path, corpus_path: Path, corpus: dict[str, Any], effort: str) -> dict[str, Any]:
     document = _read_json(path)
     if set(document) != _CASE_FIELDS:
@@ -105,7 +141,7 @@ def _verify_case_document(*, path: Path, corpus_path: Path, corpus: dict[str, An
         raise ValueError("raw_provider_content_not_allowed")
     if document["reasoning_effort"] != effort or document["model"] == "offline-fake":
         raise ValueError("case_evidence_identity_mismatch")
-    if document["prompt_version"] != "copilot-prompt-v1" or document["prompt_sha256"] != prompt_sha256():
+    if document["prompt_version"] != PROMPT_VERSION or document["prompt_sha256"] != prompt_sha256():
         raise ValueError("case_evidence_prompt_identity_mismatch")
     if document["corpus_path"] != corpus_path.relative_to(REPOSITORY_ROOT).as_posix():
         raise ValueError("case_evidence_corpus_path_mismatch")
@@ -123,6 +159,7 @@ def _verify_case_document(*, path: Path, corpus_path: Path, corpus: dict[str, An
         raise ValueError("invalid_case_evidence_records")
     _validate_record_bindings(document, controls)
     summary = evaluate_results(corpus, records, model=document["model"])
+    verify_rejection_witness(path, document, corpus, effort)
     failure_counts: dict[str, int] = {}
     for record in records:
         code = record.get("safe_failure_code")
@@ -158,14 +195,7 @@ def verify_evidence_directory(output_dir: Path, corpus_path: Path = DEFAULT_CORP
     for effort, recomputed in summaries.items():
         if _read_json(output_dir / f"{effort}_summary.json") != recomputed:
             raise ValueError(f"{effort}_summary_mismatch")
-    all_response_hashes = [
-        record["provider_response_id_sha256"]
-        for effort in ("low", "medium")
-        for record in _read_json(output_dir / f"{effort}_cases.json")["records"]
-        if record["structured_valid"] is True
-    ]
-    if len(all_response_hashes) != len(set(all_response_hashes)):
-        raise ValueError("duplicate_provider_response_hash_across_efforts")
+    validate_unique_response_hashes([_read_json(output_dir / f"{effort}_cases.json") for effort in summaries])
     source_hashes = {summary["source_snapshot_sha256"] for summary in summaries.values()}
     if len(source_hashes) != 1:
         raise ValueError("comparison_source_snapshot_mismatch")

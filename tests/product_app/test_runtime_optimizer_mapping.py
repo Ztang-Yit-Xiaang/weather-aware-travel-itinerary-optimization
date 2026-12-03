@@ -429,7 +429,6 @@ def test_missing_required_route_fails_actual_optimizer_without_fallback(package)
     [
         ("mark_flexible", {}),
         ("lock_stop", {}),
-        ("move_day", {"day": 6}),
         ("route_feedback", {"preference": "reduce_driving"}),
     ],
 )

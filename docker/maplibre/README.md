@@ -21,6 +21,10 @@ MAP_ASSET_ROOT/
 
 The reviewed baseline pins MapLibre GL JS 5.24.0, PMTiles JS 4.4.1, `@protomaps/basemaps` 5.7.2, and PMTiles CLI 1.30.0. Preserve each distribution's license notice. The map data is an ODbL Produced Work and the product must visibly show `© OpenStreetMap contributors` linked to `https://www.openstreetmap.org/copyright`. Do not download or cache `tile.openstreetmap.org` for offline use. Every font stack used by a finalized symbol layer must include its local `0-255.pbf` glyph range and be listed in the closed asset manifest.
 
+The shipped California Coast style also requests `fonts/Noto Sans Medium/256-511.pbf` (Unicode U+0100-U+01FF). Stage that exact additional range; the `0-255.pbf` baseline alone does not cover the observed browser requests. Retain the existing font stack and style rather than suppressing the request or filtering its 404.
+
+Use the `protomaps/basemaps-assets` revision pinned in `map_asset_contract.py` and the package provenance (`028c18f713baecad011301ff7a69acc39bcc2ae7`). Verify the upstream file at that revision before staging it. The local finalizer packages existing files; it does not download missing glyphs. After staging, rerun `finalize_local_map_assets.py` and `validate_local_map_assets.py` using the existing commands below. Confirm that both `glyph_ranges` and `assets` include the new file with its actual SHA-256 and `OFL-1.1` license. Reuse the existing PMTiles archive in place.
+
 Create a bounded California Coast archive from a retained Protomaps daily build, recording the source build before extraction:
 
 ```powershell

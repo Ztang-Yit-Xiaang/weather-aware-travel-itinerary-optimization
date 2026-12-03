@@ -157,9 +157,9 @@ def _retry_guard():
     )
 
 
-def _retry_fixture(tmp_path):
+def _retry_fixture(tmp_path, attempts=1):
     # Small synthetic unit contract: no browser events, process, or provider claimed.
-    body = '{"status":"ready"}'
+    body = '{"schema_version":"product-map-configuration-v2","status":"ready"}'
     response = {
         "schema_version": "e2e1-product-http-io-v1",
         "url": "http://127.0.0.1:8127/api/map/config",
@@ -186,14 +186,43 @@ def _retry_fixture(tmp_path):
             "clicked_at": "2026-09-08T12:00:02Z",
         }
     ]
-    record = {**response, "phase": "explicit_retry_after_fault_removed", "observed_at": "2026-09-08T12:00:03Z"}
+    records, index, requests = [], [], []
+    phase = "explicit_retry_after_fault_removed"
+    for number in range(1, attempts + 1):
+        for path in ("/api/health", "/api/map/config"):
+            row = deepcopy(response)
+            row["url"] = "http://127.0.0.1:8127" + path
+            if path.endswith("health"):
+                row["response_body_utf8"] = json.dumps(
+                    {
+                        "schema_version": "product-health-v2",
+                        "product_id": "itinerary-repair-copilot",
+                        "core_ready": True,
+                        "components": {"map": {"status": "ready" if number == attempts else "degraded"}},
+                    }
+                )
+            elif number != attempts:
+                row["response_body_utf8"] = '{"schema_version":"product-map-configuration-v2","status":"degraded"}'
+            row["response_body_sha256"] = row["response_original_body_sha256"] = hashlib.sha256(
+                row["response_body_utf8"].encode()
+            ).hexdigest()
+            row.update(
+                phase=phase,
+                observed_at=f"2026-09-08T12:00:{number + 2:02d}" + (".000Z" if path.endswith("health") else ".500Z"),
+            )
+            name = f"http_{len(records) + 1:03d}.json"
+            records.append(row)
+            index.append({"file": name, "phase": phase, "method": "GET", "url": row["url"]})
+            requests.append({"phase": phase, "method": "GET", "url": row["url"]})
     return (
         {
             "base": tmp_path,
             "base_url": "http://127.0.0.1:8127",
             "child_id": "unit-plan",
             "child_hash": "unit-hash",
-            "records": [record],
+            "records": records,
+            "index": index,
+            "requests": requests,
             "blocked": {"observed_at": "2026-09-08T12:00:01Z"},
         },
         inputs,
@@ -203,10 +232,18 @@ def _retry_fixture(tmp_path):
 
 def _run_retry_guard(namespace, inputs, response):
     base = namespace["base"]
+    attempts = [
+        {"attempt": number, "http_file": row["file"]}
+        for number, row in enumerate([row for row in namespace["index"] if row["url"].endswith("/api/map/config")], 1)
+    ]
+    (base / "retry_attempts.json").write_text(json.dumps(namespace.get("attempt_log", attempts)), encoding="utf-8")
     for name, value in (
         ("retry_control_input.json", inputs),
         ("retry_response.json", response),
-        ("recovered_after_explicit_retry.readiness.json", {"screenshot_started_at": "2026-09-08T12:00:04Z"}),
+        (
+            "recovered_after_explicit_retry.readiness.json",
+            {"screenshot_started_at": namespace.get("capture_at", "2026-09-08T12:00:04Z")},
+        ),
     ):
         (base / name).write_text(json.dumps(value), encoding="utf-8")
     exec(_retry_guard(), {**vars(verifier), **namespace})
@@ -250,7 +287,7 @@ def test_retry_receipt_counterexamples_reject(tmp_path, fault):
     elif fault == "early_click":
         inputs[0]["clicked_at"] = "2026-09-08T12:00:00Z"
     elif fault == "late_response":
-        namespace["records"][0]["observed_at"] = "2026-09-08T12:00:05Z"
+        namespace["records"][-1]["observed_at"] = "2026-09-08T12:00:05Z"
     elif fault == "duplicate_click":
         inputs.append(deepcopy(inputs[0]))
     elif fault == "duplicate_get":
@@ -260,6 +297,113 @@ def test_retry_receipt_counterexamples_reject(tmp_path, fault):
         response["response_body_sha256"] = response["response_original_body_sha256"] = hashlib.sha256(
             response["response_body_utf8"].encode()
         ).hexdigest()
-        namespace["records"][0].update(response)
+        namespace["records"][-1].update(response)
     with pytest.raises(verifier.E2E1VerificationError, match="recovery_retry_(input|response)_unbound"):
+        _run_retry_guard(namespace, inputs, response)
+
+
+@pytest.mark.parametrize("attempts", [1, 2, 3])
+def test_actual_retry_guard_accepts_bounded_real_response_sequence(tmp_path, attempts):
+    namespace, inputs, response = _retry_fixture(tmp_path, attempts)
+    namespace["capture_at"] = "2026-09-08T12:00:10Z"
+    _run_retry_guard(namespace, inputs, response)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "none",
+        "fourth",
+        "no_ready",
+        "ready_then_extra",
+        "missing_health",
+        "reordered_requests",
+        "post",
+        "wrong_schema",
+        "out_of_order",
+        "health_before_click",
+        "health_before_previous_config",
+    ],
+)
+def test_actual_retry_guard_rejects_noncanonical_attempt_sequence(tmp_path, fault):
+    namespace, inputs, response = _retry_fixture(tmp_path, 0 if fault == "none" else 4 if fault == "fourth" else 2)
+    namespace["capture_at"] = "2026-09-08T12:00:10Z"
+    configs = [row for row in namespace["records"] if row["url"].endswith("/api/map/config")]
+    if fault == "no_ready":
+        response["response_body_utf8"] = configs[-1]["response_body_utf8"] = (
+            '{"schema_version":"product-map-configuration-v2","status":"degraded"}'
+        )
+    elif fault == "ready_then_extra":
+        configs[0]["response_body_utf8"] = response["response_body_utf8"]
+        health = next(row for row in namespace["records"] if row["url"].endswith("/api/health"))
+        body = json.loads(health["response_body_utf8"])
+        body["components"]["map"]["status"] = "ready"
+        health["response_body_utf8"] = json.dumps(body)
+        health["response_body_sha256"] = health["response_original_body_sha256"] = hashlib.sha256(
+            health["response_body_utf8"].encode()
+        ).hexdigest()
+    elif fault == "missing_health":
+        namespace["records"] = [row for row in namespace["records"] if not row["url"].endswith("/api/health")]
+    elif fault == "reordered_requests":
+        namespace["requests"].reverse()
+    elif fault == "post":
+        namespace["requests"][0]["method"] = "POST"
+    elif fault == "wrong_schema":
+        response["response_body_utf8"] = configs[-1]["response_body_utf8"] = (
+            '{"schema_version":"wrong","status":"ready"}'
+        )
+    elif fault == "out_of_order":
+        configs[1]["observed_at"] = configs[0]["observed_at"]
+    elif fault == "health_before_click":
+        next(row for row in namespace["records"] if row["url"].endswith("/api/health"))["observed_at"] = (
+            "2026-09-08T12:00:01.500Z"
+        )
+    elif fault == "health_before_previous_config":
+        [row for row in namespace["records"] if row["url"].endswith("/api/health")][1]["observed_at"] = (
+            "2026-09-08T12:00:03.250Z"
+        )
+    for row in [response, *configs]:
+        row["response_body_sha256"] = row["response_original_body_sha256"] = hashlib.sha256(
+            row["response_body_utf8"].encode()
+        ).hexdigest()
+    with pytest.raises(verifier.E2E1VerificationError, match="recovery_retry_(input|response)_unbound"):
+        _run_retry_guard(namespace, inputs, response)
+
+
+def test_actual_retry_guard_rejects_tampered_response_hash(tmp_path):
+    namespace, inputs, response = _retry_fixture(tmp_path)
+    response["response_body_sha256"] = "0" * 64
+    with pytest.raises(verifier.E2E1VerificationError, match="http_capture_body_invalid"):
+        _run_retry_guard(namespace, inputs, response)
+
+
+def test_actual_retry_guard_waits_for_both_map_health_and_config_ready(tmp_path):
+    namespace, inputs, response = _retry_fixture(tmp_path, 2)
+    namespace["capture_at"] = "2026-09-08T12:00:10Z"
+    config = next(row for row in namespace["records"] if row["url"].endswith("/api/map/config"))
+    config["response_body_utf8"] = response["response_body_utf8"]
+    config["response_body_sha256"] = config["response_original_body_sha256"] = hashlib.sha256(
+        config["response_body_utf8"].encode()
+    ).hexdigest()
+    _run_retry_guard(namespace, inputs, response)
+
+
+@pytest.mark.parametrize("fault", ["missing", "duplicate", "ordinal", "foreign_file", "ordinal_bool", "ordinal_float"])
+def test_actual_retry_guard_binds_attempt_ordinals_to_complete_http_inventory(tmp_path, fault):
+    namespace, inputs, response = _retry_fixture(tmp_path)
+    items = [{"attempt": 1, "http_file": "http_002.json"}]
+    if fault == "missing":
+        items = []
+    elif fault == "duplicate":
+        items *= 2
+    elif fault == "ordinal":
+        items[0]["attempt"] = 2
+    elif fault == "ordinal_bool":
+        items[0]["attempt"] = True
+    elif fault == "ordinal_float":
+        items[0]["attempt"] = 1.0
+    else:
+        items[0]["http_file"] = "http_999.json"
+    namespace["attempt_log"] = items
+    with pytest.raises(verifier.E2E1VerificationError, match="recovery_retry_response_unbound"):
         _run_retry_guard(namespace, inputs, response)

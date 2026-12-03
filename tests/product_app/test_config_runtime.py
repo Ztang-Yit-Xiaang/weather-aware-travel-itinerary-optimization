@@ -5,10 +5,12 @@ import json
 import threading
 import time
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import ModuleType
+from typing import Any
 
 import pytest
 from fastapi import HTTPException
@@ -24,7 +26,11 @@ from itinerary_system.product_app.map_asset_contract import (
     EXPECTED_UPSTREAM_PACKAGES,
 )
 from itinerary_system.product_app.models import ComponentHealthV1
+from itinerary_system.product_app.routing_runtime import RuntimeRoutingError, RuntimeRoutingService
 from itinerary_system.product_app.runtime import MAP_CACHE_SECONDS, ProductRuntime, product_build_id
+from itinerary_system.routing.provider import RouteLegRequest
+
+_REAL_ROUTING_PROBE = ProductRuntime._probe_routing
 
 
 @pytest.mark.parametrize(
@@ -604,6 +610,160 @@ def test_core_service_remains_available_during_optional_map_probe(tmp_path, monk
         finally:
             release.set()
         assert probing.result(timeout=2).components["map"].status == "degraded"
+
+
+@pytest.fixture
+def routing_budget_server(monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[str, dict[str, Any]]]:
+    # The parent conftest stubs routing health for ordinary product tests.
+    monkeypatch.setattr(ProductRuntime, "_probe_routing", _REAL_ROUTING_PROBE)
+    state: dict[str, Any] = {
+        "nearest_delay": 0.0,
+        "route_delay": 1.5,
+        "nearest_entered": threading.Event(),
+        "route_entered": threading.Event(),
+        "route_release": threading.Event(),
+        "calls": [],
+        "events": [],
+    }
+    state["route_release"].set()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_GET(self):
+            path = self.path.partition("?")[0]
+            state["calls"].append(path)
+            if path.startswith("/nearest/"):
+                payload = {
+                    "code": "Ok",
+                    "waypoints": [{"distance": 0.0, "location": [-118.2437, 34.0522]}],
+                }
+                delay = state["nearest_delay"]
+            elif path.startswith("/route/"):
+                payload = {
+                    "code": "Ok",
+                    "routes": [
+                        {
+                            "distance": 1295.7,
+                            "duration": 168.5,
+                            "geometry": {
+                                "type": "LineString",
+                                "coordinates": [[-118.25, 34.05], [-118.24, 34.055]],
+                            },
+                        }
+                    ],
+                    "waypoints": [
+                        {"distance": 0.0, "location": [-118.25, 34.05]},
+                        {"distance": 0.0, "location": [-118.24, 34.055]},
+                    ],
+                }
+                delay = state["route_delay"]
+            else:
+                self.send_error(404)
+                return
+            body = json.dumps(payload).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if path.startswith("/nearest/"):
+                state["events"].append("nearest_headers")
+                state["nearest_entered"].set()
+            else:
+                state["events"].append("route_headers")
+                state["route_entered"].set()
+                if not state["route_release"].wait(3):
+                    return
+            time.sleep(delay)
+            if path.startswith("/route/"):
+                state["events"].append("route_body")
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = False
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}", state
+    finally:
+        state["route_release"].set()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+        assert not thread.is_alive()
+
+
+def test_default_runtime_interactive_route_outlives_health_deadline(tmp_path, monkeypatch, routing_budget_server):
+    base_url, state = routing_budget_server
+    monkeypatch.setattr(ProductRuntime, "_probe_map", lambda self: ComponentHealthV1("map", "ready", False, "test_map"))
+    runtime = ProductRuntime(runtime_config(tmp_path, monkeypatch, PRODUCT_ROUTING_BASE_URL=base_url))
+    assert runtime.initialize().components["routing"].status == "ready"
+    router = runtime.require_routing()
+    started = time.monotonic()
+    leg = router.route(RouteLegRequest("hotel", "snap", (34.05, -118.25), (34.055, -118.24)))
+    assert time.monotonic() - started >= 1.0
+    assert leg.road_validated and leg.provider == "runtime_osrm" and not leg.fallback_used
+    assert leg.geometry == ((34.05, -118.25), (34.055, -118.24))
+    assert sum(path.startswith("/route/") for path in state["calls"]) == 1
+
+
+def test_runtime_health_keeps_short_budget_during_interactive_route(tmp_path, monkeypatch, routing_budget_server):
+    base_url, state = routing_budget_server
+    monkeypatch.setattr(ProductRuntime, "_probe_map", lambda self: ComponentHealthV1("map", "ready", False, "test_map"))
+    runtime = ProductRuntime(runtime_config(tmp_path, monkeypatch, PRODUCT_ROUTING_BASE_URL=base_url))
+    assert runtime.initialize().components["routing"].status == "ready"
+    router = runtime.require_routing()
+    state["nearest_entered"].clear()
+    state["nearest_delay"] = 1.5
+    state["route_delay"] = 0.0
+    state["route_release"].clear()
+    state["events"].clear()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        routing = pool.submit(router.route, RouteLegRequest("hotel", "snap", (34.05, -118.25), (34.055, -118.24)))
+        try:
+            assert state["route_entered"].wait(1)
+            probing = pool.submit(runtime.health, force=True)
+            assert state["nearest_entered"].wait(2)
+        finally:
+            state["route_release"].set()
+        assert routing.result(timeout=4).road_validated
+        component = probing.result(timeout=2).components["routing"]
+        assert component.status == "degraded" and component.code == "routing_timeout"
+    assert state["events"] == ["route_headers", "nearest_headers", "route_body"]
+    assert sum(path.startswith("/nearest/") for path in state["calls"]) == 2
+    assert sum(path.startswith("/route/") for path in state["calls"]) == 1
+
+
+@pytest.mark.parametrize("installation", ["constructor", "replacement"])
+def test_runtime_probe_respects_injected_or_replaced_router(tmp_path, monkeypatch, routing_budget_server, installation):
+    base_url, state = routing_budget_server
+    monkeypatch.setattr(ProductRuntime, "_probe_map", lambda self: ComponentHealthV1("map", "ready", False, "test_map"))
+    injected = RuntimeRoutingService(base_url=base_url)
+    calls = []
+
+    def unavailable(entity_id, point):
+        calls.append((entity_id, point))
+        raise RuntimeRoutingError("routing_http_error")
+
+    monkeypatch.setattr(injected, "nearest", unavailable)
+    config = runtime_config(tmp_path, monkeypatch, PRODUCT_ROUTING_BASE_URL=base_url)
+    runtime = ProductRuntime(config, routing=injected if installation == "constructor" else None)
+    health = runtime.initialize()
+    if installation == "replacement":
+        assert health.components["routing"].status == "ready"
+        runtime.routing = injected
+        health = runtime.health(force=True)
+    assert health.components["routing"].code == "routing_http_error"
+    assert calls == [("routing_health_probe", (34.0522, -118.2437))]
+    with pytest.raises(HTTPException) as error:
+        runtime.require_routing()
+    assert error.value.status_code == 503 and error.value.detail == "routing_http_error"
+    assert len(calls) >= 2 and all(call == ("routing_health_probe", (34.0522, -118.2437)) for call in calls)
+    assert len(state["calls"]) == (1 if installation == "replacement" else 0)
 
 
 def test_atlas_is_explicit_opt_in_and_requires_runtime_license(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

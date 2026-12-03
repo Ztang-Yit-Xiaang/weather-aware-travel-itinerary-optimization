@@ -29,6 +29,8 @@ def test_bootstrap_mode_has_two_real_cases_and_exact_shared_source_registration(
     assert suite[2] == tuple(verifier.TEST + "[" + case + "]" for case in verifier.CASES)
     source = set(deterministic_source_inputs("tests/product_app/browser/test_bootstrap_recovery_live.py"))
     assert {
+        "tests/product_app/browser/waypoint_ui_fixture.py",
+        "scripts/verify_e2e1_network_observations.py",
         "tests/product_app/browser/bootstrap_recovery_fixture.py",
         "tests/product_app/browser/build_coherence_fixture.py",
         "scripts/run_e2e1_self_managed.py",
@@ -233,6 +235,10 @@ def test_complete_raw_requests_cannot_hide_attempts_without_responses(fault):
     body = hashlib.sha256(b"").hexdigest()
     row = {
         "sequence": 1,
+        "resource_type": "fetch",
+        "is_navigation_request": False,
+        "is_main_frame_navigation": False,
+        "network_record": None,
         "phase": "fault",
         "method": "GET",
         "url": "http://127.0.0.1:8127/api/health",
@@ -281,9 +287,9 @@ def test_complete_raw_requests_cannot_hide_attempts_without_responses(fault):
         records = []
     if fault:
         with pytest.raises((core.E2E1VerificationError, TypeError, ValueError)):
-            verifier.raw_requests(rows, records, lifecycle, lifecycle)
+            verifier.raw_requests(rows, records, lifecycle, lifecycle, frozenset())
     else:
-        verifier.raw_requests(rows, records, lifecycle, lifecycle)
+        verifier.raw_requests(rows, records, lifecycle, lifecycle, frozenset())
 
 
 @pytest.mark.parametrize(
@@ -491,3 +497,171 @@ def test_accepted_retry_binds_exact_pointer_owner_and_canonical_geography(fault)
             verifier.restored_acceptance(payload, transition)
     else:
         verifier.restored_acceptance(payload, transition)
+
+
+def cancelled_map_request():
+    return {
+        "sequence": 1,
+        "phase": "accept_setup",
+        "method": "GET",
+        "url": "http://127.0.0.1:8080/data/california-coast-v1.pmtiles",
+        "resource_type": "fetch",
+        "is_navigation_request": False,
+        "is_main_frame_navigation": False,
+        "request_body_sha256": hashlib.sha256(b"").hexdigest(),
+        "started_at": "2026-11-05T10:00:02Z",
+        "response_at": "2026-11-05T10:00:03Z",
+        "failed_at": "2026-11-05T10:00:04Z",
+        "finished_at": None,
+        "status": 206,
+        "failure": "net::ERR_ABORTED",
+        "http_file": None,
+        "network_record": {
+            "event": "request_failed",
+            "url": "http://127.0.0.1:8080/data/california-coast-v1.pmtiles",
+            "method": "GET",
+            "resource_type": "fetch",
+            "phase": "accept_setup",
+            "observed_at": "2026-11-05T10:00:04.1Z",
+            "failure": "net::ERR_ABORTED",
+            "range": "bytes=0-16383",
+            "http_status": None,
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        None,
+        {"status": 200},
+        {"method": "POST"},
+        {"resource_type": "document"},
+        {"is_navigation_request": True},
+        {"is_main_frame_navigation": True},
+        {"phase": "fault"},
+        {"failure": "net::ERR_CONNECTION_REFUSED"},
+        {"finished_at": "2026-11-05T10:00:04Z"},
+    ],
+)
+def test_only_typed_non_navigation_206_map_cancellations_can_finish_a_raw_request(change):
+    row = cancelled_map_request()
+    lifecycle = {"installed_at": "2026-11-05T10:00:01Z", "finalized_at": "2026-11-05T10:00:10Z"}
+    before = deepcopy(row)
+    if change:
+        row.update(change)
+        with pytest.raises(core.E2E1VerificationError):
+            verifier.raw_requests([row], [], lifecycle, lifecycle, frozenset({1}))
+    else:
+        verifier.raw_requests([row], [], lifecycle, lifecycle, frozenset({1}))
+        assert row == before and row["failure"] == "net::ERR_ABORTED"
+        with pytest.raises(core.E2E1VerificationError):
+            verifier.raw_requests([row], [], lifecycle, lifecycle, frozenset())
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "wrong_context",
+        "wrong_plan",
+        "wrong_geometry",
+        "wrong_markers",
+        "unstable_map",
+        "late_idle",
+        "early_assets",
+        "missing_raw",
+        "wrong_phase",
+        "late_failure",
+        "unbound_config",
+        "hidden_failure",
+    ],
+)
+def test_cancelled_map_read_requires_post_idle_current_map_and_complete_raw_evidence(tmp_path, monkeypatch, fault):
+    # Shared policy/HTTP validation has its own adversarial suite. This unit checks
+    # bootstrap's additional binding of raw requests to the post-idle real-map proof.
+    import verify_e2e1_network_observations as network
+
+    checked = []
+    monkeypatch.setattr(network, "verify_asset_observation", lambda *a, **k: checked.append("assets"))
+    monkeypatch.setattr(network, "verify", lambda *a, **k: checked.append("network"))
+    row = cancelled_map_request()
+    rows = [row]
+    ack = {
+        "preview_state": "PARENT_RENDERED",
+        "rendered_map_plan_id": "accepted",
+        "rendered_geometry_hash": "geometry",
+        "active_plan_content_hash": "content",
+        "rendered_marker_ids": ["stop"],
+    }
+    config = {"source": "actual-config-http-receipt"}
+    assets = {
+        "observed_at": "2026-11-05T10:00:08Z",
+        "vector_sources": {},
+        "sprite": None,
+        "map_configuration_http_file": "http_001.json",
+    }
+    proof = {
+        "schema_version": "bootstrap-settled-map-network-v1",
+        "context": "original",
+        "ack": ack,
+        "raw_request_count_at_map_proof": 1,
+        "network_idle_at": "2026-11-05T10:00:05Z",
+        "observed_at": "2026-11-05T10:00:09Z",
+    }
+    ready = {
+        "screenshot_started_at": "2026-11-05T10:00:06Z",
+        "screenshot_completed_at": "2026-11-05T10:00:07Z",
+        "stable_readiness_before_and_after": True,
+        "rendered_plan_id": "accepted",
+        "rendered_geometry_hash": "geometry",
+        "visible_maps": [{"plan_content_hash": "content", "marker_ids": ["stop"]}],
+    }
+    if fault == "wrong_context":
+        proof["context"] = "foreign"
+    elif fault == "wrong_plan":
+        ready["rendered_plan_id"] = "parent"
+    elif fault == "wrong_geometry":
+        ready["rendered_geometry_hash"] = "stale"
+    elif fault == "wrong_markers":
+        ready["visible_maps"][0]["marker_ids"] = []
+    elif fault == "unstable_map":
+        ready["stable_readiness_before_and_after"] = False
+    elif fault == "late_idle":
+        proof["network_idle_at"] = "2026-11-05T10:00:07Z"
+    elif fault == "early_assets":
+        assets["observed_at"] = "2026-11-05T10:00:06Z"
+    elif fault == "missing_raw":
+        proof["raw_request_count_at_map_proof"] = 2
+    elif fault == "wrong_phase":
+        row["network_record"]["phase"] = "recovered"
+    elif fault == "late_failure":
+        row["network_record"]["observed_at"] = "2026-11-05T10:00:06Z"
+    elif fault == "unbound_config":
+        config = {"source": "unbound"}
+    errors = {"errors": [], "request_failures": [] if fault == "hidden_failure" else deepcopy(rows)}
+    documents = {
+        "map_asset_sources.json": assets,
+        "network_settled.json": proof,
+        "recovered/network_settled.readiness.json": ready,
+        "browser_errors.json": errors,
+        "http_001.json": config,
+        "network_classification.json": {"map_configuration_http_file": "http_001.json"},
+    }
+    for name, value in documents.items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(value), encoding="utf-8")
+    lifecycle = {"installed_at": "2026-11-05T10:00:01Z", "finalized_at": "2026-11-05T10:00:10Z"}
+
+    def invoke():
+        return verifier.settled_map_network(
+            tmp_path, rows, [{"source": "actual-config-http-receipt"}], lifecycle, "original", ack
+        )
+
+    if fault:
+        with pytest.raises(core.E2E1VerificationError):
+            invoke()
+    else:
+        assert invoke() == frozenset({1})
+        assert checked == ["assets", "network"]

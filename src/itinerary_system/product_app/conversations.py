@@ -54,6 +54,7 @@ _INTENT_TYPES = {
     "route_feedback",
     "replace_nearby",
     "add_candidate",
+    "remove_stop",
     "request_clarification",
     "unsupported_request",
     "external_action_not_supported",

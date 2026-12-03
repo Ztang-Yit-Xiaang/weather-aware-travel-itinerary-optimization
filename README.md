@@ -30,13 +30,81 @@ Travel plans break when weather, closures, travel time, or booking constraints c
 - **Inspectable decisions:** review destination details, route geometry, before/after differences, evaluation results, and source links before explicit acceptance.
 - **Research comparisons:** retain hierarchical Gurobi, greedy, and hybrid bandit + small-Gurobi planning methods alongside the product workflow.
 
+The [2 November paid API checkpoint](docs/reports/copilot_release_api_20261102/public_summary.md)
+passes the registered 24 cases in both low and medium reasoning: **44 actual
+OpenAI responses and four local guard results**, with complete input/output and
+usage verification. Website acceptance and hosted publication are separate checks.
+
 > **Evidence checkpoint — 29 October 2026:** The [retained Copilot checkpoint](docs/reports/copilot_checkpoint_20261029/README.md) records **339 passing focused checks**, two actual paid OpenAI replacement tests across retained source epochs, and 32 original screenshots. The [repository quality run](https://github.com/Ztang-Yit-Xiaang/weather-aware-travel-itinerary-optimization/actions/runs/40947102646) separately records **4,815 passed and 37 skipped**, with lint and formatting checks passing. These are different verification scopes; neither establishes general language reliability or release readiness.
 >
 > **Prototype status:** `/app` is an experimental research interface, not a booking product. Explicit acceptance of an eligible evaluated preview is implemented with persistent lineage and rollback. Full stability, integration and release acceptance remain in progress; the [earlier integration status](docs/reports/runtime_coherence_status_20261007.md) preserves its separate evidence and remaining limits.
 
+The [current integration report](docs/reports/e2e1_acceptance_20261101/public_summary.md)
+tracks the registered browser journeys, mobile and map checks, discovered bugs,
+and repair verification. It preserves failed runs and distinguishes offline
+checks, live-provider evidence, and hosted release acceptance.
+
+**6 November 2026 checkpoint:** The registered browser run passed **72 cases across 23 suites**, with independent verification, **zero inherited suite passes** and **zero OpenAI calls**. Separately, both paid website profiles on the frozen `490390b0` source snapshot (build `9984fb6d156c6b90`) passed, with **two actual OpenAI responses and no retry**. Both official-source browser contexts passed, including the positive Yosemite guide. Their 26 official GETs passed a separate offline verification after one required screenshot declaration was corrected; the original failed verification record is retained. Real hosted authentication and release acceptance remain open. See the [public evidence summary](docs/reports/e2e1_acceptance_20261101/public_summary.md).
+
+Map readiness updates preserve an unchanged Copilot transcript; selection revisions
+and recovery changes refresh the available actions. On narrow screens, warnings,
+interest controls and destination details stay in the page flow, alongside the
+map and its draft controls. The integration report records verification and
+remaining limitations for these stability changes.
+
+**7 November mobile release (`332bd587a7b5ee8a`):** a current eligible Copilot Preview opens the
+map and closes the mobile chat panel, with an actual before/after change summary.
+Destination tabs expand on request, and map callbacks preserve decision controls;
+acceptance waits for selection, impact checks and the matching map confirmation.
+The [interactive website](https://ztang-yit-xiaang.github.io/weather-aware-travel-itinerary-optimization/)
+and [Railway backend](https://itinerary-api-production-19d3.up.railway.app/app)
+served that matching mobile build before the subsequent assessment and optimizer-edit updates. The 130 selected regression checks and local mobile
+journey passed; all 20 published frontend files match the release. A physical
+iPhone recheck and the remaining full-phase acceptance checks are still pending.
+
+**11 November optimizer edits (`bbe1980b2d2f2039`):** the current
+implementation supports evaluated cross-day moves, five duration modes (exact,
+preferred, minimum, maximum and range), and whole-trip origin/destination roles.
+A duration request retains its typed bounds while the scheduler records the
+actual chosen visit minutes. Only explicitly requested flexible targets are
+allocated, with the fixed stop order and independent feasibility checks retained.
+An origin moves to the first trip day and becomes its first road endpoint; a
+destination moves to the last trip day and becomes its final road endpoint.
+Hotels, commitments, road provenance, change costs and explicit acceptance remain
+part of the evaluated plan. These edits do not claim a global optimum.
+
+A controlled local browser journey accepted a day move, a 75–120-minute rule
+with a 75-minute chosen visit, then global origin and destination changes, and
+reloaded the accepted result. A follow-up verified time windows and duration
+ranges after setting both trip endpoints. The [step-by-step record](docs/reports/optimizer_mappings_20261107/README.md)
+includes the failures, repairs, and 52 screenshots. The [interactive website](https://ztang-yit-xiaang.github.io/weather-aware-travel-itinerary-optimization/)
+and Railway serve the matching release. All 20 published frontend files matched
+the verified export. See the [publication receipt](docs/reports/optimizer_mappings_20261107/pages-publication.json).
+
 ## Product walkthrough
 
-The current walkthrough captures real browser steps in a disposable seven-day California demo: ask for a local repair, evaluate its draft, explore interest regions on that evaluated preview, inspect a place, and compare the routes.
+[![Map zoom while an interest refresh is pending](docs/assets/readme/zoom-delayed-refresh-9984.jpg)](docs/assets/readme/zoom-delayed-refresh-9984.mp4)
+
+**27-second actual browser recording:** zoom the map while an interest refresh is pending, then retain that camera position when the successful response arrives. This uses the deterministic demo on build `9984fb6d156c6b90`, with unchanged itinerary state. Playback is at the original speed; the first eight seconds of startup are trimmed. [Recording provenance](docs/assets/readme/zoom-delayed-refresh-9984.provenance.json).
+
+Map: Protomaps | [© OpenStreetMap contributors](https://www.openstreetmap.org/copyright).
+
+This records one deterministic interaction, not full browser, paid Copilot,
+optimizer, or release acceptance.
+
+Private historical paid3 recordings show one actual paid response in a disposable
+seven-day California trip: request a replacement, stage the typed suggestion,
+evaluate the repair, and reload the matching itinerary and map. Their exact-I/O
+record retains the successful captured checkpoint. A separate combined-edit
+recording verifies two edits staged atomically and evaluated together on the same
+source. These private artifacts retain historical build `71f5b487345dfa2f` and use
+synthetic trip data; they do not establish current-source acceptance. This local
+repair does not demonstrate a new whole-trip MILP solve or acceptance of the preview.
+Public live-provider examples are available in the
+[retained Copilot checkpoint](docs/reports/copilot_checkpoint_20261029/README.md).
+
+The earlier walkthrough below captures interest exploration on an evaluated
+preview, destination inspection, and route comparison in the deterministic demo.
 
 ![Interest exploration and evaluated itinerary repair — real browser captures](docs/assets/readme/interest-and-repair.gif)
 
@@ -127,15 +195,14 @@ for FastAPI and the optimizer, **Supabase PostgreSQL/Auth** for private saved st
 and owner sign-in, and **OpenRouteService** for road routing. The hosted map uses
 attributed OSM raster tiles, so it does not need a separate OSRM or PMTiles host.
 
-Start with free development tiers. Railway Hobby, if later approved, starts at
-$5/month including $5 of usage; the intended budget is $5–10 with a spending cap
-and sleeping enabled. Continuous uptime within the free allowance is not
-guaranteed, and Supabase can pause inactive free projects. Hosted defaults keep
-paid OpenAI disabled. See the [deployment guide](docs/deployment/railway_supabase_ors.md)
-for current limits, setup, recovery and the exact private/public settings.
+The owner's hosting budget is **$0–10 per month**. Paid hosting and other billable
+cloud resources require explicit owner approval. Hosted defaults keep paid OpenAI
+disabled. See the [deployment guide](docs/deployment/railway_supabase_ors.md)
+for setup, recovery, verification requirements and the exact private/public settings.
 
-**Prepared, not deployed:** no cloud resources or paid plans were created. The
-existing public site remains until an authenticated backend is configured and
+**Backend publication pending:** a free Supabase project has been created; no
+paid hosting plan has been provisioned. The existing public site remains until
+an authenticated backend is configured and
 the manual Pages workflow verifies its matching build. This first hosted version
 supports one owner and one backend worker/replica; it is not a public multi-user
 service. Its interest map uses the labelled saved place catalog, and hosted chat
@@ -171,7 +238,9 @@ Examples of supported request families include:
 | “Add Hearst Castle” or “Add Redwood National Park.” | Request a required destination through the supported planning path, subject to route and access evidence. |
 | “Add Channel Islands” / “Give Yosemite three extra days.” | Use specialized excursion or park-extension handling, including its additional evidence and transport limits. |
 
-These describe implemented request paths, not a guarantee that every wording or every combination succeeds. Channel Islands distinguishes the Ventura road stop from an illustrative offshore excursion; the offshore line is not a driving route or a ferry booking. Yosemite reference places, photos, descriptions, and attributed visitor-review material are inspected through destination tabs where available; reference places are not automatically scheduled visits.
+These are implemented request paths. Their unit checks do not establish complete browser and real-road acceptance for the 10-day, 14-day, Channel Islands, or Redwood journeys; that validation remains separate. Each request still depends on the supported catalog, constraints, and current evidence.
+
+Channel Islands distinguishes the Ventura road stop from an illustrative offshore excursion; the offshore line is not a driving route or a ferry booking. The Yosemite extension currently supports a seven-day parent becoming ten days, using fixed groups of reference places. A feasible result does not establish a jointly optimal ten-day itinerary, and unresolved required access evidence blocks the proposal. Destination tabs show available photos, descriptions, and attributed visitor-review material; reference places are not automatically scheduled visits.
 
 The LLM does not calculate or certify an optimal route. It has no direct tool access or authority to accept a plan. Structured requests connect it to the optimizer and evaluator through application-controlled actions. See [Copilot interpretation](src/itinerary_system/product_app/openai_copilot.py), [trip parameters](src/itinerary_system/product_app/trip_planning.py), and [whole-trip execution](src/itinerary_system/product_app/trip_replanner.py).
 
@@ -261,7 +330,9 @@ A valid local Gurobi license is required for Gurobi-backed optimization routes.
 
 ## Optional OpenAI Copilot
 
-The Copilot starts in **Deterministic demo** mode. Requests stay on the computer and no API key is needed. To explicitly select the OpenAI adapter, create a local, Git-ignored `.env.local` file:
+The Copilot starts in **Deterministic demo** mode with no OpenAI calls and no OpenAI
+API key needed. Maps, place searches and official-source lookups may use the network.
+To explicitly select the OpenAI adapter, create a local, Git-ignored `.env.local` file:
 
 ```dotenv
 PRODUCT_COPILOT_ADAPTER=openai
@@ -323,12 +394,16 @@ python scripts/run_e2e1_vertical_slice.py --browser-test aggregate
 
 Stop the normal local app first so port 8127 is free. The runner uses disposable
 state, explicitly blocks provider calls, and checks the exact registered browser
-journeys and artifact identities. The current inventory is 68 cases in 22 suites;
-that inventory is not a completion claim. For just the 11 owned-rule chat/editor
+journeys and artifact identities. The required inventory is **72 cases in 23 suites**;
+registration is not a passing result. For just the 11 owned-rule chat/editor
 journeys, use `--browser-test owned-edits`. Each run retains exact inputs, outputs,
 source hashes, screenshots and an independently checked evidence manifest under
 `results/e2e/`. Live GPT connectivity is a separate, explicitly authorized billed
 website test and cannot be inferred from this deterministic gate.
+Full-phase acceptance also requires the separate official-live replan journeys,
+positive Yosemite guide-control coverage, and hosted sign-in/sign-out verification.
+These external gates remain pending; a passing deterministic aggregate does not
+complete the full phase.
 
 ## Research and documentation
 
@@ -349,7 +424,7 @@ Start with the [documentation index](docs/README.md), then use the focused refer
 
 - The strongest current demo is California-focused; nationwide routing requires additional data adapters and validation.
 - Some generated dashboards switch between saved artifacts or preview routes but do not rerun Gurobi in the browser.
-- Live sources may fall back to cached or curated data; provenance and uncertainty remain visible in audit artifacts.
+- Nearby-place lookup may fall back to saved or curated data, with provenance and freshness shown. Required official-source checks for planning refuse the affected proposal when sufficient access evidence is unavailable.
 - Congestion and waiting time use proxy signals rather than direct ground-truth queue measurements.
 - Interest estimates are uncalibrated; region mass is not a suitability or safety guarantee.
 - The older walkthrough retains a default-parent interest failure. The release source includes its registered-matrix fix; newer focused and browser checks are recorded separately from that historical media.

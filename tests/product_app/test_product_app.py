@@ -262,7 +262,7 @@ def test_session_token_revision_replacement_preview_and_acceptance_persists(tmp_
     assert sha256(parent_path.read_bytes()).hexdigest() == parent_hash_before
 
 
-def test_unsupported_legacy_move_day_cannot_preview_or_be_accepted(tmp_path: Path) -> None:
+def test_unsupported_route_feedback_cannot_preview_or_be_accepted(tmp_path: Path) -> None:
     with client(tmp_path) as test_client:
         session, headers = create_session(test_client)
         session_id = session["session_id"]
@@ -271,9 +271,9 @@ def test_unsupported_legacy_move_day_cannot_preview_or_be_accepted(tmp_path: Pat
             headers=headers,
             json={
                 "expected_revision": 0,
-                "type": "move_day",
-                "target": "golden_gate_bridge",
-                "parameters": {"day": 6},
+                "type": "route_feedback",
+                "target": "selected_route",
+                "parameters": {"preference": "reduce_driving"},
             },
         ).json()["session"]
 

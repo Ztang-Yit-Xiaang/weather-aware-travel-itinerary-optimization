@@ -436,54 +436,31 @@ def test_invalid_exact_duration_append_writes_nothing(tmp_path: Path, duration: 
     assert restored["draft"] == []
 
 
-def test_nonexact_duration_is_draft_only_and_preview_fails_stably(tmp_path: Path) -> None:
+def test_preferred_duration_can_be_evaluated_and_mixed_with_exact(tmp_path: Path) -> None:
     with _client(tmp_path / "preferred") as client:
         created = client.post("/api/sessions", json={}).json()
         session_id = created["session"]["session_id"]
         headers = {"X-Session-Token": created["mutation_token"]}
-        appended = _append(
-            client,
-            session_id,
-            headers,
-            revision=0,
-            duration=_duration("preferred"),
-        )
+        appended = _append(client, session_id, headers, revision=0, duration=_duration("preferred"))
+        assert appended.status_code == 200
         impact = client.post(
-            f"/api/sessions/{session_id}/draft/impact-preview",
-            headers=headers,
-            json={"expected_revision": 1},
+            f"/api/sessions/{session_id}/draft/impact-preview", headers=headers, json={"expected_revision": 1}
+        ).json()
+        assert impact["summary"]["can_run_evaluated_preview"] is True
+        assert impact["summary"]["blocking_codes"] == []
+        response = client.post(f"/api/sessions/{session_id}/preview", headers=headers, json={"expected_revision": 1})
+        assert response.status_code == 200, response.text
+        assert response.json()["proposal"]["plan_diff"]["duration_changes"][0]["to_constraint"] == _duration(
+            "preferred"
         )
-        preview = client.post(
-            f"/api/sessions/{session_id}/preview",
-            headers=headers,
-            json={"expected_revision": 1},
-        )
-
-    assert appended.status_code == 200
-    assert impact.json()["operations"][0]["feedback_tier"] == "draft_only"
-    assert impact.json()["summary"] == {
-        "operation_count": 1,
-        "evaluated_executable_count": 0,
-        "draft_only_count": 1,
-        "can_run_evaluated_preview": False,
-        "blocking_codes": ["duration_mode_evaluation_not_supported"],
-    }
-    assert preview.status_code == 409
-    assert preview.json() == {"detail": "duration_mode_evaluation_not_supported"}
-
-
-def test_exact_and_draft_only_duration_modes_cannot_be_mixed() -> None:
-    with pytest.raises(
-        WorkspaceError,
-        match="draft_evaluated_operation_combination_unsupported",
-    ):
-        _compiler().compile(
-            [
-                _operation(target="stearns_wharf"),
-                _operation(mode="preferred", target="surf_n_wear_s_beach_house"),
-            ],
-            accepted_plan_id=PARENT_ID,
-        )
+    compiled = _compiler().compile(
+        [
+            _operation(target="stearns_wharf"),
+            _operation(mode="preferred", target="surf_n_wear_s_beach_house"),
+        ],
+        accepted_plan_id=PARENT_ID,
+    )
+    assert len(compiled.diff["duration_changes"]) == 2
 
 
 def test_duration_preview_api_exposes_hash_bound_diff_and_schedule(tmp_path: Path) -> None:
@@ -662,3 +639,232 @@ def test_workspace_explicit_exact_no_effect_and_stale_revision_write_nothing(tmp
         store.add_operation(session, wrong_target, **kwargs)
     assert session.revision == 0
     assert session.draft == []
+
+
+def _mode_duration(mode, minutes=60, maximum=120):
+    return {
+        "mode": mode,
+        "preferred_minutes": minutes if mode in {"exact", "preferred"} else None,
+        "minimum_minutes": minutes if mode in {"exact", "minimum", "range"} else None,
+        "maximum_minutes": minutes if mode in {"exact", "maximum"} else maximum if mode == "range" else None,
+    }
+
+
+@pytest.mark.parametrize("mode", ["exact", "preferred", "minimum", "maximum", "range"])
+def test_flexible_duration_preserves_request_and_evaluated_scalar(mode):
+    request = _mode_duration(mode)
+    compiler = _compiler()
+    compiled = compiler.compile(
+        [
+            DraftOperationV1(
+                operation_id="duration_mode",
+                type="set_stop_duration",
+                target=TARGET,
+                parameters={"duration": request},
+                source="typed_stop_editor",
+            )
+        ],
+        accepted_plan_id=PARENT_ID,
+    )
+    change = compiled.diff["duration_changes"][0]
+    chosen = change["to_minutes"]
+    assert change["to_constraint"] == request
+    assert (request["minimum_minutes"] or 15) <= chosen <= (request["maximum_minutes"] or 480)
+    assert change["accounting_to_minutes"] == chosen
+    assert compiled.child_plan["sequence"] == compiler.parent_plan["sequence"]
+    assert compiled.parent_route_legs == compiled.route_legs
+    assert len(compiled.diff["duration_changes"]) == 1
+    assert change["cost"] == pytest.approx(0.25 * max(1, abs(chosen - 45) / 60))
+
+
+def test_flexible_allocation_shrinks_only_requested_stops_and_fails_at_infeasible_minimum():
+    compiler = _compiler()
+    operations = [
+        _operation(mode="preferred", minutes=480, target=target)
+        for target in ("stearns_wharf", "surf_n_wear_s_beach_house")
+    ]
+    compiled = compiler.compile(operations, accepted_plan_id=PARENT_ID)
+    changes = compiled.diff["duration_changes"]
+    assert len(changes) == 2
+    assert any(row["to_minutes"] < 480 for row in changes)
+    assert compiled.schedule_impact["child"]["metrics"]["day_4_total_minutes"] <= 720
+    assert {row["stop_id"] for row in changes} == {row.target for row in operations}
+    assert compiled.child_plan["lodging_assignments"] == compiler.parent_plan["lodging_assignments"]
+    impossible = [
+        DraftOperationV1(
+            operation_id="minimum_" + row.target,
+            type=row.type,
+            target=row.target,
+            parameters={"duration": _mode_duration("minimum", 480)},
+            source="typed_stop_editor",
+        )
+        for row in operations
+    ]
+    failed = compiler.compile(impossible, accepted_plan_id=PARENT_ID)
+    assert failed.state == "ineligible"
+    assert "day_time_exceeded" in {row["code"] for row in failed.certificate["failures"]}
+
+
+def test_all_duration_modes_actual_api_acceptance_history_and_combination(tmp_path):
+    import subprocess
+
+    from test_evaluated_stop_day import accept, append, preview
+
+    cases = []
+    state = tmp_path / "mode-state"
+    with _client(state) as client:
+        created = client.post("/api/sessions", json={}).json()
+        headers = {"X-Session-Token": created["mutation_token"]}
+        session = append(
+            client,
+            created["session"],
+            headers,
+            "replace_nearby",
+            "bixby_creek_bridge_viewpoint",
+            {"candidate_id": "pfeiffer_big_sur_state_park"},
+        )
+        accept(client, preview(client, session, headers), headers, "duration-repair-baseline")
+        accepted_id = None
+        for mode in ["exact", "preferred", "minimum", "maximum", "range", "equal_range", "combined", "history_exact"]:
+            created = client.post("/api/sessions", json={}).json()
+            headers = {"X-Session-Token": created["mutation_token"]}
+            request = _mode_duration(
+                "range" if mode in {"equal_range", "combined"} else "exact" if mode == "history_exact" else mode,
+                75 if mode == "history_exact" else 30 if mode == "maximum" else 60,
+                60 if mode == "equal_range" else 120,
+            )
+            if mode == "combined":
+                request = _mode_duration("range", 90, 150)
+            session = append(
+                client, created["session"], headers, "set_stop_duration", "golden_gate_bridge", {"duration": request}
+            )
+            if mode == "combined":
+                session = append(
+                    client,
+                    session,
+                    headers,
+                    "set_stop_time_window",
+                    "golden_gate_bridge",
+                    {"earliest_arrival": "09:00", "latest_departure": "18:00"},
+                )
+            impact = client.post(
+                f"/api/sessions/{session['session_id']}/draft/impact-preview",
+                headers=headers,
+                json={"expected_revision": session["revision"]},
+            ).json()
+            assert impact["summary"]["can_run_evaluated_preview"] is True
+            payload = preview(client, session, headers)
+            assert payload["proposal"]["state"] == "eligible", payload["proposal"].get("reason")
+            expected = {
+                key: session[key]
+                for key in (
+                    "session_id",
+                    "trip_id",
+                    "run_id",
+                    "revision",
+                    "accepted_plan_id",
+                    "draft",
+                    "permission_decisions",
+                    "conversation_id",
+                )
+            }
+            expected["parent_plan_content_hash"] = impact["parent_plan_content_hash"]
+            cases.append(
+                {
+                    "workspace": created["workspace"],
+                    "before_session": session,
+                    "impact": impact,
+                    "preview": payload,
+                    "expected": expected,
+                }
+            )
+            if mode in {"range", "history_exact"}:
+                accepted = accept(client, payload, headers, "duration-mode-accept-" + mode)
+                accepted_id = accepted["session"]["accepted_plan_id"]
+        fixture = tmp_path / "actual-duration-modes.json"
+        fixture.write_text(json.dumps({"cases": cases}), encoding="utf-8")
+        result = subprocess.run(
+            ["node", str(Path(__file__).with_name("typed_edit_frontend_contract.test.mjs"))],
+            cwd=ROOT,
+            env={**os.environ, "ACTUAL_EVALUATED_DURATION_MODES_CONTRACT_PATH": str(fixture)},
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+    with _client(state) as client:
+        restored = client.post("/api/sessions", json={}).json()
+        assert restored["session"]["accepted_plan_id"] == accepted_id
+        assert restored["workspace"]["plan_assessments"][accepted_id]["certificate"]["eligible"] is True
+
+
+@pytest.mark.parametrize(
+    ("patch", "expected"),
+    [
+        ({"visit_duration_minutes": None}, 45),
+        ({"duration_minutes": 60}, 60),
+        ({"service_minutes": 75}, 75),
+        ({"dwell_minutes": 50}, 50),
+    ],
+)
+def test_range_allocation_retains_historical_scalar_or_evaluator_default(patch, expected):
+    compiler = _compiler()
+    parent = compiler._parent_artifact
+    stops = tuple({**stop, **patch} if stop.get("poi_id") == TARGET else stop for stop in parent.selected_stops)
+    matrix, config, _ = compiler._runtime_inputs()
+    compiled = EvaluatedStopDurationCompiler(
+        parent=replace(parent, selected_stops=stops),
+        route_matrix=matrix,
+        start_anchor_by_day=config.start_anchor_by_day,
+        end_anchor_by_day=config.end_anchor_by_day,
+        max_day_minutes=config.max_day_minutes,
+        default_visit_minutes=config.default_visit_minutes,
+    ).compile(
+        ({"type": "set_stop_duration", "target": TARGET, "parameters": {"duration": _mode_duration("range", 30, 90)}},)
+    )
+    change = compiled.diff.to_record()["duration_changes"][0]
+    assert change["to_minutes"] == expected
+    assert change["accounting_from_minutes"] == expected
+    assert change["delta_minutes"] == 0
+
+
+def test_range_allocation_respects_protected_owned_duration_bounds():
+    from itinerary_system.plans import OwnedConstraint
+
+    compiler = _compiler()
+    rule = OwnedConstraint(
+        constraint_id="booked_duration",
+        origin="user_booking",
+        strength="booked",
+        scope="stop",
+        target_id=TARGET,
+        relation="duration",
+        value=_mode_duration("range", 90, 120),
+        confirmed=True,
+        relaxation_policy="never",
+    )
+    parent = replace(
+        compiler._parent_artifact, owned_constraints=(*compiler._parent_artifact.owned_constraints, rule.to_record())
+    )
+    matrix, config, _ = compiler._runtime_inputs()
+    direct = EvaluatedStopDurationCompiler(
+        parent=parent,
+        route_matrix=matrix,
+        start_anchor_by_day=config.start_anchor_by_day,
+        end_anchor_by_day=config.end_anchor_by_day,
+        max_day_minutes=config.max_day_minutes,
+        default_visit_minutes=config.default_visit_minutes,
+    )
+    result = direct.compile(
+        ({"type": "set_stop_duration", "target": TARGET, "parameters": {"duration": _mode_duration("range", 30, 150)}},)
+    )
+    assert (
+        next(stop for stop in result.child_plan.selected_stops if stop.get("poi_id") == TARGET)[
+            "visit_duration_minutes"
+        ]
+        == 90
+    )
+    evidence = result.diff.to_record()["attribute_ownership_evidence"]["changes"]
+    change = next(row for row in evidence if row["change_kind"] == "duration_change")
+    assert change["constraint_satisfaction"][0]["satisfaction_after"] == "satisfied"
+    assert result.child_plan.owned_constraints == parent.owned_constraints

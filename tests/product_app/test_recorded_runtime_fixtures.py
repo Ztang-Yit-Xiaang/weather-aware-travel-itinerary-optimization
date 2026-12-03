@@ -7,7 +7,7 @@ import hashlib
 import json
 
 import pytest
-from recorded_runtime_fixture import extract_recorded_runtime
+from recorded_runtime_fixture import FIXTURES, extract_recorded_runtime
 
 pytest_plugins = ["recorded_runtime_fixture"]
 
@@ -52,7 +52,14 @@ def test_recorded_inputs_preserve_bytes_and_reject_corruption(tmp_path, fault):
     assert not (tmp_path / "escaped.json").exists()
 
 
-def test_decompressed_historical_inputs_pass_evidence_credential_scan(recorded_runtime_inputs):
+def test_decompressed_historical_inputs_pass_evidence_credential_scan(recorded_runtime_inputs, tmp_path):
+    from test_e2e1_live_copilot_evidence import _synthetic_provider_path
+
     from scripts.verify_e2e1_live_copilot_chat import _verify_text_security
 
+    index = json.loads((FIXTURES / "index.json").read_text(encoding="utf-8"))
+    assert all(row["path"].rsplit("/", 1)[-1] != "provider_exact_llm_io.json" for row in index["files"])
+    assert not any(recorded_runtime_inputs.rglob("provider_exact_llm_io.json"))
     _verify_text_security(recorded_runtime_inputs)
+    _synthetic_provider_path(tmp_path)
+    _verify_text_security(tmp_path)

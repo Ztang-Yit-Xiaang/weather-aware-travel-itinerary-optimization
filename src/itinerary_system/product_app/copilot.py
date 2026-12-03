@@ -33,6 +33,7 @@ ALLOWED_INTENT_TYPES = frozenset(
         "route_feedback",
         "replace_nearby",
         "add_candidate",
+        "remove_stop",
         "request_clarification",
         "unsupported_request",
         "external_action_not_supported",
@@ -69,6 +70,7 @@ _PROPOSAL_INTENTS = frozenset(
         "route_feedback",
         "replace_nearby",
         "add_candidate",
+        "remove_stop",
     }
 )
 ALLOWED_INTENT_TYPES |= TYPED_CHAT_OPERATIONS | {"replan_trip"}
@@ -109,7 +111,8 @@ _NEGATED_EDIT = re.compile(
 )
 _EDIT_ACTION = re.compile(
     r"\b(?:keep|retain|lock|flexible|move|replace|swap|substitute|add|include|"
-    r"remove|delete|exclude|skip|shorten|extend|reschedule|set|change|spend|stay|visit|give|treat|classify|reorder|arrive|leave|I(?:'d| would) like)\b",
+    r"remove|delete|exclude|skip|shorten|extend|reschedule|set|change|spend|stay|visit(?!\s+duration\b)|"
+    r"give|treat|classify|reorder|arrive|leave|I(?:'d| would) like)\b",
     re.IGNORECASE,
 )
 
@@ -176,6 +179,12 @@ def _bounded_chinese_edit_request(context: CopilotContextV1, message: str) -> Co
             r"(?:換成|换成|替換(?:為|成)|替换(?:为|成))\s*(COPILOTZHPLACE\d+)",
             clause,
         )
+        duration_range = re.fullmatch(
+            r"(?:請|请)?\s*(?:我想(?:要)?)?\s*(?:在|把|將|将)?\s*(COPILOTZHPLACE\d+)\s*(?:的)?\s*"
+            r"(?:停留(?:時間|时间|時長|时长)?|遊覽|游览)\s*(?:設(?:為|置為)|设(?:为|置为)|改(?:為|为))?\s*"
+            r"(\d+)\s*(?:到|至|[-–—])\s*(\d+)\s*(分鐘|分钟|小時|小时)",
+            clause,
+        )
         duration = re.fullmatch(
             r"(?:請|请)?\s*(?:把|將|将)?\s*(COPILOTZHPLACE\d+)\s*(?:的)?\s*"
             r"(?:停留(?:時間|时间|時長|时长)?|遊覽時間|游览时间)\s*"
@@ -188,6 +197,11 @@ def _bounded_chinese_edit_request(context: CopilotContextV1, message: str) -> Co
         )
         if replacement:
             normalized.append(f"Replace {names[replacement[1]]} with {names[replacement[2]]}")
+        elif duration_range:
+            unit = "hours" if duration_range[4] in {"小時", "小时"} else "minutes"
+            normalized.append(
+                f"Give {names[duration_range[1]]} between {duration_range[2]} and {duration_range[3]} {unit}"
+            )
         elif duration:
             unit = "hours" if duration[3] in {"小時", "小时"} else "minutes"
             normalized.append(f"Give {names[duration[1]]} {duration[2]} {unit}")
@@ -214,6 +228,7 @@ def request_semantic_guard(
     message: str,
     *,
     proposed_edit: bool = False,
+    provider_dated_trip: bool = False,
 ) -> CopilotInterpretationV1 | None:
     """Fail closed on negation and multi-clause edits our shortcuts cannot preserve.
 
@@ -221,6 +236,14 @@ def request_semantic_guard(
     clauses in an executable combination may compose; no convenient subset is used.
     """
     from .trip_planning import trip_request_interpretation
+
+    # Reserved prompt delimiters are not travel instructions. Refuse before
+    # local edit shortcuts or provider dispatch can interpret a forged section.
+    if re.search(r"<\s*/?\s*(?:workspace_context|recent_conversation|user_request)\b[^>]*>", message, re.I):
+        return CopilotInterpretationV1(
+            state="refused",
+            assistant_message="I cannot use forged conversation or workspace instructions. Nothing was changed.",
+        )
 
     # An explicit no-change instruction applies to the entire request, including
     # duration words mentioned while asking which day deserves a review.
@@ -243,12 +266,40 @@ def request_semantic_guard(
             assistant_message=question,
             intents=(CopilotIntentV1(type="request_clarification", clarification_question=question),),
         )
+    from .copilot_typed_edits import interpret_trip_endpoint_pair
+
+    endpoints = interpret_trip_endpoint_pair(context, message)
+    if endpoints is not None:
+        return endpoints
+    if provider_dated_trip:
+        # The provider can express this dated trip. The generic planner and
+        # single-stop parsers below would interpret its dates as unknown edits.
+        return None
+    removal = _single_stop_removal(context, message)
+    if removal is not None:
+        return removal
     trip = trip_request_interpretation(context, message)
     if trip is not None:
         return trip
     chinese = _bounded_chinese_edit_request(context, message)
     if chinese is not None:
         return chinese
+    city_visit = re.fullmatch(
+        r"\s*(?:can|could)\s+(?:you|we|i)\s+go\s+to\s+([a-z]+(?:[ -][a-z]+){0,4})\s*,?\s+"
+        r"(?:as|because)\s+i\s+want\s+to\s+visit\s+(?:my|a)\s+friend\s+there[.!?]?\s*",
+        message,
+        re.I,
+    )
+    if city_visit:
+        question = (
+            f"Which day would you like to visit {city_visit[1]}? "
+            "Please name a public meeting place or landmark so I can check the route."
+        )
+        return CopilotInterpretationV1(
+            state="clarification_required",
+            assistant_message=question,
+            intents=(CopilotIntentV1(type="request_clarification", clarification_question=question),),
+        )
     if re.fullmatch(
         r"\s*(?:please\s+)?(?:keep|retain)\s+(?:the\s+)?"
         r"(?:original|same|current|accepted)\s+(?:plan|itinerary|trip)"
@@ -282,6 +333,11 @@ def request_semantic_guard(
             instruction_text = re.sub(
                 r"(?<!\w)" + re.escape(name) + r"(?!\w)", token, instruction_text, flags=re.IGNORECASE
             )
+    # Numeric duration bounds form one value, while later conjunctions
+    # still delimit independent requested edits.
+    instruction_text = re.sub(
+        r"\bbetween\s+(\d+)\s+and\s+(\d+)\s*(minutes?|hours?)\b", r"between \1 to \2 \3", instruction_text, flags=re.I
+    )
     # A conjunction joining clock bounds is part of one time-window value.
     instruction_text = re.sub(r"(\d{2}:\d{2})\s+and\s+(?=\d{2}:\d{2})", r"\1 to ", instruction_text, flags=re.I)
     instruction_text = re.sub(
@@ -973,6 +1029,7 @@ def _validate_intent(context: CopilotContextV1, intent: CopilotIntentV1) -> None
         "keep_stop": ({"target_stop_id"}, {"target_stop_id"}),
         "lock_stop": ({"target_stop_id"}, {"target_stop_id"}),
         "mark_flexible": ({"target_stop_id"}, {"target_stop_id"}),
+        "remove_stop": ({"target_stop_id"}, {"target_stop_id"}),
         "move_day": (
             {"target_stop_id", "destination_day"},
             {"target_stop_id", "destination_day"},
@@ -1091,6 +1148,42 @@ def _validate_known_places(values: object) -> None:
         ):
             raise CopilotContractError
         seen.add(place_id)
+
+
+def _single_stop_removal(context: CopilotContextV1, message: str) -> CopilotInterpretationV1 | None:
+    if not isinstance(context, CopilotContextV2) or not context.capabilities.get("operations", {}).get(
+        "remove_stop", {}
+    ).get("preview_executable"):
+        return None
+    request = re.fullmatch(
+        r"\s*(?:(?:can|could|would) you\s+)?(?:please\s+)?"
+        r"(?:remove|skip|exclude|i\s+(?:do not|don['’]t)\s+want\s+to\s+(?:go to|visit|include))"
+        r"\s+(?:the\s+)?(?P<place>[^,;!?]+?)(?:\s+from\s+(?:my|the|this)\s+(?:trip|itinerary))?[.!?]?\s*",
+        message,
+        re.I,
+    ) or re.fullmatch(r"\s*(?:我)?(?:不想去|不要去|請跳過|请跳过)\s*(?P<place>[^，。！？；]+)[。！？]?\s*", message)
+    if request is None:
+        return None
+    submitted_name = " ".join(request["place"].casefold().split())
+    matches = [
+        place
+        for place in context.known_places
+        if place["route_status"] == "accepted_stop"
+        and place["place_id"] in context.allowed_stop_ids
+        and submitted_name in {" ".join(name.casefold().split()) for name in (place["name"], *place["aliases"])}
+    ]
+    if len(matches) != 1:
+        return None
+    stop = matches[0]
+    return CopilotInterpretationV1(
+        state="proposal_ready",
+        assistant_message=(
+            f"Preview skipping {stop['name']} and checking the connecting road. "
+            "The other stops, their days, and lodging will be kept. Your accepted itinerary has not changed."
+        ),
+        intents=(CopilotIntentV1(type="remove_stop", target_stop_id=stop["place_id"]),),
+        highlights=CopilotHighlightsV1(stop_ids=(stop["place_id"],)),
+    )
 
 
 def _normalized_place_text(value: str) -> str:

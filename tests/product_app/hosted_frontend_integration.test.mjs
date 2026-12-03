@@ -127,6 +127,91 @@ test("Evidence binds the displayed selected artifact to a button; previews and a
   }
 });
 
+test("Evidence success styling requires an actual passed status, not certificate existence", () => {
+  for (const status of ["PASSED", "PASSED_WITH_WARNINGS", "FAILED", null]) {
+    const content = {innerHTML: ""};
+    const certificate = status ? {evaluation_status: status, comparison_eligibility: status === "FAILED" ? "ineligible" : "eligible",
+      failure_count: status === "FAILED" ? 2 : 0, warning_count: status === "PASSED_WITH_WARNINGS" ? 1 : 0} : null;
+    const render = load("renderEvidence", {
+      state: {session: {}, workspace: {}}, evidencePresentationContext: () => ({scope: "accepted"}),
+      resolveCompareSelection: () => ({state: "selected", evidenceExact: true, option: {plan_id: "accepted"},
+        plan: {plan_id: "accepted", content_hash: "exact"}, evidence: {certificate}}),
+      routeSummaryForPlan: () => "Saved route", objectDl: () => "", escapeHtml: String, navigate() {},
+      $: selector => selector === "#workspace-content" ? content : selector === "#evidence-download" ? null : {addEventListener() {}},
+    });
+    render();
+    const expectedClass = status === "PASSED" ? "success" : "warning";
+    assert.match(content.innerHTML, new RegExp(`status-pill ${expectedClass}">${status || "Certificate unavailable"}`));
+    if (status !== "PASSED") assert.doesNotMatch(content.innerHTML, /status-pill success/);
+  }
+});
+
+test("Evidence renders exact assessment meaning and withholds crossed or missing preview assessments", () => {
+  const binder = new Function(`${extract("boundPlanAssessment")};return boundPlanAssessment;`)();
+  const plan = {plan_id: "selected", content_hash: "1111111111111111"};
+  const certificate = {plan_id: plan.plan_id, plan_content_hash: plan.content_hash,
+    certificate_id: "certificate", content_hash: "2222222222222222", evaluation_status: "PASSED_WITH_WARNINGS",
+    comparison_eligibility: "eligible", failure_count: 0, failures: [], warning_count: 1,
+    warnings: [{code: "opening_window_evidence_missing", message: "Opening hours unavailable."}],
+    route_validation: {context_snapshot_id: "saved-context"}, metrics: {legacy_metric: 7}};
+  const diff = {diff_id: "diff", child_plan_id: plan.plan_id, parent_plan_id: "parent", weighted_edit_cost: 6};
+  const assessment = {schema_version: "plan-assessment-v1", plan_id: plan.plan_id, plan_content_hash: plan.content_hash,
+    parent_plan_id: "parent", parent_plan_content_hash: "3333333333333333", context_snapshot_id: "saved-context",
+    reference_context_snapshot_id: "saved-context", certificate_id: certificate.certificate_id,
+    certificate_content_hash: certificate.content_hash, diff_id: diff.diff_id, diff_content_hash: "4444444444444444",
+    source_scope: "saved_plan_context", certificate, content_hash: "5555555555555555",
+    weather: {state: "complete", mean: 0.1975, total: 1.58, known_stop_count: 8, stop_count: 8,
+      missing_stop_ids: [], reference_mean: 0.2825, mean_change: -0.085, comparable: true,
+      reference_known_stop_count: 8, reference_stop_count: 8},
+    preservation: {preserved_stop_count: 7, reference_stop_count: 8, rate: 0.875, unchanged_day_count: 6, reference_day_count: 7},
+    edit_cost: {weighted: 6, change_count: 3, components: [{kind: "road_changes", count: 3, cost: 6}]}};
+  for (const scope of ["accepted", "preview"]) {
+    const raw = structuredClone(assessment), content = {innerHTML: ""};
+    const proposal = {child_plan_id: plan.plan_id, child_plan_content_hash: plan.content_hash,
+      parent_plan_id: raw.parent_plan_id, parent_plan_content_hash: raw.parent_plan_content_hash,
+      certificate_id: raw.certificate_id, certificate_content_hash: raw.certificate_content_hash,
+      diff_id: raw.diff_id, diff_content_hash: raw.diff_content_hash, repair: {plan_assessment: raw}};
+    const state = {workspace: {plan_assessments: {[plan.plan_id]: structuredClone(assessment)}}, session: {proposal}};
+    const render = load("renderEvidence", {state, evidencePresentationContext: () => ({scope}),
+      resolveCompareSelection: () => ({state: "selected", evidenceExact: true, option: {plan_id: plan.plan_id},
+        plan, evidence: {certificate, diff}}), boundPlanAssessment: binder, formatMetric: String,
+      routeSummaryForPlan: () => "Saved route", objectDl: () => "legacy metric values", escapeHtml: String, navigate() {},
+      $: selector => selector === "#workspace-content" ? content : selector === "#evidence-download" ? null : {addEventListener() {}},
+    });
+    const selectedRaw = scope === "preview" ? raw : state.workspace.plan_assessments[plan.plan_id];
+    render();
+    assert.match(content.innerHTML, /Weather exposure<\/dt><dd>0\.1975 · 8\/8 stops/);
+    assert.match(content.innerHTML, /-0\.085 vs parent mean 0\.2825/);
+    assert.match(content.innerHTML, /7\/8 parent stops · 88%/);
+    assert.match(content.innerHTML, /6 points · 3 recorded changes/);
+    assert.match(content.innerHTML, /not a probability or current forecast/);
+    assert.match(content.innerHTML, /road changes: 3 changes · 6 points/);
+    assert.match(content.innerHTML, /status-pill warning">PASSED_WITH_WARNINGS/);
+    assert.match(content.innerHTML, /Evaluator certificate metrics/);
+    selectedRaw.reference_context_snapshot_id = "different-saved-context";
+    render();
+    assert.match(content.innerHTML, /Assessment identity or accounting does not match/);
+    assert.doesNotMatch(content.innerHTML, /Exposure mean change<\/dt>|-0\.085/,
+      "consistent arithmetic cannot expose a change across saved contexts");
+    selectedRaw.reference_context_snapshot_id = selectedRaw.context_snapshot_id;
+    Object.assign(selectedRaw.weather, {state: "partial", mean: null, total: null, known_stop_count: 7,
+      missing_stop_ids: ["unknown"], comparable: false, mean_change: null});
+    render();
+    assert.match(content.innerHTML, /Weather exposure<\/dt><dd>Unavailable · 7\/8 stops · partial/);
+    assert.match(content.innerHTML, /7\/8 parent stops · 88%/);
+    selectedRaw.certificate_content_hash = "9999999999999999";
+    render();
+    assert.match(content.innerHTML, /Assessment identity or accounting does not match/);
+    assert.doesNotMatch(content.innerHTML, /Weather exposure<\/dt>/);
+    if (scope === "preview") {
+      delete proposal.repair.plan_assessment;
+      render();
+      assert.match(content.innerHTML, /No assessment is supplied/);
+      assert.doesNotMatch(content.innerHTML, /Weather exposure<\/dt>/);
+    }
+  }
+});
+
 test("startup failure preserves the accessible sign-in form already mounted by an auth denial", () => {
   const screen = {querySelector: selector => { assert.equal(selector, ".hosted-login"); return {}; },
     set innerHTML(_) { assert.fail("The auth form must remain usable"); }};

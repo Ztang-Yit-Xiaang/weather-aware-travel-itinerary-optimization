@@ -52,6 +52,7 @@ class WorkspaceStore:
         "route_feedback",
         "replace_nearby",
         "add_candidate",
+        "remove_stop",
         *TYPED_EDIT_OPERATION_NAMES,
         *CONFIRMED_MAP_OPERATIONS,
     }
@@ -428,6 +429,8 @@ class WorkspaceStore:
 
         if any(row.type == "replan_trip" for row in operations) and len(operations) != 1:
             raise WorkspaceError("trip_planning_requires_separate_draft", 409)
+        if any(row.type == "remove_stop" for row in operations) and len(operations) != 1:
+            raise WorkspaceError("stop_removal_requires_separate_draft", 409)
         cls.reduce_confirmed_map_draft(operations)
         for operation in operations:
             if operation.type in cls.CONFIRMED_MAP_OPERATIONS:
@@ -775,9 +778,19 @@ class WorkspaceStore:
             except (ValueError, TypeError, KeyError):
                 raise WorkspaceError("invalid_trip_planning_parameters", 422) from None
             return
-        parent_operations = {"keep_stop", "lock_stop", "mark_flexible", "move_day", "replace_nearby"}
+        parent_operations = {"keep_stop", "lock_stop", "mark_flexible", "move_day", "replace_nearby", "remove_stop"}
         if operation_type in parent_operations and target not in parent_targets:
             raise WorkspaceError("invalid_draft_target", 422)
+        if operation_type == "remove_stop":
+            if parameters:
+                raise WorkspaceError("invalid_draft_parameters", 422)
+            if (
+                target in protected_stop_ids
+                or parent_role_by_stop.get(target, {}).get("itinerary_role") in {"origin", "destination", "lodging"}
+                or len(parent_targets) == 1
+            ):
+                raise WorkspaceError("stop_removal_protected", 409)
+            return
         if operation_type in {"keep_stop", "lock_stop", "mark_flexible"}:
             if parameters:
                 raise WorkspaceError("invalid_draft_parameters", 422)

@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 from html.parser import HTMLParser
 
 from .island_excursion import CHANNEL_URLS
+from .official_visit_hours import GOLDEN_GATE_PARKING_URL, GRANT_GROVE_ROADS
 from .workspace import WorkspaceError
 from .yosemite_extension import YOSEMITE_URLS
 
@@ -18,7 +19,13 @@ REDWOOD_URLS = {
     "redwood_walk": "https://www.nps.gov/thingstodo/lbjgrove.htm",
     "redwood_conditions": "https://www.nps.gov/redw/planyourvisit/conditions.htm",
 }
+VISITOR_ACCESS_URLS = {
+    "golden_gate_parking": GOLDEN_GATE_PARKING_URL,
+    "grant_grove_roads": GRANT_GROVE_ROADS,
+    "point_lobos_hours": "https://www.parks.ca.gov/?page_id=571",
+}
 OFFICIAL_URLS = {
+    **VISITOR_ACCESS_URLS,
     **REDWOOD_URLS,
     **YOSEMITE_URLS,
     **CHANNEL_URLS,
@@ -55,15 +62,25 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def read_official_sources(
-    *, big_sur: bool, hearst: bool, channel_islands: bool = False, redwood: bool = False, yosemite: bool = False
+    *,
+    big_sur: bool,
+    hearst: bool,
+    channel_islands: bool = False,
+    redwood: bool = False,
+    yosemite: bool = False,
+    visitor_access: bool = False,
 ) -> list[dict]:
-    names = (["big_sur_park", "highway_1"] if big_sur else []) + (["hearst_castle"] if hearst else [])
+    names = (["big_sur_park"] if big_sur else []) + (["highway_1"] if big_sur or visitor_access else [])
+    if hearst:
+        names.append("hearst_castle")
     if channel_islands:
         names += list(CHANNEL_URLS)
     if redwood:
         names += list(REDWOOD_URLS)
     if yosemite:
         names += list(YOSEMITE_URLS)
+    if visitor_access:
+        names += list(VISITOR_ACCESS_URLS)
     result = []
     opener = urllib.request.build_opener(_NoRedirect)
     for name in names:
@@ -103,9 +120,12 @@ def read_official_sources(
                 "big_sur_park": [r"Pfeiffer Big Sur"],
                 "highway_1": [r"SR 1", r"STATE ROUTE 1"],
                 "hearst_castle": [r"Hearst Castle"],
+                "golden_gate_parking": [r"Access to Southeast Side Visitor Parking Lot"],
+                "grant_grove_roads": [r"Big Stump Entrance Station to Hume Lake Road"],
+                "point_lobos_hours": [r"Point Lobos State Natural Reserve"],
             }
         )[name]
-        if (name not in YOSEMITE_URLS and len(selected) < 2) or not any(
+        if (name not in YOSEMITE_URLS and name not in VISITOR_ACCESS_URLS and len(selected) < 2) or not any(
             re.search(term, " ".join(lines), re.I) for term in expected
         ):
             raise WorkspaceError("official_source_content_unrecognized", 409)
@@ -120,6 +140,28 @@ def read_official_sources(
                     re.I,
                 )
             )
+        elif name == "golden_gate_parking":
+            section = plain.split("Access to Southeast Side Visitor Parking Lot", 1)[1][:1000]
+            match = re.search(r"Parking lot hours are 7\s*am\s*[-–]\s*9\s*pm", section, re.I)
+            if not match:
+                raise WorkspaceError("official_source_content_unrecognized", 409)
+            evidence_text = "Southeast side visitor parking: " + section[: match.end()]
+        elif name == "grant_grove_roads":
+            section = re.search(
+                r"Big Stump Entrance Station to Hume Lake Road(.*?)Hume Lake Road to Roads End", plain, re.I
+            )
+            if not section:
+                raise WorkspaceError("official_source_content_unrecognized", 409)
+            evidence_text = section.group(0).removesuffix("Hume Lake Road to Roads End").strip()
+        elif name == "point_lobos_hours":
+            hours = re.search(
+                r"Day Use Area:\s*8:00\s*a\.?m\.?\s*to\s*5\s*p\.?m\.?\s*last entry at\s*4:30\s*p\.?m\.?",
+                plain,
+                re.I,
+            )
+            if not hours:
+                raise WorkspaceError("official_source_content_unrecognized", 409)
+            evidence_text = hours.group(0)
         elif name == "redwood_lodging":
             if "Arcata Chamber of Commerce" not in plain:
                 raise WorkspaceError("official_source_content_unrecognized", 409)
@@ -156,6 +198,8 @@ def read_official_sources(
             evidence_text = plain[plain.index("Are tour reservations required") :]
         excerpt = " ".join(evidence_text.split()[:170])
         park_access = None
+        if name == "grant_grove_roads":
+            park_access = "open" if re.search(r"\bOPEN$", evidence_text, re.I) else "closed_or_unknown"
         if name == "big_sur_park":
             says_closed = bool(re.search(r"(?:park|SP) is currently Closed|park is currently Closed", plain, re.I))
             says_reopen = bool(

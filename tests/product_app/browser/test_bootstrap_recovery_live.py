@@ -11,6 +11,13 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from waypoint_ui_fixture import (
+    CURRENT_MAP,
+    OBSERVE_REAL_MAPS,
+    browser_network_record,
+    classify_browser_network,
+    map_cancellation_policy,
+)
 
 pytest.importorskip("playwright.sync_api")
 from bootstrap_recovery_fixture import fault_generation, install_fault, restore_fault
@@ -20,6 +27,7 @@ from test_e2e1_live_copilot_chat import (
     _capture_ready,
     _http_record,
     _map_ack,
+    _open_visit_details,
     _write_json,
     expect,
     sync_playwright,
@@ -55,10 +63,9 @@ def test_actual_bootstrap_fault_retry_renders_ready_parent(tmp_path, case_name):
     root_run_id = os.environ["PRODUCT_E2E_RUN_ID"] + "_" + case_name
     private_base = Path(__file__).resolve().parents[3] / "tmp"
     private_base.mkdir(exist_ok=True)
-    with (
-        tempfile.TemporaryDirectory(prefix="b", dir=private_base, delete=False) as temporary,
-        sync_playwright() as runtime,
-    ):
+    # Keep the retained exact-copy fixture within Windows path limits.
+    temporary = tempfile.mkdtemp(prefix="b", dir=private_base)
+    with sync_playwright() as runtime:
         repository, state = Path(temporary) / "repo", Path(temporary) / "state"
         copy_product_inputs(repository, case_dir)
         copied = json.loads((case_dir / "private_fixture_inputs.json").read_text(encoding="utf-8"))
@@ -66,6 +73,7 @@ def test_actual_bootstrap_fault_retry_renders_ready_parent(tmp_path, case_name):
             headless=True, **({"executable_path": str(CHROME)} if CHROME.is_file() else {})
         )
         context = browser.new_context(viewport={"width": 1440, "height": 900})
+        context.add_init_script(OBSERVE_REAL_MAPS)
         context.add_init_script(
             """document.addEventListener('click',event=>{
           const button=event.target.closest?.('#retry-runtime');
@@ -76,7 +84,8 @@ def test_actual_bootstrap_fault_retry_renders_ready_parent(tmp_path, case_name):
         },true);""".replace("__KEY__", TEST_KEY)
         )
         page = context.new_page()
-        http, requests, errors, failures, request_rows = [], [], [], [], {}
+        http, requests, errors, failures = [], [], [], []
+        request_rows, retained = {}, []
         phase = "fault"
         evidence = case_dir
         transition = None
@@ -87,6 +96,10 @@ def test_actual_bootstrap_fault_retry_renders_ready_parent(tmp_path, case_name):
                 "phase": phase,
                 "method": request.method,
                 "url": request.url,
+                "resource_type": request.resource_type,
+                "is_navigation_request": request.is_navigation_request(),
+                "is_main_frame_navigation": request.is_navigation_request() and request.frame == page.main_frame,
+                "network_record": None,
                 "request_body_sha256": hashlib.sha256((request.post_data or "").encode()).hexdigest(),
                 "started_at": now(),
                 "response_at": None,
@@ -97,23 +110,23 @@ def test_actual_bootstrap_fault_retry_renders_ready_parent(tmp_path, case_name):
                 "http_file": None,
             }
             requests.append(row)
-            request_rows[request] = row
+            request_rows[request] = (row, http, failures, evidence)
 
         def failed(request):
-            row = request_rows[request]
-            row.update(failed_at=now(), failure=request.failure)
-            failures.append(dict(row))
+            row, _, observed_failures, _ = request_rows[request]
+            row.update(failed_at=now(), failure=request.failure, network_record=browser_network_record(request, phase))
+            observed_failures.append(dict(row))
 
         def record(response):
-            raw = request_rows[response.request]
+            raw, observed_http, _, observed_directory = request_rows[response.request]
             raw.update(response_at=now(), status=response.status)
             if "/api/" not in response.url:
                 return
             value = {"phase": raw["phase"], "request_sequence": raw["sequence"], **_http_record(response)}
-            name = f"http_{len(http) + 1:03d}.json"
+            name = f"http_{len(observed_http) + 1:03d}.json"
             raw["http_file"] = name
-            _write_json(evidence / name, value)
-            http.append(
+            _write_json(observed_directory / name, value)
+            observed_http.append(
                 {
                     "file": name,
                     "phase": raw["phase"],
@@ -128,7 +141,7 @@ def test_actual_bootstrap_fault_retry_renders_ready_parent(tmp_path, case_name):
         page.on("console", lambda message: errors.append(message.text) if message.type == "error" else None)
         page.on("request", requested)
         page.on("requestfailed", failed)
-        page.on("requestfinished", lambda request: request_rows[request].update(finished_at=now()))
+        page.on("requestfinished", lambda request: request_rows[request][0].update(finished_at=now()))
         page.on("response", record)
 
         def capture(name, run_id):
@@ -141,7 +154,7 @@ def test_actual_bootstrap_fault_retry_renders_ready_parent(tmp_path, case_name):
                 evidence = case_dir / plan_context
                 evidence.mkdir()
                 _write_json(evidence / "private_fixture_inputs.json", copied)
-                http, requests, errors, failures, request_rows = [], [], [], [], {}
+                http, requests, errors, failures = [], [], [], []
                 run_id = root_run_id + "_" + plan_context
                 path, before = install_fault(repository, evidence, case_name)
                 phase = "fault"
@@ -228,6 +241,7 @@ def test_actual_bootstrap_fault_retry_renders_ready_parent(tmp_path, case_name):
                                 page.locator('.day-card[data-day="5"]').click()
                             expect(page.locator("#map-context-title")).to_contain_text("Bixby Creek Bridge")
                             page.locator("#map-edit-button").click()
+                            _open_visit_details(page)
                             page.locator("#inspect-edit-stop").click()
                             page.locator(".legacy-edit-controls summary").click()
                             page.locator("#registered-candidate").select_option("pfeiffer_big_sur_state_park")
@@ -280,11 +294,84 @@ def test_actual_bootstrap_fault_retry_renders_ready_parent(tmp_path, case_name):
                             }
                             _write_json(evidence / "accepted_transition.json", transition)
                         page.wait_for_load_state("networkidle", timeout=30_000)
-                        assert errors == failures == []
-                        assert all(row["finished_at"] and row["status"] and row["status"] < 400 for row in requests)
+                        idle_at = now()
+                        expected_map = accepted_map if plan_context == "original" else parent
+                        assert capture("network_settled", run_id) == expected_map
+                        assets = page.evaluate(
+                            """() => {const map="""
+                            + CURRENT_MAP
+                            + """,style=map.getStyle();
+                            return {observed_at:new Date().toISOString(),container_id:map.getContainer().id,
+                              map_dataset:{...map.getContainer().dataset},sprite:style.sprite??null,
+                              vector_sources:Object.fromEntries(Object.entries(style.sources).filter(([,s])=>s.type==='vector'))};}"""
+                        )
+                        configuration_file = next(
+                            row["file"]
+                            for row in reversed(http)
+                            if row["method"] == "GET" and row["url"] == BASE_URL + "/api/map/config"
+                        )
+                        configuration = json.loads((evidence / configuration_file).read_text(encoding="utf-8"))
+                        assert configuration["response_status_code"] == 200
+                        assets.update(
+                            schema_version="real-map-asset-sources-v1",
+                            context=plan_context,
+                            phase="network_settled",
+                            map_configuration_http_file=configuration_file,
+                        )
+                        policy = map_cancellation_policy(
+                            json.loads(configuration["response_body_utf8"]),
+                            {"sources": assets["vector_sources"], "sprite": assets["sprite"]},
+                        )
+                        classification = {
+                            "map_configuration_http_file": configuration_file,
+                            "rendered_map_asset_sources_file": "map_asset_sources.json",
+                            **classify_browser_network([row["network_record"] for row in failures], policy),
+                        }
+                        _write_json(evidence / "map_asset_sources.json", assets)
+                        _write_json(evidence / "network_classification.json", classification)
+                        _write_json(
+                            evidence / "network_settled.json",
+                            {
+                                "schema_version": "bootstrap-settled-map-network-v1",
+                                "context": plan_context,
+                                "ack": expected_map,
+                                "network_idle_at": idle_at,
+                                "observed_at": now(),
+                                "raw_request_count_at_map_proof": len(requests),
+                            },
+                        )
+                        assert errors == []
+                        assert classification["blocking_failure_indexes"] == []
+                        cancelled = {
+                            row["sequence"]
+                            for row in failures
+                            if row["method"] == "GET"
+                            and row["status"] == 206
+                            and row["resource_type"] in {"fetch", "xhr"}
+                            and row["is_navigation_request"] is False
+                            and row["is_main_frame_navigation"] is False
+                            and row["http_file"] is None
+                            and row["failure"] == "net::ERR_ABORTED"
+                            and row["finished_at"] is None
+                            and row["phase"] in {"recovered", "accept_setup"}
+                            and row["network_record"]["phase"] == row["phase"]
+                            and row["failed_at"] <= idle_at
+                        }
+                        assert len(cancelled) == len(failures)
+                        assert all(
+                            row["sequence"] in cancelled
+                            or (row["finished_at"] and row["status"] and row["status"] < 400)
+                            for row in requests
+                        )
                         # Disconnect the page while its own server is still healthy; no background request is cut off.
                         page.goto("about:blank")
                 finally:
+                    retained.append((evidence, http, requests, errors, failures))
+        finally:
+            try:
+                browser.close()
+            finally:
+                for evidence, http, requests, errors, failures in retained:
                     _write_json(evidence / "http_index.json", http)
                     _write_json(evidence / "browser_requests.json", requests)
                     _write_json(evidence / "browser_errors.json", {"errors": errors, "request_failures": failures})
@@ -297,5 +384,3 @@ def test_actual_bootstrap_fault_retry_renders_ready_parent(tmp_path, case_name):
                             "reason": "Actual bootstrap Retry plus explicit deterministic accepted-baseline setup; no chat/provider dispatch.",
                         },
                     )
-        finally:
-            browser.close()

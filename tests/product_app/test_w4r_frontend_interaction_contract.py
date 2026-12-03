@@ -73,16 +73,16 @@ def test_snap_preview_is_server_owned_non_persistent_and_confirmation_bounded() 
     snap = snap[: snap.index("function refreshMapEditDialog")]
 
     assert "/map/snap-preview`" in snap
-    assert "expected_revision: state.session.revision" in snap
+    assert "expected_revision: revision" in snap
     assert "longitude: pin.longitude" in snap
     assert "latitude: pin.latitude" in snap
-    assert "selected_route_segment_id: pin.targetWaypointId" in snap
+    assert 'selected_route_segment_id: intent === "explore_only" ? null : pin.targetWaypointId' in snap
     assert "pin.insertion?.route_leg_id || null" in snap
     assert ": state.session.selected_segment_id" in snap
     assert 'travel_mode: "driving"' in snap
     assert 'preview?.schema_version !== "map-snap-preview-v1"' in snap
     assert "preview.persisted !== false" in snap
-    assert "no draft was appended" in snap.lower()
+    assert "if (!isCurrent()) return;" in snap
     assert "addDraft(" not in snap
 
 

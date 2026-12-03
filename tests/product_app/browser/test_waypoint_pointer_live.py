@@ -17,6 +17,7 @@ pytest.importorskip("playwright.sync_api")
 from test_e2e1_live_copilot_chat import (
     CHROME,
     _capture_ready,
+    _hide_interest_layer,
     _http_record,
     _map_ack,
     _preserve_browser_evidence,
@@ -422,6 +423,7 @@ def test_map_pointer_add_relocate_and_two_undos_preserve_accepted_plan(tmp_path)
                 )
                 phase = "select_route"
                 page.locator('.day-card[data-day="5"]').click()
+                _hide_interest_layer(page)
                 page.locator(".textual-map-alternative summary").click()
                 with page.expect_response(lambda response: response.url.endswith("/selection")) as selected:
                     page.locator(f'[data-geo-route-leg="{DAY_FIVE_LEG}"]').click()

@@ -181,9 +181,10 @@ test("real application acceptance gate is revoked throughout an asynchronous sam
     previewRuntime: { status: "PREVIEW_DATA_READY", epoch: 1, requestId: "request" }, acknowledgedPreviewPlanId: null };
   const stage = { dataset: {} }, statusElement = { dataset: {}, closest: () => stage, classList: { remove() {}, add() {} } };
   const actualCode = section(appSource, "function updateGeographicMapStatus(", "function timeWindowLabel(")
-    + section(appSource, "function previewCanBeAccepted()", "async function submitAcceptance(");
+    + section(appSource, "function previewCanBeAccepted()", "async function submitAcceptance(")
+    + section(appSource, "function copilotPreviewState()", "function activeGeography(");
   const functions = extract(`${actualCode}\nconst result = { updateGeographicMapStatus, previewCanBeAccepted };`, "result", {
-    state, $: () => statusElement, activeRenderPlan: () => plan, activeProposalPlan: () => plan,
+    state, pendingSelection: null, $: () => statusElement, activeRenderPlan: () => plan, activeProposalPlan: () => plan,
     copilot: { previewStateChanged() {} }, toast() {}, renderContextPanel() {},
   });
   const h = harness(functions.updateGeographicMapStatus);

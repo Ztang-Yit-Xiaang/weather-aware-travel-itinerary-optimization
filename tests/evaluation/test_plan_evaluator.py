@@ -533,6 +533,33 @@ def test_certificate_content_hash_detects_post_solve_mutation():
     assert "certificate_content_hash_mismatch" in {failure.code for failure in reevaluation.failures}
 
 
+def test_official_access_charges_transfer_and_rejects_last_entry_and_closing():
+    verifier = evaluator()
+    verifier.config = replace(
+        verifier.config,
+        include_schedule_metrics=True,
+        official_visit_access={
+            "poi_a": {
+                "opens": 540,
+                "closes": 580,
+                "last_entry": 555,
+                "transfer_minutes_each_way": 10,
+                "source_url": "https://example.com/hours",
+                "blocking_code": None,
+                "blocking_message": None,
+            },
+        },
+    )
+    schedule = verifier.evaluate_time_window_schedule_accounting(plan())
+    trace = schedule["stop_traces"][0]
+    assert trace["road_arrival_minute"] == 550
+    assert trace["service_start_minute"] == 560
+    assert trace["departure_minute"] > 580
+    assert "official_last_entry_missed" in schedule["blocking_codes"]
+    assert "official_visit_ends_after_close" in schedule["blocking_codes"]
+    assert schedule["metrics"]["day_1_access_transfer_minutes"] == 20
+
+
 def test_unvalidated_route_matrix_blocks_comparison():
     certificate = evaluator(matrix=route_matrix(road_validated=False)).evaluate_final_plan(plan())
 

@@ -113,16 +113,14 @@ def test_runner_exception_scope_preserves_failure_and_transport(tmp_path, phase)
 
 
 @pytest.fixture
-def fake_replay(monkeypatch, tmp_path, recorded_runtime_inputs):
+def fake_replay(monkeypatch, tmp_path):
     """Exercise real runner control flow; replace only external execution edges."""
     # The CLI replay changes these settings directly; restore them at fixture teardown.
     monkeypatch.setenv("PRODUCT_COPILOT_ADAPTER", "deterministic")
     monkeypatch.setenv("OPENAI_COPILOT_MODEL", "fake-no-network")
     monkeypatch.setenv("OPENAI_API_KEY", "synthetic-test-key-not-usable")
     monkeypatch.setenv("PRODUCT_APP_ORIGIN", "http://127.0.0.1:49152")
-    historical = (
-        recorded_runtime_inputs / fixtures.HARDENED_REPLAY_EVIDENCE / live.SCENARIO / "provider_exact_llm_io.json"
-    )
+    historical = fixtures._synthetic_provider_path(tmp_path / "synthetic-provider-input")
     output = tmp_path / "replay"
     monkeypatch.setattr(live, "_port_available", lambda port: True)
     monkeypatch.setattr(live, "_source_rows", lambda: [])
@@ -377,9 +375,41 @@ def test_replay_isolation_requires_finalized_current_run_receipt(tmp_path, tampe
         fixtures.verifier._verify_replay_isolation(tmp_path, manifest)
 
 
-def test_cost_report_labels_estimates_not_invoice_billing(recorded_runtime_inputs):
-    root = recorded_runtime_inputs / fixtures.HARDENED_REPLAY_EVIDENCE
-    manifest = json.loads((root / live.MANIFEST_NAME).read_text())
+def test_cost_report_labels_estimates_not_invoice_billing(tmp_path):
+    root = tmp_path / "synthetic-report"
+    provider_path = fixtures._synthetic_provider_path(root)
+    provider = json.loads(provider_path.read_text())
+    for name in (
+        "browser_context.json",
+        "product_copilot_http_io.json",
+        "product_draft_http_io.json",
+        "product_preview_http_io.json",
+        "runtime_execution.json",
+        "product_reload_http_io.json",
+        "trace.json",
+    ):
+        live._write_json(root / live.SCENARIO / name, {"scope": "synthetic report-label unit input"})
+    manifest = {
+        "generated_at": "2026-09-05T12:00:01+00:00",
+        "assertions_passed": False,
+        "logical_copilot_messages": 1,
+        "provider_transport_attempts": 0,
+        "usage": live.ZERO_USAGE,
+        "pricing": {"billed_cost_usd": "0"},
+        "files": [],
+        "source_inputs": [],
+        "authorization": {
+            "execution_mode": "recorded_exact_output_replay",
+            "historical_provider_evidence": {
+                "provider_transport_attempts": 1,
+                "usage": live._usage(provider["records"]),
+                "billed_cost_usd": live._cost(live._usage(provider["records"])),
+                "provider_io_content_hash": provider["content_hash"],
+                "provider_io_file_sha256": live._sha256(provider_path),
+            },
+        },
+    }
+    manifest["content_hash"] = live._canonical_sha256(manifest)
     report = live.render_report(root, manifest)
     assert "Current-run estimated API cost" in report
     assert "Historical estimated API cost" in report

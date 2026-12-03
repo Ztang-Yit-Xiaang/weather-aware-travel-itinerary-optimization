@@ -35,6 +35,10 @@ HUMAN_CASES = (
     ("我想去 Channel Islands，可不可以帮我安排一下？", "required_place_ids", ["channel_islands"]),
 )
 
+REPORTED_BIG_SUR_CLOSURE = (
+    "我們到 Big Sur 那天遇到封路。請保留 Pfeiffer Big Sur 以外已訂好的停靠點，避開封閉路段，給我一條可以開的替代路線。"
+)
+
 
 @pytest.fixture(scope="module")
 def context(tmp_path_factory):
@@ -73,6 +77,115 @@ def test_original_human_requests_become_complete_typed_planning_requests(context
     assert result.intents[0].parameters["max_daily_drive_minutes"] == 720
     if "國王峽谷" in message:
         assert result.intents[0].parameters["excluded_place_ids"] == ["kings_canyon_national_park"]
+
+
+def test_reported_big_sur_closure_explains_actual_day_and_protected_stop(context):
+    context = replace(context, selected_day=1)
+    result = asyncio.run(
+        DeterministicCopilotAdapter().interpret(context=context, history=(), message=REPORTED_BIG_SUR_CLOSURE)
+    )
+    assert result.state == "unsupported"
+    assert [intent.type for intent in result.intents] == ["unsupported_request"]
+    assert "第 5 天的 Bixby Creek Bridge Viewpoint" in result.assistant_message
+    assert "依照你回報的封路條件" in result.assistant_message
+    assert OFFICIAL_URLS["highway_1"] in result.assistant_message
+    assert "這次沒有新增草稿" in result.assistant_message
+
+
+def test_reported_big_sur_closure_explicit_permission_retains_all_other_stops(context):
+    async def forbidden(**_kwargs):
+        pytest.fail("The complete reported closure request should resolve locally")
+
+    adapter = OpenAICopilotAdapter(
+        model="never-network",
+        api_key="synthetic-unusable-test-key",
+        client=SimpleNamespace(responses=SimpleNamespace(parse=forbidden)),
+    )
+    message = REPORTED_BIG_SUR_CLOSURE.replace("Pfeiffer Big Sur", "Bixby Creek Bridge Viewpoint")
+    result = asyncio.run(adapter.interpret(context=context, history=(), message=message))
+    assert result.state == "proposal_ready"
+    assert [intent.type for intent in result.intents] == ["replan_trip"]
+    request = validate_trip_parameters(result.intents[0].parameters)
+    assert request.avoid_regions == ["big_sur"] and request.verify_official
+    assert request.excluded_place_ids == ["bixby_creek_bridge_viewpoint"]
+    assert set(request.required_place_ids) == set(context.allowed_stop_ids) - set(request.excluded_place_ids)
+
+
+@pytest.mark.parametrize("start_date", [None, "2026-11-16"])
+def test_big_sur_point_lobos_swap_is_one_explicit_request(context, start_date):
+    message = "只把 Bixby 換成 Point Lobos，其他七站保留，查 Caltrans，避開 Big Sur"
+    message += f"，{start_date} 出發。" if start_date else "。"
+    result = asyncio.run(DeterministicCopilotAdapter().interpret(context=context, history=(), message=message))
+    assert result.state == "proposal_ready"
+    assert [intent.type for intent in result.intents] == ["replan_trip"]
+    request = validate_trip_parameters(result.intents[0].parameters)
+    assert request.excluded_place_ids == ["bixby_creek_bridge_viewpoint"]
+    assert set(request.required_place_ids) == (
+        set(context.allowed_stop_ids) - {"bixby_creek_bridge_viewpoint"} | {"point_lobos_state_natural_reserve"}
+    )
+    assert request.avoid_regions == ["big_sur"] and request.verify_official
+    assert getattr(request, "start_date", None) == start_date
+
+
+def test_official_visit_hours_apply_the_visit_date_and_last_entry():
+    from itinerary_system.product_app.official_visit_hours import (
+        GOLDEN_GATE_PARKING,
+        GRANT_GROVE_PARKING,
+        VISIT_SOURCES,
+        california_visit_access,
+    )
+
+    assignments = dict(zip(VISIT_SOURCES, [1, 2, 3, 4, 4, 5, 6, 7], strict=True))
+    sunday = california_visit_access("2026-11-16", assignments)
+    monday = california_visit_access("2026-11-17", assignments)
+    assert sunday["griffith_observatory"]["opens"] == 600
+    assert monday["griffith_observatory"]["blocking_code"] == "griffith_observatory_closed_monday"
+    assert monday["griffith_observatory"]["opens"] is None
+    assert sunday["point_lobos_state_natural_reserve"]["last_entry"] == 990
+    assert sunday["point_lobos_state_natural_reserve"]["closes"] == 1020
+    assert sunday["kings_canyon_national_park"]["blocking_code"] == "cedar_grove_winter_road_closure"
+    assert sunday["stanford_university_main_quad"]["opens"] is None
+    points = {"golden_gate_bridge": GOLDEN_GATE_PARKING, "kings_canyon_national_park": GRANT_GROVE_PARKING}
+    updated = california_visit_access("2026-11-16", assignments, place_points=points)
+    for stop, hours in zip(points, [(420, 1110), (540, 990)], strict=True):
+        row = updated[stop]
+        assert (row["opens"], row["closes"]) == hours
+        assert row["blocking_code"] is None
+        assert row["transfer_minutes_each_way"] == 5
+    later = california_visit_access("2027-01-01", assignments, place_points=points)
+    assert later["kings_canyon_national_park"]["blocking_code"] == "grant_grove_hours_unconfirmed"
+
+
+@pytest.mark.parametrize("extra", ["另外取消優勝美地的停靠。", "請查官網。"])
+def test_reported_big_sur_closure_cannot_discard_an_extra_request(context, extra):
+    message = REPORTED_BIG_SUR_CLOSURE.replace("Pfeiffer Big Sur", "Bixby") + extra
+    result = asyncio.run(DeterministicCopilotAdapter().interpret(context=context, history=(), message=message))
+    assert not any(intent.type == "replan_trip" for intent in result.intents)
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "將目前的全程起點與終點交換：以 Griffith Observatory 為全程起點，以 Golden Gate Bridge 為全程終點。",
+        "Use Griffith Observatory as the trip origin and Golden Gate Bridge as the trip destination.",
+        "Make Griffith Observatory my starting point and Golden Gate Bridge my last stop. Keep the other stops.",
+    ],
+)
+def test_explicit_endpoint_pair_cannot_be_reinterpreted_as_visit_roles(context, message):
+    async def forbidden(**kwargs):
+        pytest.fail("The accepted stops and both requested endpoint roles are explicit")
+
+    adapter = OpenAICopilotAdapter(
+        model="never-network",
+        api_key="synthetic-unusable-test-key",
+        client=SimpleNamespace(responses=SimpleNamespace(parse=forbidden)),
+    )
+    result = asyncio.run(adapter.interpret(context=context, history=(), message=message))
+    assert result.state == "proposal_ready"
+    assert [(i.type, i.target_stop_id, i.parameters["role"]) for i in result.intents] == [
+        ("set_stop_role", "griffith_observatory", "origin"),
+        ("set_stop_role", "golden_gate_bridge", "destination"),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -161,6 +274,28 @@ def test_solver_matches_independent_exhaustive_two_day_oracle():
     assert result["optimality_gap"] == 0
     assert result["days"][0]["stop_ids"] == ["a"]
     assert result["days"][1]["stop_ids"] == ["b"]
+
+
+def test_solver_keeps_the_requested_path_when_a_reorder_would_be_faster():
+    matrix, _ = _matrix()
+    fixed = [
+        {"day": 1, "start_anchor_id": "start", "end_anchor_id": "hotel", "stop_ids": ["b"]},
+        {"day": 2, "start_anchor_id": "hotel", "end_anchor_id": "end", "stop_ids": ["a"]},
+    ]
+    result = solve_trip(
+        stops={"a": {"visit_duration_minutes": 45}, "b": {"visit_duration_minutes": 45}},
+        hotels={"hotel"},
+        matrix=matrix,
+        required={"a", "b"},
+        start="start",
+        end="end",
+        days=2,
+        max_drive=60,
+        max_day=120,
+        fixed_days=fixed,
+    )
+    assert result["days"] == fixed
+    assert result["objective_value"] == pytest.approx(29)
 
 
 def test_solver_does_not_relax_an_infeasible_daily_budget():
@@ -254,6 +389,12 @@ def test_official_reader_uses_only_fixed_sources_and_reports_conflicting_access(
         OFFICIAL_URLS[
             "hearst_castle"
         ]: b"<h1>Hearst Castle</h1><p>Are tour reservations required?</p><p>All tours require a bus shuttle.</p><p>Arrive before the tour.</p>",
+        OFFICIAL_URLS["golden_gate_parking"]: b"<h2>Access to Southeast Side Visitor Parking Lot</h2>"
+        b"<p>Parking lot hours are 7am - 9pm.</p>",
+        OFFICIAL_URLS["grant_grove_roads"]: b"<p>Big Stump Entrance Station to Hume Lake Road</p>"
+        b"<p>Grant Grove Area</p><p>OPEN</p><p>Hume Lake Road to Roads End</p><p>CLOSED</p>",
+        OFFICIAL_URLS["point_lobos_hours"]: b"<h1>Point Lobos State Natural Reserve</h1>"
+        b"<p>Day Use Area: 8:00 a.m to 5 p.m last entry at 4:30pm.</p>",
     }
 
     class Response:
@@ -285,6 +426,19 @@ def test_official_reader_uses_only_fixed_sources_and_reports_conflicting_access(
     assert result[0]["park_access"] == "conflicting"
     assert result[1]["big_sur_highway_closure"] is True
     assert result[2]["private_vehicle_to_castle"] is False
+    calls.clear()
+    highway, parking, grant_grove, lobos = read_official_sources(big_sur=False, hearst=False, visitor_access=True)
+    assert calls == [
+        OFFICIAL_URLS[key] for key in ("highway_1", "golden_gate_parking", "grant_grove_roads", "point_lobos_hours")
+    ]
+    assert highway["big_sur_highway_closure"] is True
+    assert "7am - 9pm" in parking["excerpt"]
+    assert grant_grove["park_access"] == "open"
+    assert "last entry at 4:30pm" in lobos["excerpt"]
+    road = OFFICIAL_URLS["grant_grove_roads"]
+    documents[road] = documents[road].replace(b"<p>OPEN</p>", b"<p>CLOSED</p>")
+    _, _, grant_grove, _ = read_official_sources(big_sur=False, hearst=False, visitor_access=True)
+    assert grant_grove["park_access"] == "closed_or_unknown"
 
 
 @pytest.mark.parametrize("port", ["0", "65536", "-1", "1.5", "bad"])
@@ -433,7 +587,7 @@ def test_port_excursion_reserves_complete_round_trip_time_without_routing_the_is
     )
     service.load(service.registry.default.run_id)
     compiler = service._draft_compilers[service.registry.default.run_id]
-    stops, _, points, required, _, _, _, _ = _catalog(
+    stops, _, points, required, _, _, _, _, _ = _catalog(
         compiler, TripPlanParameters(required_place_ids=["channel_islands"])
     )
     assert "channel_islands" in required
@@ -620,7 +774,7 @@ def test_redwood_catalog_uses_official_trailhead_not_discovery_centroid(tmp_path
     )
     service.load(service.registry.default.run_id)
     compiler = service._draft_compilers[service.registry.default.run_id]
-    stops, hotels, points, required, _, _, _, _ = _catalog(
+    stops, hotels, points, required, _, _, _, _, _ = _catalog(
         compiler, TripPlanParameters(required_place_ids=["redwood_national_park"])
     )
     assert "redwood_national_park" in required
@@ -1008,6 +1162,132 @@ def test_real_openai_wire_schema_preserves_extension_and_ordinary_parameters(ext
     assert validate_trip_parameters(actual).model_dump() == params
 
 
+@pytest.mark.parametrize(
+    ("message", "mutation", "state"),
+    [
+        (
+            "只把 Bixby 換成 Point Lobos，其他七站保留，查 Caltrans，避開 Big Sur，2026-11-16 出發。",
+            None,
+            "proposal_ready",
+        ),
+        ("November 16–22, 2026: Point Lobos instead of Bixby, same days and hotels.", None, "proposal_ready"),
+        ("11/16–22（2026）用 Point Lobos 取代 Bixby，原住宿照舊。", None, "proposal_ready"),
+        pytest.param(
+            "我想看 2026 年 11 月 16 到 22 日的七天修復預覽。Big Sur 路段請查 Caltrans 並繞開；只把第五天的 Bixby 橋換成 Point Lobos，其他七站、原日次和住宿照舊。第一天從金門大橋東南側官方遊客停車場走過去；第四天 Kings Canyon 去 Grant Grove Village 停車場和遊客中心。維持原本八站停留長度，用官方開放時間核對抵達和停留時段。",
+            None,
+            "proposal_ready",
+            id="live-01-zh",
+        ),
+        pytest.param(
+            "請預覽 2026 年 11 月 16 日至 22 日的七天行程。因 Big Sur 封路，只把第 5 天的 Bixby Creek Bridge Viewpoint 換成 Point Lobos State Natural Reserve，其餘七站、原定日次和住宿都照舊。金門大橋請用東南側官方遊客停車場，Kings Canyon 請用 Grant Grove Village 停車場。請用 Caltrans 官方路況逐段確認開車路線避開封閉路段，再用官方開放時間核對八站的抵達與停留時段。先給我看預覽，等我確認再套用。",
+            None,
+            "proposal_ready",
+            id="live-02-carson",
+        ),
+        pytest.param(
+            "Preview my Nov 16–22, 2026 trip with Point Lobos in place of Bixby on Day 5. Keep the other seven visits in the same order, on the same days, with the same visit lengths and hotels. Check Caltrans and route around Big Sur. Use the southeast visitor lot for Golden Gate Bridge and Grant Grove Village parking for the Kings Canyon Visitor Center.",
+            None,
+            "proposal_ready",
+            id="live-04-beauvoir",
+        ),
+        pytest.param(
+            "請預覽 2026-11-16 至 2026-11-22 的七天行程。因 Big Sur 封路，只把第 5 天的 Bixby Creek Bridge Viewpoint 換成 Point Lobos State Natural Reserve，其餘七站、原定日次和住宿都照舊。金門大橋請用東南側官方遊客停車場，Kings Canyon 請用 Grant Grove Village 停車場。請用 Caltrans 官方路況逐段確認開車路線避開封閉路段，再用官方開放時間核對八站的抵達與停留時段。先給我看預覽，等我確認再套用。",
+            None,
+            "proposal_ready",
+            id="live-10-carson-iso",
+        ),
+        ("2026 年 11 月 16 日到 2026 年 11 月 22 日，Point Lobos 取代 Bixby。", None, "proposal_ready"),
+        ("Nov. 16, 2026 to November 22, 2026: Point Lobos instead of Bixby.", None, "proposal_ready"),
+        ("November 16–22, 2026: Point Lobos instead of Bixby.", "start_date", "clarification_required"),
+        ("November 16–22, 2026: Point Lobos instead of Bixby.", "missing_start_date", "clarification_required"),
+        ("November 16–22, 2026: Point Lobos instead of Bixby.", "required_place_ids", "clarification_required"),
+        ("November 16–22, 2026: Point Lobos instead of Bixby.", "max_daily_drive_minutes", "clarification_required"),
+    ],
+)
+def test_openai_dated_replan_dispatches_and_requires_exact_calendar_and_stops(context, message, mutation, state):
+    from itinerary_system.product_app.trip_planning import BIXBY, POINT_LOBOS, DatedBigSurParameters
+
+    required = sorted(set(context.allowed_stop_ids) - {BIXBY} | {POINT_LOBOS})
+    params = DatedBigSurParameters(
+        start_date="2026-11-16",
+        required_place_ids=required[::-1],
+        excluded_place_ids=[BIXBY],
+        avoid_regions=["big_sur"],
+        verify_official=True,
+    ).model_dump()
+    if mutation == "start_date":
+        params[mutation] = "2026-11-17"
+    if mutation == "missing_start_date":
+        del params["start_date"]
+    if mutation == "required_place_ids":
+        params[mutation].pop()
+    if mutation == "max_daily_drive_minutes":
+        params[mutation] = 600
+    calls = []
+
+    async def parse(**kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(
+            output_parsed=kwargs["text_format"].model_validate(
+                {
+                    "schema_version": "copilot-interpretation-v2",
+                    "state": "proposal_ready",
+                    "assistant_message": "Untrusted provider prose",
+                    "intents": [{"type": "replan_trip", "parameters": params}],
+                }
+            )
+        )
+
+    adapter = OpenAICopilotAdapter(
+        model="test-model", api_key="", client=SimpleNamespace(responses=SimpleNamespace(parse=parse))
+    )
+    result = asyncio.run(adapter.interpret(context=context, history=(), message=message))
+    assert len(calls) == 1
+    assert result.state == state
+    if state == "proposal_ready":
+        assert result.intents[0].parameters == {**params, "required_place_ids": required}
+        assert "Grant Grove" in result.assistant_message and "Untrusted" not in result.assistant_message
+    else:
+        assert [intent.type for intent in result.intents] == ["request_clarification"]
+
+
+@pytest.mark.parametrize(
+    ("message", "expected_copy"),
+    [
+        pytest.param(
+            "For November 16–21, 2026, preview seven days with the same hotels and Point Lobos instead of Bixby. Use Caltrans to avoid Big Sur.",
+            ("6 days including both dates", "2026-11-22"),
+            id="live-06-kant-conflict",
+        ),
+        ("2026 年 11 月 16 日到 2026 年 11 月 21 日的七天預覽，Point Lobos 取代 Bixby。", ("共 6 天", "2026-11-22")),
+        ("2026-11-16–23: Point Lobos instead of Bixby.", ("8 days including both dates", "2026-11-22")),
+        (
+            "For Nov 16–22, 2026, preview six days with Point Lobos instead of Bixby.",
+            ("trip length conflicts", "2026-11-22"),
+        ),
+        ("2026-11-16 或 2026-11-17 出發，Point Lobos 取代 Bixby。", ("出發日是哪一天", "YYYY-MM-DD")),
+        ("2026-11-16 to 2026-11-22 or 23: Point Lobos instead of Bixby.", ("departure date", "YYYY-MM-DD")),
+        ("2026-11-16 to 11/21: Point Lobos instead of Bixby.", ("departure date", "YYYY-MM-DD")),
+        ("For Nov 22–16, 2026, preview Point Lobos instead of Bixby.", ("departure date", "YYYY-MM-DD")),
+        ("For Nov 16–22, preview Point Lobos instead of Bixby.", ("departure date", "YYYY-MM-DD")),
+    ],
+)
+def test_openai_dated_replan_clarifies_ambiguous_or_conflicting_calendar_before_dispatch(
+    context, message, expected_copy
+):
+    async def parse(**kwargs):
+        pytest.fail("An unresolved calendar must be clarified before provider dispatch")
+
+    adapter = OpenAICopilotAdapter(
+        model="test-model", api_key="", client=SimpleNamespace(responses=SimpleNamespace(parse=parse))
+    )
+    result = asyncio.run(adapter.interpret(context=context, history=(), message=message))
+    assert result.state == "clarification_required"
+    assert [intent.type for intent in result.intents] == ["request_clarification"]
+    assert result.intents[0].clarification_question == result.assistant_message
+    assert all(expected in result.assistant_message for expected in expected_copy)
+
+
 def test_yosemite_unmatched_paraphrase_uses_provider_and_preserves_ten_day_intent(context):
     from itinerary_system.product_app.openai_copilot import OpenAIInterpretationSchemaV2
     from itinerary_system.product_app.trip_planning import YosemiteExtensionParameters
@@ -1104,6 +1384,30 @@ def test_individualized_duration_is_explicit_and_does_not_assume_yosemite(contex
     assert "additional_yosemite_days" not in p
     assert "yosemite_national_park" not in p["required_place_ids"]
     assert validate_trip_parameters(p).total_days == days
+
+
+@pytest.mark.parametrize("days", range(1, 22))
+def test_explicit_trip_length_can_shrink_or_extend_the_current_trip(context, days):
+    adapter = DeterministicCopilotAdapter()
+    result = asyncio.run(adapter.interpret(context=context, history=(), message=f"把我的行程改成{days}天"))
+    assert result.state == "proposal_ready"
+    assert result.intents[0].type == "replan_trip"
+    assert validate_trip_parameters(result.intents[0].parameters).total_days == days
+
+
+def test_ten_day_trip_retains_english_driving_cap_and_both_requested_stops(context):
+    result = asyncio.run(
+        DeterministicCopilotAdapter().interpret(
+            context=context,
+            history=(),
+            message="Plan a 10-day itinerary with at most 180 minutes of driving each day. Include Hearst Castle and Yosemite.",
+        )
+    )
+    assert result.state == "proposal_ready"
+    request = validate_trip_parameters(result.intents[0].parameters)
+    assert request.total_days == 10
+    assert request.max_daily_drive_minutes == 180
+    assert set(request.required_place_ids) == {"hearst_castle", "yosemite_national_park"}
 
 
 @pytest.mark.parametrize(

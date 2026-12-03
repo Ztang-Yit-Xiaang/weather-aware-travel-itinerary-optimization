@@ -683,7 +683,6 @@ function addDraftWaypointMarkers({
     element.className = `draft-waypoint-marker ${waypoint.kind === "route_waypoint" ? "is-route-waypoint" : "is-custom-stop"}`;
     if (waypoint.waypoint_id === selectedWaypointId) element.classList.add("is-selected");
     element.setAttribute("aria-label", `${waypoint.name}. ${waypoint.kind === "route_waypoint" ? "Route-only waypoint" : "Custom draft stop"}.`);
-    element.textContent = waypoint.kind === "route_waypoint" ? "VIA" : "+";
     let wasDragged = false;
     element.addEventListener("click", (event) => {
       event.preventDefault();
@@ -1191,20 +1190,61 @@ export function createGeographicMapController({
     });
   }
 
-  function observeMapSize(nextMap, renderGeneration, validateReady) {
+  function observeMapSize(nextMap, renderGeneration, validateReady, selectedStop) {
     let revalidationPending = false;
     let resizeSequence = 0;
     let observedWidth = null;
     let observedHeight = null;
+    let selectedExposure = null;
+    let cameraSequence = 0;
+    const coordinate = selectedStop?.geometry.coordinates.slice();
+    let scrollKey = () => null;
+    let clearExposure = () => {};
+    if (coordinate) {
+      let cameraKey = JSON.stringify(camera());
+      const workspace = container.closest(".workspace-content");
+      scrollKey = () => JSON.stringify([document.scrollingElement?.scrollLeft, document.scrollingElement?.scrollTop,
+        workspace?.scrollLeft, workspace?.scrollTop, container.parentElement?.scrollLeft, container.parentElement?.scrollTop]);
+      const invalidateExposureOnScroll = event => {
+        if (event.target === document || event.target?.contains?.(container)) selectedExposure = null;
+      };
+      document.addEventListener("scroll", invalidateExposureOnScroll, true);
+      clearExposure = () => document.removeEventListener("scroll", invalidateExposureOnScroll, true);
+      nextMap.on("move", () => {
+        if (renderGeneration !== generation || map !== nextMap) return;
+        const current = JSON.stringify(camera());
+        if (current !== cameraKey) cameraSequence += 1;
+        cameraKey = current;
+      });
+      nextMap.on("idle", () => {
+        if (!coordinate || renderGeneration !== generation || map !== nextMap
+            || !container.isConnected || resizeFrame !== null || nextMap.isMoving()) return;
+        const rect = container.getBoundingClientRect();
+        // A native window resize may move the map before our observer runs.
+        // Keep the last stable exposure until this size change is consumed.
+        if (Math.abs(rect.width - observedWidth) >= 0.5
+            || Math.abs(rect.height - observedHeight) >= 0.5) return;
+        if (!validateReady()) { selectedExposure = null; return; }
+        const point = nextMap.project(coordinate);
+        const visible = point.x >= 12 && point.x <= rect.width - 12
+          && point.y >= 12 && point.y <= rect.height - 12
+          && nextMap.queryRenderedFeatures(point, {layers: ["v2-stops-selected-day"]})
+            .some(feature => feature.properties.stop_id === selectedStop.properties.stop_id)
+          && [[0, 0], [-10, 0], [10, 0], [0, -10], [0, 10]].every(([dx, dy]) =>
+            document.elementFromPoint(rect.left + point.x + dx, rect.top + point.y + dy) === nextMap.getCanvas());
+        selectedExposure = {visible, cameraKey: JSON.stringify(camera()), cameraSequence, scrollKey: scrollKey()};
+      });
+    }
     const resize = () => {
       if (renderGeneration !== generation || map !== nextMap || !container.isConnected) return;
       const rect = container.getBoundingClientRect();
-      const sizeChanged = observedWidth === null || observedHeight === null
-        || Math.abs(rect.width - observedWidth) >= 0.5
+      const initialSample = observedWidth === null || observedHeight === null;
+      const sizeChanged = initialSample || Math.abs(rect.width - observedWidth) >= 0.5
         || Math.abs(rect.height - observedHeight) >= 0.5;
       observedWidth = rect.width;
       observedHeight = rect.height;
       if (!sizeChanged) return;
+      const exposure = initialSample ? null : selectedExposure;
       const wasReady = container.dataset.mapReady === "true";
       revalidationPending = revalidationPending || wasReady;
       if (wasReady) {
@@ -1216,7 +1256,8 @@ export function createGeographicMapController({
       if (resizeFrame !== null) cancelAnimationFrame(resizeFrame);
       resizeFrame = requestAnimationFrame(() => {
         resizeFrame = null;
-        if (renderGeneration !== generation || map !== nextMap || !container.isConnected) return;
+        if (renderGeneration !== generation || map !== nextMap || !container.isConnected
+            || scheduledSequence !== resizeSequence) return;
         if (revalidationPending) {
           nextMap.once("idle", () => {
             if (renderGeneration !== generation || map !== nextMap
@@ -1225,14 +1266,39 @@ export function createGeographicMapController({
             validateReady();
           });
         }
+        const recover = exposure?.visible && exposure === selectedExposure && !nextMap.isMoving()
+          && exposure.cameraSequence === cameraSequence && exposure.cameraKey === JSON.stringify(camera())
+          && exposure.scrollKey === scrollKey();
         nextMap.resize();
+        if (recover && exposure === selectedExposure && renderGeneration === generation && map === nextMap && container.isConnected
+            && exposure.cameraSequence === cameraSequence && exposure.scrollKey === scrollKey()
+            && exposure.cameraKey === JSON.stringify(camera()) && !nextMap.isMoving()) {
+          const resizedRect = container.getBoundingClientRect();
+          if (resizedRect.width >= 32 && resizedRect.height >= 32) {
+            const point = nextMap.project(coordinate);
+            const x = Math.max(16, Math.min(resizedRect.width - 16, point.x));
+            const y = Math.max(16, Math.min(resizedRect.height - 16, point.y));
+            if (x !== point.x || y !== point.y) {
+              nextMap.panBy([point.x - x, point.y - y], {duration: 0});
+              if (exposure === selectedExposure && renderGeneration === generation && map === nextMap
+                  && container.isConnected && exposure.scrollKey === scrollKey() && !nextMap.isMoving()) {
+                // Our synchronous correction must not revoke the same resize episode.
+                exposure.cameraKey = JSON.stringify(camera());
+                exposure.cameraSequence = cameraSequence;
+              }
+            }
+          }
+        }
         nextMap.triggerRepaint?.();
       });
     };
     resizeObserver = new ResizeObserver(resize);
     resizeObserver.observe(container);
     window.addEventListener("resize", resize);
-    return () => window.removeEventListener("resize", resize);
+    return () => {
+      window.removeEventListener("resize", resize);
+      clearExposure();
+    };
   }
 
   async function render({
@@ -1240,6 +1306,7 @@ export function createGeographicMapController({
     activePlanId,
     selectedRouteLegId = null,
     selectedDay = null,
+    selectedStopId = null,
     interactionMode = "select",
     exploratoryPin = null,
     draftWaypoints = [],
@@ -1389,7 +1456,9 @@ export function createGeographicMapController({
         });
         return true;
       };
-      const removeWindowResize = observeMapSize(nextMap, renderGeneration, validateReady);
+      const selectedStop = stops.features.find(feature => feature.properties.stop_id === selectedStopId
+        && feature.properties.plan_id === activePlanId);
+      const removeWindowResize = observeMapSize(nextMap, renderGeneration, validateReady, selectedStop);
       hideVisualCanvas(nextMap);
       nextMap.once("load", () => {
         if (renderGeneration !== generation || map !== nextMap) return;

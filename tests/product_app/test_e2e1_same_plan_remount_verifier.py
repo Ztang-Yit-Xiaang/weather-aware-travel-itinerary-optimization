@@ -159,3 +159,26 @@ def test_remount_counterexamples_are_rejected_after_valid_baseline(fault):
 def test_missing_browser_evidence_is_not_a_pass(tmp_path):
     with pytest.raises(core.E2E1VerificationError, match="e2e1_remount_evidence_malformed"):
         verifier.verify(tmp_path, "http://127.0.0.1:8127")
+
+
+@pytest.mark.parametrize("fault", [None, "stale_terminal_ack", "loading_map", "late_cancel", "close_count"])
+def test_successful_remount_also_requires_bound_terminal_network_evidence(tmp_path, fault):
+    from test_e2e1_network_observations_verifier import BASE, cohort_inputs, write_cohort
+
+    observation, ack = fixture()
+    assert verifier.verify_observation(observation, "select_remount", "#map-select-button", ack, "request") == 1
+    data, expected, lifecycles = cohort_inputs(tmp_path, expected=ack)
+    if fault == "stale_terminal_ack":
+        data["network_partitions.json"]["domains"][0]["ack"]["rendered_geometry_hash"] = "old-map"
+    elif fault == "loading_map":
+        data["network/main/map_asset_sources.json"]["map_dataset"]["mapReady"] = "false"
+    elif fault == "late_cancel":
+        data["network_observations.json"][0]["observed_at"] = "2026-09-08T16:00:06+00:00"
+    elif fault == "close_count":
+        data["network/main/network_settled.json"]["raw_record_count"] = 0
+    write_cohort(tmp_path, data)
+    if fault:
+        with pytest.raises(core.E2E1VerificationError):
+            core._verify_cohort_map_network(tmp_path, BASE, expected, lifecycles=lifecycles)
+    else:
+        core._verify_cohort_map_network(tmp_path, BASE, expected, lifecycles=lifecycles)

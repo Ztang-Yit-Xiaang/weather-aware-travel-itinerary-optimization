@@ -96,12 +96,32 @@ def _case(context="original"):
     conversation = {"conversation": {"turns": []}, "session": old}
     # Identical bytes from preview's restore must not be mistaken for the
     # specific later restore request made by the already required page reload.
+    undo_request = {"expected_revision": old["revision"], "mutation_id": "mutation_" + "1" * 32}
+    undo_response = {
+        "undone": operation,
+        "session": current,
+        "mutation_receipt": {
+            "mutation_id": undo_request["mutation_id"],
+            "action": "undo",
+            "expected_revision": old["revision"],
+            "committed_revision": current["revision"],
+            "request_sha256": hashlib.sha256(
+                json.dumps(
+                    {"action": "undo", "payload": undo_request},
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    ensure_ascii=False,
+                    allow_nan=False,
+                ).encode("utf-8")
+            ).hexdigest(),
+        },
+    }
     records = [
         _http("POST", "/preview", {"expected_revision": 23}, payload),
         _http("GET", "/conversation", None, conversation),
         _http("GET", "", None, payload),
         _http("GET", "/conversation", None, conversation),
-        _http("POST", "/draft/undo", {"expected_revision": 24}, {"undone": operation, "session": current}),
+        _http("POST", "/draft/undo", undo_request, undo_response),
         _http("POST", "/draft/impact-preview", {"expected_revision": 25}, {"session_revision": 25}),
     ]
     held = {
@@ -219,6 +239,8 @@ def test_late_real_response_cannot_restore_an_undone_draft_in_either_context(tmp
         ("missing_native_rerender", "late_read_rerender_not_real_control"),
         ("wrong_session", "late_read_revision_or_persistence_mismatch"),
         ("same_revision", "late_read_revision_or_persistence_mismatch"),
+        ("bare_undo_request", "late_read_revision_or_persistence_mismatch"),
+        ("wrong_undo_receipt_hash", "late_read_revision_or_persistence_mismatch"),
         ("wrong_undo_operation", "late_read_revision_or_persistence_mismatch"),
         ("persisted_rollback", "late_read_revision_or_persistence_mismatch"),
         ("draft_resurrected", "late_read_visible_state_rolled_back"),
@@ -266,6 +288,18 @@ def test_race_counterexamples_cannot_pass_with_only_an_assertions_boolean(tmp_pa
         race["rerender_control"]["trusted"] = False
     elif fault == "missing_native_rerender":
         race["rerender_control"]["selector"] = "window.renderAll"
+    elif fault in {"bare_undo_request", "wrong_undo_receipt_hash"}:
+        wire = race["undo_http"]
+        request = json.loads(wire["request_body_utf8"])
+        result = json.loads(wire["response_body_utf8"])
+        if fault == "bare_undo_request":
+            request.pop("mutation_id")
+        else:
+            result["mutation_receipt"]["request_sha256"] = "f" * 64
+        wire["request_body_utf8"] = json.dumps(request)
+        wire["request_body_sha256"] = hashlib.sha256(wire["request_body_utf8"].encode()).hexdigest()
+        wire["response_body_utf8"] = json.dumps(result)
+        wire["response_body_sha256"] = hashlib.sha256(wire["response_body_utf8"].encode()).hexdigest()
     elif fault in {"wrong_session", "same_revision", "wrong_undo_operation"}:
         undo = json.loads(race["undo_http"]["response_body_utf8"])
         if fault == "wrong_session":

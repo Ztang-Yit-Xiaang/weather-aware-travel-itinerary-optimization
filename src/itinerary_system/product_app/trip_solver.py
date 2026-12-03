@@ -25,6 +25,7 @@ def solve_trip(
     max_day=720,
     time_limit=12,
     max_stops_per_day=None,
+    fixed_days=None,
 ):
     """Minimize road minutes plus a declared 15-minute penalty per new stop.
 
@@ -59,8 +60,9 @@ def solve_trip(
 
     visits, arrivals, starts, ends, arcs, end_times = {}, {}, {}, {}, {}, {}
     for day in range(1, days + 1):
-        start_options = [start] if day == 1 else sorted(hotels)
-        end_options = [end] if day == days else sorted(hotels)
+        fixed = fixed_days[day - 1] if fixed_days is not None else None
+        start_options = [fixed["start_anchor_id"]] if fixed else [start] if day == 1 else sorted(hotels)
+        end_options = [fixed["end_anchor_id"]] if fixed else [end] if day == days else sorted(hotels)
         for point in start_options:
             starts[day, point] = variable()
         for point in end_options:
@@ -79,6 +81,10 @@ def solve_trip(
             + [("visit", u, v) for u in names for v in names if u != v]
             + [("end", p, h) for p in names for h in end_options]
         )
+        if fixed:
+            path = [*start_options, *fixed["stop_ids"], *end_options]
+            kinds = ["start", *(["visit"] * (len(path) - 3)), "end"]
+            candidates = list(zip(kinds, path[:-1], path[1:], strict=True))
         drive_terms = {}
         for kind, origin, destination in candidates:
             travel = minutes(origin, destination)
@@ -123,7 +129,13 @@ def solve_trip(
         constraint({visits[d, point]: 1 for d in range(1, days + 1)}, 1 if point in required else 0, 1)
     for day in range(1, days):
         for hotel in hotels:
-            constraint({ends[day, hotel]: 1, starts[day + 1, hotel]: -1}, 0, 0)
+            terms = {
+                index: weight
+                for index, weight in ((ends.get((day, hotel)), 1), (starts.get((day + 1, hotel)), -1))
+                if index is not None
+            }
+            if terms:
+                constraint(terms, 0, 0)
     row_indices, columns, values = [], [], []
     for row, terms in enumerate(entries):
         for column, value in terms.items():

@@ -22,9 +22,11 @@ pytest.importorskip("playwright.sync_api")
 from test_e2e1_live_copilot_chat import (
     CHROME,
     _capture_ready,
+    _hide_interest_layer,
     _http_record,
     _independent_geometry_hash,
     _map_ack,
+    _open_visit_details,
     _preserve_browser_evidence,
     _sse_events,
     _write_json,
@@ -382,6 +384,7 @@ def test_keep_and_chat_families_preserve_runtime_truth(tmp_path, plan_context):
             assert selection["accepted_plan_id"] == parent["active_plan_id"] and selection["draft"] == draft_before
             expect(card).to_have_attribute("aria-pressed", "true", timeout=30_000)
             page.locator("#map-edit-button").click()
+            _open_visit_details(page)
             page.locator("#inspect-edit-stop").click()
             expect(page.locator('[data-editor-kind="stop"]')).to_be_visible(timeout=30_000)
             expand(page.locator(".legacy-edit-controls"))
@@ -869,6 +872,7 @@ def test_keep_and_chat_families_preserve_runtime_truth(tmp_path, plan_context):
             if selected_stop:
                 before_requests = [row for row in requests if urlsplit(row["url"]).path.startswith("/api/")]
                 page.locator("#map-edit-button").click()
+                _open_visit_details(page)
                 editor_button = page.locator("#inspect-edit-stop")
                 expect(editor_button).to_be_enabled()
                 page.evaluate("""() => {window.__closureEditorClick=null;
@@ -1210,6 +1214,7 @@ def test_keep_and_chat_families_preserve_runtime_truth(tmp_path, plan_context):
                 # accepted stop first makes Show on map's actual selection observable.
                 open_stop(1)
                 page.locator("#close-map-edit").click()
+                _hide_interest_layer(page)
                 navigation = send("Keep Stearns Wharf.", "generated_navigation")
                 assert navigation["turn"]["interpretation"]["intents"][0]["target_stop_id"] == STEARNS
                 actions = page.locator(".copilot-proposal-actions").last
@@ -1340,12 +1345,12 @@ def test_keep_and_chat_families_preserve_runtime_truth(tmp_path, plan_context):
                     ("lock", "Lock Stearns Wharf."),
                     ("flexible", "Mark Stearns Wharf flexible."),
                     ("move", "Move Stearns Wharf to day 7."),
-                    ("route_feedback", "Reduce driving."),
                     ("duration_mode", "Spend at least 60 minutes at Griffith Observatory."),
                     ("structural_role", "Set Stearns Wharf role to lodging."),
                 ]:
                     negative(message, "unsupported_" + label)
                 for label, message in [
+                    ("driving_limit", "Reduce driving."),
                     ("compound_duration", "Spend 1 hour 30 minutes at Stearns Wharf."),
                     ("alternative_duration", "Set Stearns Wharf duration to 60 or 90 minutes."),
                 ]:

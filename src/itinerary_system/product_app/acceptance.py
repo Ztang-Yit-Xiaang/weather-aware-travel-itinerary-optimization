@@ -497,6 +497,8 @@ class AcceptanceStore:
         }
         if "planning_bundle" in snapshot:
             payload["planning_bundle"] = deepcopy(snapshot["planning_bundle"])
+        if "route_evidence" in snapshot:
+            payload["route_evidence"] = deepcopy(snapshot["route_evidence"])
         if not _finite_json(payload):
             raise AcceptanceError("acceptance_snapshot_invalid", 422)
         payload["content_hash"] = _content_hash(payload)
@@ -643,6 +645,8 @@ class AcceptanceStore:
         }
         if isinstance(snapshot, dict) and "planning_bundle" in snapshot:
             fields.add("planning_bundle")
+        if isinstance(snapshot, dict) and "route_evidence" in snapshot:
+            fields.add("route_evidence")
         if not isinstance(snapshot, dict) or set(snapshot) != fields:
             raise AcceptanceError("acceptance_snapshot_invalid")
         payload = dict(snapshot)

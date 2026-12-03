@@ -16,9 +16,11 @@ from threading import RLock
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-from ..plans.diff import build_attribute_diff_context
+from ..evaluation import PlanEvaluator, PlanEvaluatorConfig
+from ..plans.diff import PlanDiffBuilder, build_attribute_diff_context
+from ..plans.models import canonical_duration_constraint, duration_satisfies
 from ..product_dashboard_adapter import load_product_dashboard_source
-from ..product_dashboard_view_models import build_product_dashboard_view_model
+from ..product_dashboard_view_models import build_plan_assessment, build_product_dashboard_view_model
 from ..research_artifacts import stable_content_hash
 from .acceptance import AcceptanceError, AcceptanceStore
 from .candidate_discovery import discover_poi_candidates
@@ -56,7 +58,7 @@ from .nearby_places import NearbyPlaceCache
 from .poi_catalog import POICatalogError, ProductPOICatalogV1
 from .product_demo import load_product_demo_package
 from .registry import ProductRunRegistry
-from .route_delta import configured_route_matrix
+from .route_delta import apply_edit_route_evidence, configured_route_matrix
 from .workspace import WorkspaceError, WorkspaceStore
 
 if TYPE_CHECKING:
@@ -165,6 +167,42 @@ class ProductService:
                 self._alternative_evidence[run_id] = {}
                 self._evidence_bundles[run_id] = {}
                 self._draft_compilers[run_id] = None
+            assessments = {}
+            for candidate in self._evidence_bundles[run_id].values():
+                if candidate.child_plan and candidate.diff and candidate.certificate:
+                    assessments[candidate.child_plan["plan_id"]] = build_plan_assessment(
+                        candidate.parent_plan, candidate.child_plan, candidate.diff, candidate.certificate
+                    )
+            compiler = self._draft_compilers[run_id]
+            if compiler is not None:
+                matrix, day_config, _ = compiler._runtime_inputs()
+                parent = compiler._parent_artifact
+                evaluator = PlanEvaluator(
+                    route_matrix=matrix,
+                    planner_runs={row["run_id"]: row for row in bundle.planner_runs},
+                    reference_plan=parent,
+                    config=PlanEvaluatorConfig(
+                        strict_routes=True,
+                        max_day_minutes=day_config.max_day_minutes,
+                        day_start_time=day_config.day_start_time,
+                        default_visit_minutes=day_config.default_visit_minutes,
+                        enforce_opening_windows=day_config.enforce_opening_windows,
+                        start_anchor_by_day=dict(day_config.start_anchor_by_day),
+                        end_anchor_by_day=dict(day_config.end_anchor_by_day),
+                        require_lodging_assignments=bool(parent.lodging_assignments),
+                        include_schedule_metrics=True,
+                    ),
+                )
+                certificate = evaluator.evaluate_final_plan(parent).to_record()
+                baseline_diff = (
+                    PlanDiffBuilder(default_visit_minutes=day_config.default_visit_minutes)
+                    .diff(parent, parent)
+                    .to_record()
+                )
+                assessments[parent.plan_id] = build_plan_assessment(
+                    bundle.parent_plan, bundle.parent_plan, baseline_diff, certificate
+                )
+            view["plan_assessments"] = assessments
             self._bundles[run_id] = bundle
             self._views[run_id] = view
             self._geographies[run_id] = geography
@@ -344,6 +382,10 @@ class ProductService:
                 "certificate": deepcopy(certificate),
                 "diff": deepcopy(diff),
             }
+            reference = self.acceptance.plan_repository.load(diff["parent_plan_id"]).to_record()
+            view.setdefault("plan_assessments", {})[session.accepted_plan_id] = build_plan_assessment(
+                reference, snapshot["plan"], diff, certificate
+            )
         view["accepted_plan_pointer"] = {
             "schema_version": pointer["schema_version"],
             "accepted_plan_id": pointer["accepted_plan_id"],
@@ -442,8 +484,11 @@ class ProductService:
             else:
                 raise WorkspaceError("accepted_baseline_evidence_mismatch", 409)
             route = certificate.get("route_validation") or {}
+            expected_matrix = planning["route_matrix"]
+            if snapshot.get("route_evidence") is not None:
+                expected_matrix = apply_edit_route_evidence(expected_matrix, snapshot["route_evidence"])
             if not route.get("publication_ready") or any(
-                route.get(key) != planning["route_matrix"].get(key)
+                route.get(key) != expected_matrix.get(key)
                 for key in ("matrix_id", "context_snapshot_id", "source_bundle_id", "source_content_sha256")
             ):
                 raise WorkspaceError("accepted_baseline_route_evidence_mismatch", 409)
@@ -453,6 +498,10 @@ class ProductService:
         compiler = self._draft_compilers.get(run_id)
         if compiler is not None:
             matrices.append(compiler._base_bundle.route_matrix or {})
+            if snapshot.get("route_evidence") is not None:
+                matrices.append(
+                    apply_edit_route_evidence(compiler._base_bundle.route_matrix, snapshot["route_evidence"])
+                )
         if (
             route.get("publication_ready") is not True
             or not any(
@@ -483,7 +532,11 @@ class ProductService:
         key = (run_id, parent["plan_id"], parent["content_hash"])
         with self._accepted_compiler_lock:
             if key not in self._accepted_compilers:
-                current = compiler.for_parent(parent, planning_bundle=(snapshot or {}).get("planning_bundle"))
+                current = compiler.for_parent(
+                    parent,
+                    planning_bundle=(snapshot or {}).get("planning_bundle"),
+                    route_evidence=(snapshot or {}).get("route_evidence"),
+                )
                 self._accepted_compilers = {
                     saved: value for saved, value in self._accepted_compilers.items() if saved[0] != run_id
                 }
@@ -547,7 +600,12 @@ class ProductService:
         compiler = self.compiler_for_session(session)
         if compiler is None:
             raise WorkspaceError("draft_preview_not_supported", 409)
-        compiled = compiler.compile(session.draft, accepted_plan_id=session.accepted_plan_id)
+        compiled = compiler.compile(
+            session.draft,
+            accepted_plan_id=session.accepted_plan_id,
+            read_only=any(operation.type in {"move_day", "set_stop_day", "remove_stop"} for operation in session.draft)
+            or compiler._has_endpoint_role_edit(tuple(operation.as_dict() for operation in session.draft)),
+        )
         child = deepcopy(compiled.child_plan or {})
         diff = deepcopy(compiled.diff or {})
         certificate = deepcopy(compiled.certificate or {})
@@ -638,6 +696,11 @@ class ProductService:
                 "geography_plan": geography_plan,
                 "proposal_identity": proposal_identity,
                 "acceptance_revalidation_certificate": revalidation_certificate,
+                **(
+                    {"route_evidence": compiled.route_evidence or compiler._route_evidence}
+                    if compiled.route_evidence or compiler._route_evidence
+                    else {}
+                ),
                 **(
                     {
                         "planning_bundle": (compiled.runtime_execution or {}).get("planning_bundle")
@@ -1821,6 +1884,7 @@ class ProductService:
         rows: list[dict[str, Any]] = []
         blocking_codes: list[str] = []
         changed_attribute_by_type = {
+            "move_day": ("day",),
             DraftOperationTypeV2.SET_STOP_ROLE.value: ("itinerary_role",),
             DraftOperationTypeV2.SET_STOP_DAY.value: ("day",),
             DraftOperationTypeV2.SET_STOP_ORDER.value: ("day", "sequence_order"),
@@ -1846,17 +1910,15 @@ class ProductService:
                 tier = "draft_only"
                 executable = False
                 codes = ["unsupported_optimizer_mapping"]
-            elif (
-                kind == DraftOperationTypeV2.SET_STOP_ROLE.value
-                and operation.parameters.get("role") not in EVALUATED_STOP_ROLES
-            ):
+            elif kind == DraftOperationTypeV2.SET_STOP_ROLE.value and operation.parameters.get(
+                "role"
+            ) not in EVALUATED_STOP_ROLES | {"origin", "destination"}:
                 tier = "draft_only"
                 executable = False
                 codes = ["stop_role_evaluation_not_supported"]
-            elif (
-                kind == DraftOperationTypeV2.SET_STOP_DURATION.value
-                and (operation.parameters.get("duration") or {}).get("mode") != "exact"
-            ):
+            elif kind == DraftOperationTypeV2.SET_STOP_DURATION.value and (
+                operation.parameters.get("duration") or {}
+            ).get("mode") not in {"exact", "preferred", "minimum", "maximum", "range"}:
                 tier = "draft_only"
                 executable = False
                 codes = ["duration_mode_evaluation_not_supported"]
@@ -1905,16 +1967,6 @@ class ProductService:
             {row["type"] for row in rows}.issubset(set(combination["operations"]))
             and len(rows) <= combination["cardinality"]
             for combination in combinations
-        )
-        duration_modes = {
-            (operation.parameters.get("duration") or {}).get("mode")
-            for operation in session.draft
-            if operation.type == DraftOperationTypeV2.SET_STOP_DURATION.value
-        }
-        combination_unsupported = (
-            combination_unsupported
-            or ("exact" in duration_modes and len(duration_modes) > 1)
-            or (mixed and any(mode != "exact" for mode in duration_modes))
         )
         if combination_unsupported:
             unique_blocking.append("draft_evaluated_operation_combination_unsupported")
@@ -2471,6 +2523,7 @@ class ProductService:
                 metrics={} if compiled.runtime_execution else compiled.source_bundle.metrics,
             )
             repair = build_product_dashboard_view_model(runtime_bundle)["repair"]
+            repair["plan_assessment"] = build_plan_assessment(compiler.parent_plan, child, diff, certificate)
             geography_plan = next(
                 (
                     deepcopy(plan)
@@ -3247,7 +3300,16 @@ def _copilot_plan_place(stop: Any, *, route_status: str) -> dict[str, Any] | Non
     return {
         "place_id": place_id,
         "name": name,
-        "aliases": _copilot_name_aliases(name),
+        "aliases": tuple(
+            dict.fromkeys(
+                _copilot_name_aliases(name)
+                + (
+                    ("Kings Canyon", "King Canyon", "King Canyons", "Kings Canyons", "國王峽谷", "国王峡谷")
+                    if place_id == "kings_canyon_national_park"
+                    else ()
+                )
+            )
+        ),
         "categories": tuple(categories),
         "region_id": region_id,
         "route_status": route_status,
@@ -3872,10 +3934,6 @@ def _valid_time_window_trace(
         or not isinstance(value.get("sequence_index"), int)
         or isinstance(value.get("sequence_index"), bool)
         or value["sequence_index"] < 0
-        or not isinstance(value.get("incoming_origin_id"), str)
-        or not value["incoming_origin_id"]
-        or not isinstance(value.get("incoming_route_query_hash"), str)
-        or not value["incoming_route_query_hash"]
         or not isinstance(value.get("opening_window_source"), str)
         or not value["opening_window_source"]
         or any(not _valid_nonnegative_finite(value.get(key)) for key in numeric_fields)
@@ -3886,6 +3944,14 @@ def _valid_time_window_trace(
         or not isinstance(value.get("failure_codes"), list)
         or any(not isinstance(code, str) or not code for code in value["failure_codes"])
     ):
+        return False
+    origin = value["incoming_origin_id"]
+    query_hash = value["incoming_route_query_hash"]
+    travel = value["incoming_travel_minutes"]
+    if origin is None:
+        if value["sequence_index"] != 0 or query_hash is not None or travel != 0:
+            return False
+    elif not isinstance(origin, str) or not origin or not isinstance(query_hash, str) or not query_hash:
         return False
     constraint = value.get("time_window_constraint")
     if constraint is None:
@@ -4017,7 +4083,9 @@ def _time_window_traces_match_plan(
     if actual_order != expected_order or set(selected) != {row[0] for row in expected_order}:
         return False
     incoming_by_stop: dict[tuple[int, str], dict[str, Any]] = {}
+    first_origin_by_day: dict[int, str] = {}
     for leg in route_leg_evidence:
+        first_origin_by_day.setdefault(leg["day"], leg["origin_id"])
         key = (leg["day"], leg["destination_id"])
         if key in incoming_by_stop:
             return False
@@ -4025,15 +4093,19 @@ def _time_window_traces_match_plan(
     prior_departure_by_day: dict[int, float] = {}
     for trace in traces:
         stop = selected[trace["stop_id"]]
-        incoming = incoming_by_stop.get((trace["day"], trace["stop_id"]))
-        if incoming is None:
-            return False
-        expected_current = prior_departure_by_day.get(trace["day"], day_start_minute)
-        expected_arrival = expected_current + float(incoming["duration_minutes"])
+        day, stop_id = trace["day"], trace["stop_id"]
+        if trace["sequence_index"] == 0 and first_origin_by_day.get(day) == stop_id:
+            origin, travel, query_hash = None, 0.0, None
+        else:
+            incoming = incoming_by_stop.get((day, stop_id))
+            if incoming is None:
+                return False
+            origin, travel, query_hash = incoming["origin_id"], incoming["duration_minutes"], incoming["query_hash"]
+        expected_arrival = prior_departure_by_day.get(day, day_start_minute) + float(travel)
         if (
-            trace["incoming_origin_id"] != incoming["origin_id"]
-            or trace["incoming_travel_minutes"] != incoming["duration_minutes"]
-            or trace["incoming_route_query_hash"] != incoming["query_hash"]
+            trace["incoming_origin_id"] != origin
+            or trace["incoming_travel_minutes"] != travel
+            or trace["incoming_route_query_hash"] != query_hash
             or trace["road_arrival_minute"] != expected_arrival
         ):
             return False
@@ -4176,9 +4248,11 @@ def _valid_duration_change(
     if not isinstance(value, dict) or set(value) != fields:
         return False
     to_constraint = value.get("to_constraint")
-    if not _canonical_exact_duration_record(to_constraint):
+    if not _canonical_duration_record(to_constraint):
         return False
-    to_minutes = float(to_constraint["preferred_minutes"])
+    to_minutes = value.get("to_minutes")
+    if not duration_satisfies(to_minutes, to_constraint):
+        return False
     if (
         value.get("to_minutes") != to_minutes
         or value.get("to_source") != "visit_duration_minutes"
@@ -4199,7 +4273,7 @@ def _valid_duration_change(
         ):
             return False
     else:
-        if from_constraint is not None and not _canonical_exact_duration_record(from_constraint):
+        if from_constraint is not None and not _canonical_duration_record(from_constraint):
             return False
         if (
             not _valid_duration_minutes(from_minutes)
@@ -4214,7 +4288,7 @@ def _valid_duration_change(
             or accounting_source != from_source
         ):
             return False
-        if from_constraint is not None and from_constraint["preferred_minutes"] != from_minutes:
+        if from_constraint is not None and not duration_satisfies(from_minutes, from_constraint):
             return False
     expected_delta = to_minutes - float(accounting_from)
     strength_weights = cost_policy["constraint_strength_weights"]
@@ -4252,18 +4326,12 @@ def _valid_duration_cost_policy(value: Any) -> bool:
     }
 
 
-def _canonical_exact_duration_record(value: Any) -> bool:
-    fields = {"mode", "preferred_minutes", "minimum_minutes", "maximum_minutes"}
-    if not isinstance(value, dict) or set(value) != fields or value.get("mode") != "exact":
+def _canonical_duration_record(value: Any) -> bool:
+    try:
+        canonical_duration_constraint(value)
+        return True
+    except ValueError:
         return False
-    preferred = value.get("preferred_minutes")
-    return (
-        isinstance(preferred, int)
-        and not isinstance(preferred, bool)
-        and 15 <= preferred <= 480
-        and value.get("minimum_minutes") == preferred
-        and value.get("maximum_minutes") == preferred
-    )
 
 
 def _valid_duration_minutes(value: Any) -> bool:

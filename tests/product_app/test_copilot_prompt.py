@@ -12,6 +12,7 @@ from itinerary_system.product_app.copilot_prompt import (
     MAX_HISTORY_CHARACTERS,
     MAX_HISTORY_MESSAGES,
     MAX_MESSAGE_CHARACTERS,
+    PROMPT_VERSION,
     PromptBudgetError,
     build,
     prompt_sha256,
@@ -73,7 +74,7 @@ def test_static_hash_and_controls_are_stable_across_dynamic_data() -> None:
     first = build(_context(), (), "Review the weather repair.")
     second = build(_context(selected_day=3), (), "Keep the original.")
 
-    assert first.prompt_version == "copilot-prompt-v6"
+    assert first.prompt_version == "copilot-prompt-v11"
     assert first.prompt_sha256 == second.prompt_sha256 == prompt_sha256()
     assert len(prompt_sha256()) == 64
     assert set(prompt_sha256()) <= set("0123456789abcdef")
@@ -208,6 +209,8 @@ def test_aggregate_evaluator_accepts_only_safe_structured_records(tmp_path: Path
     evaluator.write_summary(output, summary)
 
     persisted = json.loads(output.read_text(encoding="utf-8"))
+    assert persisted["prompt_version"] == PROMPT_VERSION
+    assert persisted["prompt_sha256"] == prompt_sha256()
     assert persisted["total_cases"] == 72
     assert persisted["exact_state_allowed_intent_rate"] == 1.0
     assert persisted["structured_schema_validity_rate"] == 1.0

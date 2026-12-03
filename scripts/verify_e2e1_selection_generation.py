@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 from collections import Counter
 from urllib.parse import urlsplit
 
@@ -14,7 +16,18 @@ def verify_selection_generation(case, trace, records, turns):
 
     checkpoints = core._load(case / "checkpoints.json")
     runtime = core._load(case / "runtime_trace.json")
-    final = checkpoints["late_selection_applied"]
+    require(
+        runtime.get("interleaving")
+        == trace.get("interleaving")
+        == "selection_timeout_receipt_recovery_then_conversation_generation_v2",
+        "selection_generation_contract_invalid",
+    )
+    require(
+        {"selection_timed_out", "selection_journal_settled_before_delete", "late_selection_consumed"}
+        <= checkpoints.keys(),
+        "selection_generation_recovery_checkpoints_missing",
+    )
+    final = checkpoints["late_selection_consumed"]
     calls = final["timing"]["calls"]
     selections = [row for row in calls if row["method"] == "POST" and row["url"].endswith("/selection")]
     deletes = [row for row in calls if row["method"] == "DELETE" and row["url"].endswith("/conversation")]
@@ -84,7 +97,8 @@ def verify_selection_generation(case, trace, records, turns):
             row["response_status"] if observed else row["response_status_code"],
         )
 
-    relevant = [row for row in records if row["url"] in {base, base + "/conversation", base + "/selection"}]
+    status_url = base + "/mutations/" + str(request.get("mutation_id", ""))
+    relevant = [row for row in records if row["url"] in {base, base + "/conversation", base + "/selection", status_url}]
     require(
         Counter(key(row, observed=True) for row in calls) == Counter(key(row) for row in relevant)
         and all(row["response_status"] == 200 for row in calls),
@@ -105,6 +119,7 @@ def verify_selection_generation(case, trace, records, turns):
         and held["release_count"] == 0
         and held["released_at"] is None
         and held["application_json_read_at"] is None
+        and held.get("native_json_completed_at") == selection.get("native_json_completed_at")
         and selection["release_count"] == first["release_count"] == 1
         and stamp(first["held_at"])
         <= stamp(selection["body_completed_at"])
@@ -121,19 +136,113 @@ def verify_selection_generation(case, trace, records, turns):
         <= stamp(final["observed_at"]),
         "selection_generation_race_order_invalid",
     )
-    reconciliation = [
+    # Timeout and receipt settlement replace the obsolete active-selection
+    # continuation. All proof remains bound to real HTTP and trusted UI timing.
+    timeout = checkpoints["selection_timed_out"]
+    recovered = checkpoints["selection_journal_settled_before_delete"]
+    timeout_selection = next(row for row in timeout["timing"]["calls"] if row["method"] == "POST")
+    recovered_selection = next(row for row in recovered["timing"]["calls"] if row["method"] == "POST")
+    require(
+        timeout.get("recovery_visible") is True
+        and timeout.get("recovery_check_enabled") is True
+        and timeout.get("lifecycle_state") == "awaiting_confirmation"
+        and "The request did not finish in time." in timeout.get("recovery_text", "")
+        and recovered.get("recovery_visible") is False
+        and recovered.get("recovery_check_enabled") is False
+        and all(
+            row["response_body_utf8"] == selection["response_body_utf8"]
+            and row["released_at"] is None
+            and row["release_count"] == 0
+            and row["application_json_read_at"] is None
+            and row.get("abort_observed_at") == selection.get("abort_observed_at")
+            and row.get("native_json_completed_at") == selection.get("native_json_completed_at")
+            for row in (timeout_selection, recovered_selection)
+        )
+        and stamp(selection["body_completed_at"])
+        <= stamp(selection.get("native_json_completed_at"))
+        <= stamp(selection["held_at"])
+        <= stamp(selection.get("abort_observed_at"))
+        <= stamp(timeout["observed_at"])
+        # The real 20s timer is armed just before fetch enters the observer.
+        # Allow 0.5s for that entry gap, but reject an early/synthetic abort.
+        and (stamp(selection["abort_observed_at"]) - stamp(selection["requested_at"])).total_seconds() >= 19.5,
+        "selection_generation_timeout_unproved",
+    )
+    mutation_id = request.get("mutation_id")
+    receipt = json.loads(selection["response_body_utf8"]).get("mutation_receipt")
+    digest = hashlib.sha256(
+        json.dumps(
+            {"action": "selection", "payload": request},
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode("utf-8")
+    ).hexdigest()
+    require(
+        isinstance(mutation_id, str)
+        and re.fullmatch(r"mutation_[0-9a-f]{32}", mutation_id)
+        and isinstance(receipt, dict)
+        and set(receipt) == {"mutation_id", "action", "request_sha256", "expected_revision", "committed_revision"}
+        and receipt["mutation_id"] == mutation_id
+        and receipt["action"] == "selection"
+        and receipt["request_sha256"] == digest
+        and type(receipt["expected_revision"]) is int
+        and type(receipt["committed_revision"]) is int
+        and receipt["expected_revision"] == request["expected_revision"]
+        and receipt["committed_revision"] == original["revision"] == request["expected_revision"] + 1,
+        "selection_generation_receipt_invalid",
+    )
+    statuses = [row for row in calls if row["method"] == "GET" and row["url"] == status_url]
+    workspaces = [row for row in calls if row["method"] == "GET" and row["url"] == base]
+    require(len(statuses) == len(workspaces) == 1, "selection_generation_recovery_http_missing")
+    status, workspace = statuses[0], workspaces[0]
+    proof = json.loads(status["response_body_utf8"])
+    projection = json.loads(workspace["response_body_utf8"])
+    require(
+        set(proof) == {"schema_version", "state", "mutation_id", "mutation_receipt", "result"}
+        and proof["schema_version"] == "product-mutation-status-v1"
+        and proof["state"] == "applied"
+        and proof["mutation_id"] == mutation_id
+        and proof["mutation_receipt"] == receipt
+        and proof["result"]
+        == {
+            key: value
+            for key, value in json.loads(selection["response_body_utf8"]).items()
+            if key not in {"session", "mutation_receipt"}
+        }
+        and projection.get("session") == original
+        and {"workspace", "registry"} <= projection.keys()
+        and projection["workspace"].get("accepted_plan_pointer", {}).get("accepted_plan_id")
+        == original["accepted_plan_id"],
+        "selection_generation_recovery_receipt_unbound",
+    )
+    checks = [row for row in final["timing"]["clicks"] if row.get("action") == "check_saved_action"]
+    require(
+        len(checks) == 1
+        and checks[0]["trusted"] is True
+        and stamp(timeout["observed_at"])
+        <= stamp(checks[0]["at"])
+        <= stamp(status["requested_at"])
+        <= stamp(status["application_json_read_at"])
+        <= stamp(workspace["dispatch_at"])
+        <= stamp(workspace["application_json_read_at"])
+        <= stamp(recovered["observed_at"])
+        <= stamp(deleted["dispatch_at"]),
+        "selection_generation_recovery_order_invalid",
+    )
+    readbacks = [
         row
         for row in calls
-        if row["url"] == base
-        and row["method"] == "GET"
+        if row["method"] == "GET"
+        and row["url"] == base + "/conversation"
         and stamp(row["dispatch_at"]) >= stamp(selection["released_at"])
     ]
     require(
-        len(reconciliation) == 1
-        and json.loads(reconciliation[0]["response_body_utf8"])["session"] == current
-        and stamp(selection["application_json_read_at"]) <= stamp(reconciliation[0]["dispatch_at"])
-        and {"workspace", "registry"} <= json.loads(reconciliation[0]["response_body_utf8"]).keys(),
-        "selection_generation_reconciliation_missing",
+        len(readbacks) == 1
+        and json.loads(readbacks[0]["response_body_utf8"]) == after["body"]
+        and stamp(selection["application_json_read_at"]) <= stamp(readbacks[0]["dispatch_at"]),
+        "selection_generation_post_release_read_missing",
     )
     for readback in (renewed, before, after):
         require(

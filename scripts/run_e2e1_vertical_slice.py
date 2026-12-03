@@ -615,6 +615,7 @@ def main() -> int:
             environment["PRODUCT_E2E_WAYPOINT_POINTER_DISPOSABLE"] = "1"
         if controls:
             environment["PRODUCT_E2E_CAPABILITY_CONTROLS_DISPOSABLE"] = "1"
+            environment["PRODUCT_E2E_CAPABILITY_CONTROLS_STATE_ROOT"] = str(temp_root / "state")
         if evaluated:
             environment["PRODUCT_E2E_EVALUATED_VARIANTS_DISPOSABLE"] = "1"
         if webgl:

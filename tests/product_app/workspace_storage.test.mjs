@@ -7,6 +7,28 @@ const memory = () => {
   return {getItem: key => data.get(key) ?? null, setItem: (key, value) => data.set(key, value), removeItem: key => data.delete(key)};
 };
 const storage = (persistent, tab = memory()) => createWorkspaceStorage({persistent, tab, sessionKey: "session", scopedKeys: ["pending", "input"]});
+test("accounts sharing one browser cannot read or erase each other's workspace", () => {
+  const persistent = memory(), tab = memory();
+  let account = "alice";
+  const saved = createWorkspaceStorage({persistent, tab, sessionKey: "session", scopedKeys: ["pending"], accountScope: () => account});
+  saved.setItem("session", JSON.stringify({session_id: "alice-session"}));
+  saved.setItem("pending", "alice-edit");
+  account = null;
+  assert.equal(saved.getItem("session"), null);
+  assert.throws(() => saved.setItem("session", "anonymous"), /Sign in/);
+  account = "bob";
+  assert.equal(saved.getItem("session"), null);
+  assert.equal(saved.getItem("pending"), null);
+  saved.setItem("session", JSON.stringify({session_id: "bob-session"}));
+  saved.setItem("pending", "bob-edit");
+  account = "alice";
+  assert.equal(JSON.parse(saved.getItem("session")).session_id, "alice-session");
+  assert.equal(saved.getItem("pending"), "alice-edit");
+  saved.removeItem("session");
+  account = "bob";
+  assert.equal(JSON.parse(saved.getItem("session")).session_id, "bob-session");
+  assert.equal(saved.getItem("pending"), "bob-edit");
+});
 test("legacy workspace and journal survive closing all tabs and reopening", () => {
   const persistent = memory(), tab = memory();
   tab.setItem("session", JSON.stringify({session_id: "first", mutation_token: "token"}));

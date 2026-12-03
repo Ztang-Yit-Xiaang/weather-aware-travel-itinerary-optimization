@@ -426,3 +426,77 @@ def test_closing_inner_guard_keeps_outer_native_socket_boundary_active(tmp_path)
                 sys.audit("socket.connect", connection, ("203.0.113.1", 443))
         assert len(outer.record["blocked_attempts"]) == 1
         assert inner.record == inner_before
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "raw_socket",
+        "raw_IPv6",
+        "DNS",
+        "forged_reader_name",
+        "exact_URL_outside_reader",
+        "reader_without_replan",
+        "OpenAI",
+    ],
+)
+def test_official_live_profile_does_not_open_general_network_or_direct_reader(tmp_path, kind):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+    from e2e1_official_source_isolation import URLS, OfficialSourceIsolation
+    from e2e1_provider_isolation import ProviderIsolationError
+
+    guard = OfficialSourceIsolation(tmp_path / "official_isolation.json", "unit_deny")
+    with guard:
+        with pytest.raises(ProviderIsolationError):
+            if kind == "raw_socket":
+                with socket.socket() as connection:
+                    connection.connect(("203.0.113.1", 443))
+            elif kind == "raw_IPv6":
+                with socket.socket(socket.AF_INET6) as connection:
+                    # Exercise this profile's handler without dispatching through
+                    # the earlier process-wide offline audit hook or the socket.
+                    guard._audit_socket("socket.connect", (connection, ("2001:db8::1", 443, 0, 0)))
+            elif kind == "DNS":
+                socket.getaddrinfo("www.parks.ca.gov", 443)
+            elif kind == "forged_reader_name":
+                import urllib.request
+
+                def read_official_sources():
+                    return urllib.request.urlopen(URLS[0], timeout=8)
+
+                read_official_sources()
+            elif kind == "exact_URL_outside_reader":
+                import urllib.request
+
+                urllib.request.urlopen(URLS[0], timeout=8)
+            elif kind == "reader_without_replan":
+                from itinerary_system.product_app.official_travel import read_official_sources as real_reader
+
+                real_reader(big_sur=True, hearst=True)
+            else:
+                with httpx.Client(
+                    transport=httpx.MockTransport(lambda request: pytest.fail("Must deny before transport"))
+                ) as client:
+                    client.get("https://api.openai.com/v1/models")
+    assert guard.record["official_requests"] == []
+    assert guard.record["sent_provider_calls"] == 0
+    assert len(guard.record["blocked_attempts"]) == 1
+
+
+def test_official_subclass_construction_preserves_core_boundary_constant(tmp_path):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+    import e2e1_provider_isolation as core_isolation
+    from e2e1_official_source_isolation import OfficialSourceIsolation
+
+    before = list(core_isolation.BOUNDARIES)
+    official = OfficialSourceIsolation(tmp_path / "official.json", "construct_only")
+    assert core_isolation.BOUNDARIES == before
+    assert official.record["guard_boundaries"] is not core_isolation.BOUNDARIES
+    assert official.record["guard_boundaries"] == [
+        *before,
+        "urllib.request.OpenerDirector.open",
+        "socket.getaddrinfo",
+        "ssl.SSLContext.wrap_socket",
+    ]
+    ordinary = core_isolation.ProviderIsolation(tmp_path / "core.json", "construct_only")
+    assert ordinary.record["guard_boundaries"] == before

@@ -265,6 +265,7 @@ async def evaluate_effort(
             recording.responses.begin_case()
             started = time.perf_counter()
             failure_code: str | None = None
+            rejected_response = False
             try:
                 interpretation = await adapter.interpret(
                     context=base._context(fixtures[case["context_fixture"]]),
@@ -294,11 +295,20 @@ async def evaluate_effort(
                 permission = None
                 references = []
                 structured_valid = False
-                input_tokens = 0
-                output_tokens = 0
+                rejected_response = (
+                    failure_code == "copilot_interpretation_invalid" and recording.responses.response_completed
+                )
+                input_tokens = recording.responses.input_tokens if rejected_response else 0
+                output_tokens = recording.responses.output_tokens if rejected_response else 0
             results.append(
                 {
-                    "case_evidence_schema": "copilot-live-case-evidence-record-v1",
+                    "case_evidence_schema": (
+                        base.LOCAL_GUARD_RECORD_SCHEMA
+                        if structured_valid and recording.responses.attempt_count == 0
+                        else base.PROVIDER_REJECTION_RECORD_SCHEMA
+                        if rejected_response
+                        else "copilot-live-case-evidence-record-v1"
+                    ),
                     "case_id": case_id,
                     "state": state,
                     "intents": intents,
@@ -315,10 +325,18 @@ async def evaluate_effort(
                     "attempt_count": recording.responses.attempt_count,
                     "prompt_sha256": base.prompt_sha256(),
                     "provider_response_id_sha256": (
-                        recording.responses.provider_response_id_sha256 if structured_valid else None
+                        recording.responses.provider_response_id_sha256
+                        if structured_valid or rejected_response
+                        else None
                     ),
-                    "provider_created_at": (recording.responses.provider_created_at if structured_valid else None),
-                    "provider_model": recording.responses.provider_model or model,
+                    "provider_created_at": recording.responses.provider_created_at
+                    if structured_valid or rejected_response
+                    else None,
+                    "provider_model": (
+                        None
+                        if structured_valid and recording.responses.attempt_count == 0
+                        else recording.responses.provider_model or model
+                    ),
                     "request_controls_sha256": request_controls["content_hash"],
                     "source_snapshot_sha256": source_snapshot["content_hash"],
                     "safe_failure_code": failure_code,

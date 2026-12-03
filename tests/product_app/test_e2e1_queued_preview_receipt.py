@@ -121,6 +121,25 @@ def _fixture(context, combined):
     stage_request = (
         {"operations": operations, "expected_revision": 0} if combined else {**operations[0], "expected_revision": 0}
     )
+    stage_request["mutation_id"] = "mutation_" + "c" * 32
+    stage_response = {
+        "session": staged,
+        "mutation_receipt": {
+            "action": "operations",
+            "mutation_id": stage_request["mutation_id"],
+            "expected_revision": 0,
+            "committed_revision": 1,
+            "request_sha256": hashlib.sha256(
+                json.dumps(
+                    {"action": "operations", "payload": stage_request},
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    ensure_ascii=False,
+                    allow_nan=False,
+                ).encode("utf-8")
+            ).hexdigest(),
+        },
+    }
     impact = {
         "session_id": session["session_id"],
         "session_revision": 1,
@@ -131,7 +150,7 @@ def _fixture(context, combined):
     records = []
     for method, suffix, body, output in (
         ("POST", "copilot/messages", request, None),
-        ("POST", "draft/operations", stage_request, {"session": staged}),
+        ("POST", "draft/operations", stage_request, stage_response),
         ("POST", "draft/impact-preview", {"expected_revision": 1}, impact),
         ("DELETE", "conversation", {"expected_revision": 1}, {"session": deleted}),
         ("GET", "conversation", None, chat),
@@ -343,4 +362,84 @@ def test_queued_receipt_rejects_disconnected_or_misleading_success(context, faul
     elif fault == "lost_clause":
         race["turn"]["interpretation"]["intents"].pop()
     with pytest.raises(verifier.core.E2E1VerificationError):
+        verifier.queued_preview_control_receipt(data.__getitem__, name=name)
+
+
+@pytest.mark.parametrize("context", ["original", "accepted_child"])
+@pytest.mark.parametrize("combined", [False, True])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing_receipt",
+        "wrong_id",
+        "wrong_action",
+        "wrong_request_hash",
+        "wrong_expected_revision",
+        "wrong_committed_revision",
+    ],
+)
+def test_queued_receipt_rejects_unbound_mutation_envelope(context, combined, fault):
+    name, data = _fixture(context, combined)
+    row = data["http_1.json"]
+    response = json.loads(row["response_body_utf8"])
+    if fault == "missing_receipt":
+        response.pop("mutation_receipt")
+    else:
+        field, value = {
+            "wrong_id": ("mutation_id", "mutation_" + "d" * 32),
+            "wrong_action": ("action", "undo"),
+            "wrong_request_hash": ("request_sha256", "0" * 64),
+            "wrong_expected_revision": ("expected_revision", 9),
+            "wrong_committed_revision": ("committed_revision", 9),
+        }[fault]
+        response["mutation_receipt"][field] = value
+    row["response_body_utf8"] = json.dumps(response)
+    _seal(row)
+    with pytest.raises(verifier.core.E2E1VerificationError, match="queued_mutation_receipt_unbound"):
+        verifier.queued_preview_control_receipt(data.__getitem__, name=name)
+
+
+@pytest.mark.parametrize("context", ["original", "accepted_child"])
+@pytest.mark.parametrize(
+    ("combined", "field", "value"),
+    [
+        (combined, field, value)
+        for combined in (False, True)
+        for field in ("request_expected", "staged_revision", "receipt_expected", "receipt_committed")
+        for value in ((False, -1) if field.endswith("expected") else (True, -1))
+    ]
+    + [(True, "extra_envelope", "copilot")],
+)
+def test_queued_receipt_rejects_resigned_revision_types_and_batch_extras(context, combined, field, value):
+    name, data = _fixture(context, combined)
+    row = data["http_1.json"]
+    request = json.loads(row["request_body_utf8"])
+    response = json.loads(row["response_body_utf8"])
+    receipt = response["mutation_receipt"]
+    if field == "request_expected":
+        request["expected_revision"] = receipt["expected_revision"] = value
+    elif field == "staged_revision":
+        response["session"]["revision"] = receipt["committed_revision"] = value
+    elif field == "receipt_expected":
+        receipt["expected_revision"] = value
+    elif field == "receipt_committed":
+        receipt["committed_revision"] = value
+    else:
+        request["source"] = value
+    # Keep the journal hash, HTTP body hashes and timing request copy consistent,
+    # so rejection must come from envelope/type validation rather than stale IO.
+    receipt["request_sha256"] = hashlib.sha256(
+        json.dumps(
+            {"action": "operations", "payload": request},
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode("utf-8")
+    ).hexdigest()
+    row["request_body_utf8"] = json.dumps(request)
+    row["response_body_utf8"] = json.dumps(response)
+    _seal(row)
+    data["race_io.json"]["timing"]["calls"][0]["request_body_utf8"] = row["request_body_utf8"]
+    with pytest.raises(verifier.core.E2E1VerificationError, match="queued_mutation_receipt_unbound"):
         verifier.queued_preview_control_receipt(data.__getitem__, name=name)

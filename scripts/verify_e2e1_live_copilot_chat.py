@@ -1092,6 +1092,40 @@ def _verify_runtime_execution(proposal: dict[str, Any]) -> dict[str, Any]:
     return receipt
 
 
+def _verify_combined_mutation(request: dict[str, Any], response: dict[str, Any], *, expected_revision: int) -> None:
+    code = "e2e1_live_combined_staging_invalid"
+    _require(
+        set(request) == {"expected_revision", "operations", "mutation_id"}
+        and set(response) == {"operations", "session", "mutation_receipt"}
+        and isinstance(request["operations"], list)
+        and isinstance(response["operations"], list)
+        and isinstance(request["mutation_id"], str)
+        and re.fullmatch(r"mutation_[0-9a-f]{32}", request["mutation_id"]) is not None
+        and type(expected_revision) is int
+        and expected_revision >= 0
+        and type(request["expected_revision"]) is int
+        and request["expected_revision"] == expected_revision,
+        code,
+    )
+    receipt = response["mutation_receipt"]
+    session = response["session"]
+    _require(
+        isinstance(receipt, dict)
+        and set(receipt) == {"mutation_id", "action", "request_sha256", "expected_revision", "committed_revision"}
+        and receipt["mutation_id"] == request["mutation_id"]
+        and receipt["action"] == "operations"
+        and receipt["request_sha256"] == _canonical_sha256({"action": "operations", "payload": request})
+        and type(receipt["expected_revision"]) is int
+        and receipt["expected_revision"] == expected_revision
+        and type(receipt["committed_revision"]) is int
+        and receipt["committed_revision"] == expected_revision + 1
+        and isinstance(session, dict)
+        and type(session.get("revision")) is int
+        and session["revision"] == receipt["committed_revision"],
+        code,
+    )
+
+
 def _verify_bundle(root: Path, manifest: dict[str, Any]) -> None:
     base = root / SCENARIO
     context = _load(base / "browser_context.json")
@@ -1177,6 +1211,8 @@ def _verify_bundle(root: Path, manifest: dict[str, Any]) -> None:
     _require(turn["interpretation"] == interpretation, "e2e1_live_turn_projection_mismatch")
     _verify_approved_interpretation(provider_projection, interpretation, prompt=prompt)
 
+    if combined:
+        _verify_combined_mutation(draft_request, draft_response, expected_revision=provider_context["session_revision"])
     operations = draft_response["operations"] if combined else [draft_response["operation"]]
     operation = operations[0]
     draft_operations = draft_request["operations"] if combined else [draft_request]
@@ -1190,8 +1226,7 @@ def _verify_bundle(root: Path, manifest: dict[str, Any]) -> None:
     )
     if combined:
         _require(
-            set(draft_request) == {"expected_revision", "operations"}
-            and len(draft_operations) == len(operations) == 2
+            len(draft_operations) == len(operations) == 2
             and draft_response["session"]["draft"] == operations
             and draft_response["session"]["revision"] == draft_request["expected_revision"] + 1,
             "e2e1_live_combined_staging_invalid",

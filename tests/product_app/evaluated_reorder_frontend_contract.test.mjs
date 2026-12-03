@@ -45,13 +45,13 @@ const mixedNormalizers = new Function(
 });
 assert.ok(mixedNormalizers.normalizeDraftImpactPreview(actual.mixed.impact));
 for (const [name, impact] of [
-  ["mixed_can_run", {
+  ["mixed_cannot_run", {
     ...actual.mixed.impact,
-    summary: { ...actual.mixed.impact.summary, can_run_evaluated_preview: true },
+    summary: { ...actual.mixed.impact.summary, can_run_evaluated_preview: false },
   }],
-  ["mixed_blocker_removed", {
+  ["mixed_blocker_invented", {
     ...actual.mixed.impact,
-    summary: { ...actual.mixed.impact.summary, blocking_codes: [] },
+    summary: { ...actual.mixed.impact.summary, blocking_codes: ["draft_evaluated_operation_combination_unsupported"] },
   }],
   ["mixed_blocker_attached_to_row", {
     ...actual.mixed.impact,

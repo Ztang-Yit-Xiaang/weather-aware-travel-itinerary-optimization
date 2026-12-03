@@ -1686,8 +1686,6 @@ class WorkspaceStore:
                             self._sync_session(session, current)
                             self._sessions[current.session_id] = session
                             return deepcopy(receipt)
-                        if len(current.mutation_receipts) >= self.MAX_MUTATION_RECEIPTS:
-                            raise WorkspaceError("mutation_receipt_limit_reached", 409)
                     self.expect_revision(current, expected_revision)
                     result = mutation(current)
                     current.revision += 1
@@ -1702,6 +1700,12 @@ class WorkspaceStore:
                             "committed_revision": current.revision,
                             "result": deepcopy(result or {}),
                         }
+                        # Keep the newest receipts. A retry old enough to lose its receipt carries a
+                        # stale expected revision, so the revision check rejects it instead of
+                        # applying it twice; a full list no longer blocks every later edit.
+                        overflow = len(current.mutation_receipts) + 1 - self.MAX_MUTATION_RECEIPTS
+                        if overflow > 0:
+                            del current.mutation_receipts[:overflow]
                         current.mutation_receipts.append(receipt)
                     self._snapshots.save(current)
                     self._sync_session(session, current)

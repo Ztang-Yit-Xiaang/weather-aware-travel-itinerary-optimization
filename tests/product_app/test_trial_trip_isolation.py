@@ -100,3 +100,29 @@ def test_expired_visitor_trips_and_their_snapshots_are_discarded(tmp_path: Path)
         assert carol_payload["session"]["trip_id"] in remaining
         assert registered <= remaining, "a registered trip is never discarded"
         assert not list((state_root / "acceptance_snapshots").glob("*.json"))
+
+
+def test_a_trial_visitor_deletes_only_their_own_conversations(tmp_path: Path) -> None:
+    state_root = tmp_path / "state"
+    with _client(state_root) as client:
+        service = client.app.state.product_runtime.require_service()
+        service.isolate_session_trips = True
+        alice, alice_headers = _session(client)
+        bob, bob_headers = _session(client)
+        before = {path.stem for path in (state_root / "conversations").glob("conversation_*.json")}
+        assert len(before) == 2, "each visitor has a conversation"
+        response = client.request(
+            "DELETE",
+            "/api/conversations",
+            headers={
+                **alice_headers,
+                "X-Session-Id": alice["session_id"],
+                "Origin": "http://127.0.0.1:8127",
+            },
+            json={"expected_revision": alice["revision"], "confirmation": "delete_all_conversations"},
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["deleted_count"] == 1
+        after = {path.stem for path in (state_root / "conversations").glob("conversation_*.json")}
+        assert after == {bob["conversation_id"]}
+        assert client.get(f"/api/sessions/{bob['session_id']}", headers=bob_headers).status_code == 200

@@ -211,17 +211,26 @@ def test_legacy_snapshot_and_public_session_contract_remain_exact(tmp_path):
     assert restarted.public_dict() == before and restarted.mutation_receipts == []
 
 
-def test_receipt_capacity_refuses_new_id_but_preserves_old_replay(tmp_path):
+def test_receipt_capacity_drops_the_oldest_and_never_applies_a_stale_retry_twice(tmp_path):
     store, session, _ = seed(tmp_path / "state")
     first = {"expected_revision": 0, "selected_day": 1, "mutation_id": identity()}
     store.select(session, first)
-    for _ in range(255):
+    second = {"expected_revision": session.revision, "selected_day": 1, "mutation_id": identity()}
+    store.select(session, second)
+    for _ in range(254):
         store.select(session, {"expected_revision": session.revision, "selected_day": 1, "mutation_id": identity()})
+    assert len(session.mutation_receipts) == 256
+    # A full list no longer blocks the next edit: the oldest receipt gives way.
+    store.select(session, {"expected_revision": session.revision, "selected_day": 2, "mutation_id": identity()})
+    assert session.revision == 257 and len(session.mutation_receipts) == 256
+    assert session.mutation_receipts[0]["mutation_id"] != first["mutation_id"]
+    # The dropped request's retry carries a stale revision and is refused, not applied again.
+    with pytest.raises(WorkspaceError, match="stale_session_revision"):
+        store.select(session, first)
+    # A request whose receipt is kept still replays without a new revision.
     before = snapshot(store, session)
-    with pytest.raises(WorkspaceError, match="mutation_receipt_limit_reached"):
-        store.select(session, {"expected_revision": session.revision, "selected_day": 2, "mutation_id": identity()})
-    store.select(session, first)
-    assert snapshot(store, session) == before and session.revision == 256 and len(session.mutation_receipts) == 256
+    store.select(session, second)
+    assert snapshot(store, session) == before and session.revision == 257
 
 
 class NoProvider:

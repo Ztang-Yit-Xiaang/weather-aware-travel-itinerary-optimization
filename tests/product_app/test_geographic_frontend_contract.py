@@ -267,8 +267,8 @@ def test_compare_and_evidence_preserve_nulls_and_selected_plan_ownership() -> No
     assert "evidence-bundle?plan_id=${encodeURIComponent(planId)}" in app
     assert "2 · Policy and modeled-feasibility checks" in app
     assert app.index("3 · Route and source evidence") < app.index("5 · Technical lineage")
-    assert "Typed drafts can produce independently evaluated children" in index
-    assert "explicit confirmation through the durable W5 decision transaction" in index
+    assert "an independent checker tests the result before you see it" in index
+    assert "Nothing changes until you choose Accept" in index
 
 
 def test_w3_restores_session_without_putting_the_mutation_token_in_a_url() -> None:
@@ -276,7 +276,7 @@ def test_w3_restores_session_without_putting_the_mutation_token_in_a_url() -> No
 
     assert 'const SESSION_STORAGE_KEY = "itinerary-repair-copilot.session.v1"' in source
     assert "workspaceStorage.setItem" in source
-    assert "persistent: localStorage, tab: sessionStorage" in source
+    assert 'persistent: browserStorage("localStorage"), tab: browserStorage("sessionStorage")' in source
     assert "mutation_token: payload.mutation_token" in source
     assert "X-Session-Token" in source
     assert "?mutation_token=" not in source

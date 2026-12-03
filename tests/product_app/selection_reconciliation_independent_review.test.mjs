@@ -8,6 +8,8 @@ const source = readFileSync(new URL("../../src/itinerary_system/product_app/stat
 const start = source.indexOf("async function updateSelection(");
 const end = source.indexOf("function operationEnabled(", start);
 assert.ok(start >= 0 && end > start);
+// mutationRecovery is injected below as a parameter; declaring it here too made every case
+// fail with "already been declared" before any assertion ran.
 const handler = source.slice(start, end);
 const session = (conversation_id, revision = 1, extra = {}) => ({
   session_id: "s", trip_id: "t", run_id: "r", revision, conversation_id,

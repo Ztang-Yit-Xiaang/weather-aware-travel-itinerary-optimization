@@ -88,8 +88,11 @@ const SESSION_STORAGE_KEY = "itinerary-repair-copilot.session.v1";
 const PENDING_MUTATION_KEY = "itinerary-repair-copilot.pending-mutation.v1";
 const PENDING_INPUT_KEY = "itinerary-repair-copilot.pending-input.v1";
 
+// Reading window.localStorage throws when a browser blocks site data; without this guard the
+// module stops before startup can show anything. The storage wrapper treats null as unavailable.
+const browserStorage = name => { try { return window[name]; } catch { return null; } };
 const workspaceStorage = createWorkspaceStorage({
-  persistent: localStorage, tab: sessionStorage, sessionKey: SESSION_STORAGE_KEY,
+  persistent: browserStorage("localStorage"), tab: browserStorage("sessionStorage"), sessionKey: SESSION_STORAGE_KEY,
   scopedKeys: [PENDING_MUTATION_KEY, PENDING_INPUT_KEY],
   accountScope: workspaceAccountScope,
 });
@@ -8897,7 +8900,12 @@ function setupDockResize() {
     handle.setPointerCapture(event.pointerId);
     const move = (next) => resize(next.clientX);
     handle.addEventListener("pointermove", move);
-    handle.addEventListener("pointerup", () => handle.removeEventListener("pointermove", move), { once: true });
+    // A cancelled drag or lost capture must also stop resizing, not only a normal release.
+    const stop = () => {
+      handle.removeEventListener("pointermove", move);
+      for (const name of ["pointerup", "pointercancel", "lostpointercapture"]) handle.removeEventListener(name, stop);
+    };
+    for (const name of ["pointerup", "pointercancel", "lostpointercapture"]) handle.addEventListener(name, stop);
   });
   handle.addEventListener("keydown", (event) => {
     if (event.key === "ArrowLeft" || event.key === "ArrowRight") {

@@ -1093,3 +1093,7 @@ body { background: var(--wash); }
 .destination-details.is-collapsed .destination-tabs, .destination-details.is-collapsed .destination-content, .destination-details.is-collapsed #expand-destination-details { display: none; }
 .destination-details.is-collapsed .destination-heading { padding-bottom: 12px; }
 .destination-details.is-collapsed .destination-heading-actions { flex-direction: row; }
+
+/* Numbered first-visit steps in the How this works dialog. */
+.info-steps { margin: 8px 0 12px; padding-left: 20px; line-height: 1.45; }
+.info-steps li { margin: 4px 0; }

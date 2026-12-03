@@ -325,10 +325,14 @@ class HostedBoundary:
             await reject("owner_sign_in_required", 401)
             return
         messages, total = [], 0
+        # Only a timed-out preview can leave a worker still writing its cache. A Copilot timeout
+        # (also 504) cancels the model call and leaves no writer, so it must not take the service
+        # down: anyone could otherwise send a non-streaming chat request that times out.
+        poison_statuses = {499, 500, 504} if path.endswith("/preview") else {499, 500}
 
         async def buffer(message):
             nonlocal total
-            if message.get("type") == "http.response.start" and message.get("status") in {499, 500, 504}:
+            if message.get("type") == "http.response.start" and message.get("status") in poison_statuses:
                 # The core sanitizes exceptions into HTTP 500. A timed-out preview
                 # may also leave an unpublished worker writing its disposable cache.
                 # Discard that runtime instead of committing uncertain local state.

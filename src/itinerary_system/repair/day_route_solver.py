@@ -562,3 +562,54 @@ def _dedupe_sequences(sequences: tuple[tuple[str, ...], ...]) -> tuple[tuple[str
         seen.add(normalized)
         result.append(normalized)
     return tuple(result)
+
+
+def merge_day_candidates(
+    model: RepairModel,
+    selected_by_day: dict[int, DayRouteCandidate],
+    *,
+    method_id: str,
+) -> RepairSolution:
+    """One whole-trip solution from per-day candidates; days without a candidate keep the parent.
+
+    Shared by the heuristic baseline and progressive repair, so both combine days the same way.
+    """
+    parent = model.metadata["parent_plan"]
+    parent_day_by_stop = model.metadata.get("parent_day_by_stop", {})
+    parent_days = sorted(set(int(day) for day in parent_day_by_stop.values()) | set(selected_by_day))
+    day_sequences: dict[str, tuple[str, ...]] = {}
+    selected_stop_ids: list[str] = []
+    day_assignments: dict[str, int] = {}
+    route_ids = {int(day): str(route_id) for day, route_id in parent.route_ids_by_day.items()}
+    selected_candidate_ids: list[str] = []
+    for day in parent_days:
+        candidate = selected_by_day.get(day)
+        if candidate is None:
+            sequence = tuple(
+                str(stop_id) for stop_id in parent.sequence if int(parent_day_by_stop.get(str(stop_id), -1)) == day
+            )
+        else:
+            sequence = candidate.stop_sequence
+            # Take only this day's route id: each day candidate also carries the
+            # parent's ids for every other day, which would overwrite the new
+            # ids of days merged earlier when several days change.
+            own_route_ids = {int(key): str(value) for key, value in candidate.repair_solution.route_ids_by_day.items()}
+            if day in own_route_ids:
+                route_ids[day] = own_route_ids[day]
+            selected_candidate_ids.append(str(candidate.repair_solution.metadata.get("candidate_id", "")))
+        day_sequences[str(day)] = sequence
+        for stop_id in sequence:
+            if stop_id not in selected_stop_ids:
+                selected_stop_ids.append(stop_id)
+            day_assignments[str(stop_id)] = day
+    return RepairSolution(
+        selected_stop_ids=tuple(selected_stop_ids),
+        day_assignments=day_assignments,
+        lodging_assignments={str(day): str(value) for day, value in parent.lodging_assignments.items()},
+        route_ids_by_day=route_ids,
+        metadata={
+            "candidate_id": f"{method_id}:{stable_content_hash(selected_candidate_ids)}",
+            "day_sequences": day_sequences,
+            "selected_candidate_ids": tuple(selected_candidate_ids),
+        },
+    )

@@ -54,6 +54,7 @@ from .copilot_place_translation import INSTRUCTIONS as PLACE_TRANSLATION_INSTRUC
 from .copilot_place_translation import (
     PlaceTranslationSchemaV1,
     apply_place_mentions,
+    has_unnamed_chinese,
     needs_place_translation,
 )
 from .copilot_place_translation import translation_input as place_translation_input
@@ -331,12 +332,15 @@ class OpenAICopilotAdapter:
         resumed = resume_compound_clarification(context, history, message)
         guarded = resumed or request_semantic_guard(context, message)
         # Places named in Chinese: the provider says which span names which listed place, and the
-        # English names replace those spans before any local check reads the message.
+        # English names replace those spans before any local check reads the message. A message that
+        # also names a place in English ("把 Sequoia 移到第六天，然后在國王峽谷停留") still has its
+        # Chinese place names resolved; otherwise their clauses would be read as about the English one.
+        # A message whose Chinese is only request words ("請把 A 換成 B") needs no translation call.
         if (
             resumed is None
             and isinstance(context, CopilotContextV2)
             and CJK_TEXT.search(message)
-            and not named_places(context, message)
+            and (not named_places(context, message) or has_unnamed_chinese(message))
         ):
             from .copilot_memory import interpret_context_request as _context_request
 

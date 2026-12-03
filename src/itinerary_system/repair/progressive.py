@@ -2,14 +2,22 @@
 
 from __future__ import annotations
 
+import heapq
 from dataclasses import asdict, dataclass, field
+from itertools import product
 from typing import Any
 
 from ..plans import OwnershipPolicy, compute_plan_diff
 from ..plans.repository import PlanRepository
 from ..research_artifacts import PlanArtifactV2, PlannerRun, stable_content_hash
 from ..routing import RouteMatrix
-from .day_route_solver import DayRouteSolverConfig, DayRouteSubproblemResult, solve_day_route_subproblem
+from .day_route_solver import (
+    DayRouteCandidate,
+    DayRouteSolverConfig,
+    DayRouteSubproblemResult,
+    merge_day_candidates,
+    solve_day_route_subproblem,
+)
 from .lexicographic import (
     LexicographicRepairSolver,
     ObjectiveTolerances,
@@ -328,7 +336,7 @@ def _attempt_radius(
                 CandidateEvaluationRecord(
                     candidate_id=str(result.selected_solution.metadata.get("candidate_id", "")),
                     child_plan_id=candidate_child.plan_id,
-                    eligible=_evaluation_eligible(candidate_evaluation_record),
+                    eligible=_evaluation_eligible(candidate_evaluation_record, candidate_child),
                     evaluation_id=_evaluation_id(candidate_evaluation_record),
                     evaluation_status=str(candidate_evaluation_record.get("evaluation_status", "")),
                     comparison_eligibility=str(candidate_evaluation_record.get("comparison_eligibility", "")),
@@ -338,7 +346,7 @@ def _attempt_radius(
                     reason=str(candidate_evaluation_record.get("reason", "")),
                 )
             )
-            if _evaluation_eligible(candidate_evaluation_record):
+            if _evaluation_eligible(candidate_evaluation_record, candidate_child):
                 plan_repository.save(candidate_child)
                 child_plan = candidate_child
                 diff_record = candidate_diff
@@ -398,7 +406,57 @@ def _generate_candidates(
         result = solve_day_route_subproblem(model, route_matrix, day=day, config=day_route_config)
         day_results.append(result)
         candidates.extend(candidate.repair_solution for candidate in result.feasible_candidates)
+    candidates.extend(_joint_day_candidates(model, day_results))
     return tuple(day_results), _dedupe_solutions(tuple(candidates))
+
+
+# Joint candidates change two or more days together. Each day contributes at most this many of its
+# best feasible candidates, the enumeration is bounded, and at most this many joint candidates join
+# the pool. The lexicographic solver still ranks every candidate, so a one-day repair with a smaller
+# edit cost is evaluated first and a joint one only when no smaller one passes.
+JOINT_CANDIDATES_PER_DAY = 3
+MAX_JOINT_CANDIDATES = 64
+MAX_JOINT_ENUMERATION = 50_000
+
+
+def _joint_day_candidates(
+    model: RepairModel,
+    day_results: list[DayRouteSubproblemResult],
+) -> tuple[RepairSolution, ...]:
+    """Combinations of per-day candidates across two or more days (2026-12-01 audit BUG-07).
+
+    One-day candidates leave every other day as in the parent, so a disruption that needs changes
+    on two days had no candidate that could pass the evaluator. Each combination is merged the same
+    way the heuristic baseline merges days; one that lists a stop on two days is left out.
+    """
+    options = [result.feasible_candidates for result in day_results if result.feasible_candidates]
+    if len(options) < 2:
+        return ()
+    per_day = JOINT_CANDIDATES_PER_DAY
+    while per_day > 1 and (per_day + 1) ** len(options) > MAX_JOINT_ENUMERATION:
+        per_day -= 1
+    choices = [(-1, *range(min(per_day, len(day_options)))) for day_options in options]
+
+    def rank(choice: tuple[int, ...]) -> tuple[int, int, tuple[int, ...]]:
+        changed = [index for index in choice if index >= 0]
+        return (len(changed), sum(changed), choice)
+
+    combinations = (choice for choice in product(*choices) if sum(index >= 0 for index in choice) >= 2)
+    joint: list[RepairSolution] = []
+    for choice in heapq.nsmallest(MAX_JOINT_CANDIDATES * 2, combinations, key=rank):
+        selected: dict[int, DayRouteCandidate] = {
+            day_options[index].day: day_options[index]
+            for day_options, index in zip(options, choice, strict=True)
+            if index >= 0
+        }
+        solution = merge_day_candidates(model, selected, method_id="day_route_joint")
+        placed = [stop for sequence in solution.metadata["day_sequences"].values() for stop in sequence]
+        if len(placed) != len(set(placed)):
+            continue  # Two days both hold one stop: the days' moves disagree.
+        joint.append(solution)
+        if len(joint) == MAX_JOINT_CANDIDATES:
+            break
+    return tuple(joint)
 
 
 def _target_days(model: RepairModel) -> tuple[int, ...]:
@@ -445,16 +503,35 @@ def _record_from_evaluation(raw: Any) -> dict[str, Any]:
     return record
 
 
-def _evaluation_eligible(record: dict[str, Any] | None) -> bool:
-    if record is None:
+_NEGATIVE_STATUSES = {"failed", "ineligible", "rejected", "not_evaluated", "error"}
+_POSITIVE_STATUSES = {"eligible", "accepted", "passed", "passed_with_warnings"}
+
+
+def _evaluation_eligible(record: dict[str, Any] | None, child_plan: PlanArtifactV2 | None = None) -> bool:
+    """One eligibility contract for repair acceptance, bound to the evaluated child.
+
+    A record about another plan (or another version of it), or one that lists failures, is never
+    accepted. An explicit boolean ``eligible`` is the repair verdict; adapters use it when
+    ``comparison_eligibility`` means something else (the synthetic benchmark marks every result
+    "ineligible" for published comparison). Without it, any negative status wins over a positive
+    one, so "ineligible" with "PASSED" is rejected.
+    """
+    if not record:
         return False
-    if record.get("eligible") is True:
-        return True
-    if str(record.get("comparison_eligibility", "")).lower() == "eligible":
-        return True
-    if str(record.get("evaluation_status", "")).lower() in {"eligible", "accepted", "passed"}:
-        return True
-    return str(record.get("status", "")).lower() in {"eligible", "accepted", "passed"}
+    if record.get("failures") or record.get("modeled_failures"):
+        return False
+    if child_plan is not None:
+        if str(record.get("plan_id", child_plan.plan_id)) != child_plan.plan_id:
+            return False
+        content_hash = record.get("plan_content_hash")
+        if content_hash is not None and str(content_hash) != str(child_plan.content_hash):
+            return False
+    if isinstance(record.get("eligible"), bool):
+        return record["eligible"]
+    statuses = {
+        str(record.get(key, "")).lower() for key in ("comparison_eligibility", "evaluation_status", "status")
+    } - {""}
+    return not statuses & _NEGATIVE_STATUSES and bool(statuses & _POSITIVE_STATUSES)
 
 
 def _evaluation_id(record: dict[str, Any] | None) -> str:

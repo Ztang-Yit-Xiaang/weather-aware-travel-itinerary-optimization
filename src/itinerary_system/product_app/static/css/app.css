@@ -858,6 +858,8 @@ body { background: var(--wash); }
 .draft-bar #inline-accept:disabled { opacity: .6; cursor: progress; }
 /* Empty metrics repeat "Not evaluated for this plan"; keep it for screen
    readers but out of sight so the filled metrics stand out. */
+/* The hidden label is placed inside its card; otherwise it sits outside the scrolling metric row and widens the page on phones. */
+.metric.is-empty { position: relative; }
 .metric.is-empty small { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 /* Example requests wrap instead of running off the panel edge. */
 .quick-prompts { flex-wrap: wrap; overflow-x: visible; }

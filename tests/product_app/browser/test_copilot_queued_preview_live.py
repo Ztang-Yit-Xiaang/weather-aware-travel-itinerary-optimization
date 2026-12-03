@@ -11,7 +11,14 @@ import pytest
 pytest.importorskip("playwright.sync_api")
 from copilot_conversation_fixture import observe_context
 from test_copilot_conversation_journeys_live import journey
-from test_e2e1_live_copilot_chat import _capture_ready, _http_record, _map_ack, _write_json, expect
+from test_e2e1_live_copilot_chat import (
+    _capture_ready,
+    _http_record,
+    _map_ack,
+    _map_overlay_reachability,
+    _write_json,
+    expect,
+)
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("PRODUCT_E2E_QUEUED_PREVIEW_DISPOSABLE") != "1",
@@ -121,6 +128,12 @@ def test_deleted_chat_cannot_resume_queued_preview(tmp_path, combined, plan_cont
         expect(page.locator(".message-user")).to_have_count(0)
         expect(page.locator(".map-stage")).to_have_attribute("data-preview-state", "PARENT_RENDERED")
         _capture_ready(page, case.evidence / "after_release.png")
+        if plan_context == "accepted_child" and combined:
+            _map_overlay_reachability(
+                page,
+                case.evidence / "after_release_overlay_reachability",
+                expected_selected_id="pfeiffer_big_sur_state_park",
+            )
         _write_json(case.evidence / "controls_before_reload.json", page.evaluate("window.__conversationControlClicks"))
         with page.expect_response(
             lambda response: response.request.method == "GET" and response.url.endswith("/conversation")

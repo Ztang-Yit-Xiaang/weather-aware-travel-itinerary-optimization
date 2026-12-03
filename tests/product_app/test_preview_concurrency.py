@@ -18,6 +18,11 @@ ROOT = Path(__file__).resolve().parents[2]
 RUN = "california_coast_coherent_demo_v1"
 
 
+def preview_workers(endpoint):
+    handler = inspect.getclosurevars(endpoint).nonlocals["run_preview"]
+    return inspect.getclosurevars(handler).nonlocals
+
+
 @pytest.fixture
 def app(tmp_path):
     return api.create_product_app(
@@ -260,7 +265,7 @@ def test_preview_preflight_io_yields_to_other_event_loop_tasks(app, tmp_path, mo
                     for route in app.routes
                     if getattr(route, "path", None) == "/api/sessions/{session_id}/preview"
                 )
-                owner, name = inspect.getclosurevars(endpoint).nonlocals["preview_executor"], "submit"
+                owner, name = preview_workers(endpoint)["preview_executor"], "submit"
             elif preflight == "completed_publication":
                 owner, name = app.state.product_service.workspace, "set_proposal"
             else:
@@ -452,7 +457,7 @@ def test_abandoned_requests_keep_running_slots_and_cannot_publish(app, tmp_path,
     endpoint = next(
         route.endpoint for route in app.routes if getattr(route, "path", None) == "/api/sessions/{session_id}/preview"
     )
-    executor = inspect.getclosurevars(endpoint).nonlocals["preview_executor"]
+    executor = preview_workers(endpoint)["preview_executor"]
     worker_futures = []
     phases = []
     observing = False
@@ -611,7 +616,7 @@ def test_cancel_during_submission_retains_slots_until_actual_workers_finish(
     endpoint = next(
         route.endpoint for route in app.routes if getattr(route, "path", None) == "/api/sessions/{session_id}/preview"
     )
-    closure = inspect.getclosurevars(endpoint).nonlocals
+    closure = preview_workers(endpoint)
     executor, slots = closure["preview_executor"], closure["preview_slots"]
     submit_release = threading.Event()
     entered, released_slots = [], []

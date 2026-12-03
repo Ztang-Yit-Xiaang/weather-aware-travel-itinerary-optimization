@@ -78,7 +78,7 @@ def main() -> None:
         )
     local_sources = []
     visitor_areas = []
-    for filename in ("presidio_places.json", "itinerary_places.json"):
+    for filename in ("presidio_places.json", "itinerary_places.json", "coastal_access_places.json"):
         local_source = output / filename
         local_payload = local_source.read_bytes()
         local = json.loads(local_payload)

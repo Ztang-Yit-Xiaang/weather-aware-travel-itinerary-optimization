@@ -9,12 +9,13 @@ const start = source.indexOf("async function previewDraft(");
 const end = source.indexOf("\nfunction setupDockResize()", start);
 assert.ok(start >= 0 && end > start);
 const actual = source.slice(start, end);
+const errorCopy = source.slice(source.indexOf("const API_ERROR_COPY = {"), source.indexOf("\nfunction apiErrorMessage("));
 const operation = {type:"set_stop_duration",target:"griffith_observatory",parameters:{duration:{
   mode:"exact",preferred_minutes:60,minimum_minutes:60,maximum_minutes:60,
 }}};
 const extra = {...structuredClone(operation),target:"stearns_wharf"};
 
-async function exercise({after,options,mutateOptions,selection=true,unscoped=false,sessionPatch={}}) {
+async function exercise({after,options,mutateOptions,selection=true,unscoped=false,sessionPatch={},responseStage=null}) {
   if (!unscoped && options === undefined) options={expectedCopilotOperation:structuredClone(operation)};
   let release;
   const pendingSelection = new Promise(resolve => { release = resolve; });
@@ -22,12 +23,24 @@ async function exercise({after,options,mutateOptions,selection=true,unscoped=fal
     run_id:"run_fixture",accepted_plan_id:"plan_fixture",revision:1,draft:[structuredClone(operation)]},previewRuntime:{epoch:0}};
   const requests = [], messages = [];
   let contextReads = 0;
+  const normalized = {
+    session: {...state.session, revision:3},
+    proposal: {state:"ineligible", certificate_id:"evaluated-certificate", message:"Weather limit"},
+  };
   const run = new Function("pendingSelection","state","toast","hasRouteCheckedOnlyDraft","canRunEvaluatedPreview",
-    "renderAll","copilot","previewExpectedContext","api","sameCopilotDraftOperation","options",actual + "\nreturn previewDraft(options);");
+    "renderAll","copilot","previewExpectedContext","api","sameCopilotDraftOperation","options",
+    "previewRequestIsCurrent","normalizeEvaluatedPreviewResponse","previewStateForSession","loadDraftImpactPreview","$",
+    errorCopy + "\n" + actual + "\nreturn previewDraft(options);");
   const pending = run(pendingSelection,state,(message)=>messages.push(message),()=>false,()=>true,()=>{},
     {previewStateChanged(){}},()=>{contextReads++;return structuredClone(state.session);},
-    async (url,request)=>{requests.push({url,request,draft:structuredClone(state.session.draft)});throw new Error("Captured request boundary");},
-    sameCopilotDraftOperation,options);
+    async (url,request)=>{
+      requests.push({url,request,draft:structuredClone(state.session.draft)});
+      if (!responseStage) throw new Error("Captured request boundary");
+      request.onResponse({headers:new Headers({"X-Preview-Id":"a".repeat(32),
+        "X-Preview-Stage":responseStage,"X-Preview-Code":"independent_evaluation_failed"})});
+      return normalized;
+    },
+    sameCopilotDraftOperation,options,()=>true,async payload=>payload,()=>"PREVIEW_INELIGIBLE",async()=>{},()=>({close(){}}));
   state.session={...state.session,...sessionPatch,revision:2,draft:structuredClone(after)};
   mutateOptions?.(options);
   release(selection);
@@ -48,6 +61,8 @@ for (const [name,after] of [
   assert.equal(result.contextReads,0,`${name}: reject before constructing a new expected preview context`);
   assert.deepEqual(result.state.session.draft,after,`${name}: rejection must retain the draft`);
   assert.ok(result.messages.some(message=>message.includes("exact staged suggestion")),name);
+  assert.equal(result.state.previewRuntime.diagnostic.stage,"workspace_check");
+  assert.equal(result.state.previewRuntime.diagnostic.code,"preview_draft_scope_changed");
 }
 for (const expectedCopilotOperation of [null,undefined,{}]) {
   const result = await exercise({after:[operation],options:{expectedCopilotOperation}});
@@ -60,8 +75,13 @@ assert.equal(exact.requests.length,1);
 assert.equal(exact.requests[0].request.body.expected_revision,2,"Use current revision when exact draft survives selection");
 assert.deepEqual(exact.requests[0].draft,[operation]);
 assert.equal(exact.state.previewRuntime.status,"PREVIEW_FAILED");
-assert.equal(exact.state.previewRuntime.message,"Captured request boundary",
-  "The actual submission function retains its failure reason after the toast disappears");
+assert.equal(exact.state.previewRuntime.message,"Preview could not finish. Review your draft and try again.",
+  "Unexpected exceptions use safe copy retained after the toast disappears");
+const evaluated = await exercise({after:[operation],responseStage:"evaluation"});
+assert.deepEqual(evaluated.state.previewRuntime.diagnostic,{id:"a".repeat(32),stage:"evaluation",
+  code:"independent_evaluation_failed",certificateId:"evaluated-certificate",revision:3});
+const otherStage = await exercise({after:[operation],responseStage:"publish"});
+assert.equal(otherStage.state.previewRuntime.diagnostic,undefined,"Do not attribute another stage to the constraint result");
 const reorderedKeys = structuredClone(operation);
 reorderedKeys.parameters.duration = {maximum_minutes:60,minimum_minutes:60,preferred_minutes:60,mode:"exact"};
 assert.equal((await exercise({after:[reorderedKeys]})).requests.length,1,"Canonical object key order is not semantic change");

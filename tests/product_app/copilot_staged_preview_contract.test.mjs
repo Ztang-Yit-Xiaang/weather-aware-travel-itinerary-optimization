@@ -161,8 +161,14 @@ console.log("Copilot preview status follows parent restoration without overwriti
 // Inspect the actual rendered suggestion cards and persistent preview region.
 for (const [type, parameters, expected] of [
   ["set_stop_duration", {duration:{mode:"exact",preferred_minutes:75,minimum_minutes:75,maximum_minutes:75}}, "Set Griffith Observatory to exactly 75 minutes."],
+  ["set_stop_duration", {duration:{mode:"preferred",preferred_minutes:90,minimum_minutes:null,maximum_minutes:null}}, "Prefer 90 minutes at Griffith Observatory; the evaluated plan may select a different duration."],
+  ["set_stop_duration", {duration:{mode:"minimum",preferred_minutes:null,minimum_minutes:30,maximum_minutes:null}}, "Spend at least 30 minutes at Griffith Observatory."],
+  ["set_stop_duration", {duration:{mode:"maximum",preferred_minutes:null,minimum_minutes:null,maximum_minutes:90}}, "Spend at most 90 minutes at Griffith Observatory."],
+  ["set_stop_duration", {duration:{mode:"range",preferred_minutes:null,minimum_minutes:30,maximum_minutes:90}}, "Spend between 30 and 90 minutes at Griffith Observatory."],
   ["set_stop_order", {day:4,sequence_index:0}, "Place Griffith Observatory at position 1 on Day 4."],
   ["set_stop_role", {role:"scenic_stop"}, "Use Griffith Observatory as a scenic stop."],
+  ["set_stop_role", {role:"origin"}, "Use Griffith Observatory as the trip origin on the first day."],
+  ["set_stop_role", {role:"destination"}, "Use Griffith Observatory as the trip destination on the last day."],
   ["set_stop_time_window", {earliest_arrival:"09:00",latest_departure:"18:00"}, "At Griffith Observatory, arrive no earlier than 09:00 and depart no later than 18:00."],
   ["set_stop_time_window", {earliest_arrival:null,latest_departure:"18:00"}, "At Griffith Observatory, depart no later than 18:00."],
 ]) {
@@ -176,7 +182,9 @@ for (const [type, parameters, expected] of [
   const state = {session:{session_id:"synthetic",conversation_id:"conversation_fixture",trip_id:"trip",run_id:"run",
     revision:0,selected_day:4,draft:[]},registry:{label:"Synthetic trip"},
     workspace:{interaction:{enabled:true,provider:"deterministic"},timeline:[{stops:[{id:"griffith",name:"Griffith Observatory"}]}],
-      draft_capabilities:{parent_targets:["griffith"],operations:{}},typed_edit_capabilities:{operations:{[type]:{enabled:true,preview_executable:true}}}}};
+      draft_capabilities:{parent_targets:["griffith"],operations:{}},typed_edit_capabilities:{operations:{[type]:{enabled:true,preview_executable:true,
+        ...(type === "set_stop_duration" ? {supported_evaluated_modes:["exact","preferred","minimum","maximum","range"]} : {}),
+        ...(type === "set_stop_role" ? {supported_evaluated_roles:["attraction","activity","meal","rest_stop","scenic_stop","origin","destination"]} : {})}}}}};
   const conversation = {schema_version:"product-conversation-v1",conversation_id:"conversation_fixture",session_id:"synthetic",
     trip_id:"trip",run_id:"run",revision:1,turns:[{client_message_id:"turn-1",context_revision:0,state:"completed",
       user_message:"Synthetic typed request",assistant_message:"Suggestion only.",interpretation:{state:"proposal_ready",
@@ -319,7 +327,8 @@ for (const outcome of ["PREVIEW_RUNNING", "PREVIEW_DATA_READY", "PREVIEW_RENDERE
       revision: 0, selected_day: 5, accepted_plan_id: "accepted", draft: [] }, registry: { label: "Synthetic trip" },
       workspace: { interaction: { enabled: true, provider: "deterministic" }, timeline: [],
         draft_capabilities: { parent_targets: ["griffith", "kings", "sequoia"], operations: {}, executable_combinations: [{operations:["set_stop_order"],cardinality:2}] },
-        typed_edit_capabilities: { operations: { set_stop_duration: { enabled: true, preview_executable: true }, set_stop_order: {enabled:true,preview_executable:true} } } } };
+        typed_edit_capabilities: { operations: { set_stop_duration: { enabled: true, preview_executable: true,
+          supported_evaluated_modes:["exact","preferred","minimum","maximum","range"] }, set_stop_order: {enabled:true,preview_executable:true} } } } };
     const conversation = { schema_version: "product-conversation-v1", conversation_id: "conversation_fixture",
       session_id: "synthetic", trip_id: "trip", run_id: "run", revision: 1, turns: [{ client_message_id: "turn-1",
         context_revision: 0, state: "completed", user_message: "Give Griffith 75 minutes.", assistant_message: "Suggestion only.",
@@ -548,3 +557,139 @@ for (const explicitPreferences of [false, true]) {
  assert.deepEqual(params, originalParameters);
 }
 console.log("English trip summaries and concise actions preserve exact typed parameters.");
+
+// Hold the real controller's transcript read after Preview. Mobile handoff
+// must wait for that boundary and retain the exact evaluated child and draft.
+async function previewHandoff({ status = "PREVIEW_DATA_READY", mobile = true, change = "none" } = {}) {
+  const elements = new Map();
+  const element = selector => {
+    if (!elements.has(selector)) elements.set(selector, new Element());
+    return elements.get(selector);
+  };
+  const dock = element("#copilot-dock"), composer = element("#copilot-input");
+  const background = new Element(), opener = new Element();
+  background.inert = false;
+  dock.hidden = true;
+  dock.parentElement = { children: [background, dock] };
+  dock.append(composer);
+  dock.contains = node => descendants(dock).includes(node);
+  dock.removeAttribute = name => { delete dock.attributes[name]; };
+  globalThis.document = {
+    querySelector: selector => selector === "dialog[open]" ? null : element(selector),
+    querySelectorAll: () => [], createElement: () => new Element(), activeElement: opener,
+  };
+  composer.focus = () => { document.activeElement = composer; };
+  opener.focus = () => { document.activeElement = opener; };
+  globalThis.window = { addEventListener() {} };
+  if (mobile !== null) window.matchMedia = () => ({ matches: mobile });
+  const operation = { operation_id: "operation_1", type: "replace_nearby", target: "bixby", parameters: { candidate_id: "pfeiffer" } };
+  const state = {
+    session: { session_id: "synthetic", conversation_id: "conversation_fixture", trip_id: "trip", run_id: "run",
+      accepted_plan_id: "accepted", revision: 1, selected_day: 5, selected_stop_id: "bixby", draft: [structuredClone(operation)] },
+    navigationRevision: 0,
+    previewRuntime: { epoch: 0, status: "PARENT_RENDERED" },
+    workspace: { interaction: { enabled: true, provider: "deterministic" }, timeline: [],
+      draft_capabilities: { operations: { replace_nearby: { enabled: true } }, parent_targets: ["bixby"],
+        candidate_choices: [{ candidate_id: "pfeiffer", replaces_stop_id: "bixby" }] } },
+  };
+  const conversation = { schema_version: "product-conversation-v1", conversation_id: "conversation_fixture",
+    session_id: "synthetic", trip_id: "trip", run_id: "run", revision: 1, turns: [{ client_message_id: "turn-1",
+      context_revision: 1, state: "completed", user_message: "Replace Bixby with Pfeiffer.", assistant_message: "Suggestion only.",
+      interpretation: { state: "proposal_ready", intents: [{ type: "replace_nearby", target_stop_id: "bixby", candidate_id: "pfeiffer" }] } }] };
+  let release, reject, finishPreview, reads = 0, previews = 0;
+  const held = new Promise((resolve, fail) => { release = resolve; reject = fail; });
+  const evaluating = new Promise(resolve => { finishPreview = resolve; });
+  const routes = [];
+  let preview = { status: "PARENT_RENDERED" };
+  const controller = createCopilotController({ getState: () => state, getPreviewState: () => preview,
+    api: async url => {
+      assert.ok(url.endsWith("/conversation"), "Handoff must not add a selection or mutation request");
+      reads++;
+      return reads === 1 ? { session: structuredClone(state.session), conversation } : held;
+    },
+    addDraft: async () => { throw new Error("The exact draft is already staged"); },
+    previewDraft: async () => {
+      previews++;
+      if (change === "preview_failed") return false;
+      if (change === "evidence_while_evaluating") await evaluating;
+      state.session.revision++;
+      state.session.proposal = { schema_version: "draft-preview-v1", state: status === "PREVIEW_INELIGIBLE" ? "ineligible" : "eligible",
+        child_plan_id: "child", child_plan_content_hash: "a".repeat(64) };
+      state.previewRuntime = { epoch: 3, status };
+      preview = { status, planId: "child", contentHash: "a".repeat(64), mapPlanId: status === "PREVIEW_RENDERED" ? "child" : null };
+      return true;
+    }, getSelectedStop: () => null, toast() {}, renderAll() {},
+    navigate: route => { state.navigationRevision++; routes.push(route); } });
+  await controller.restore({ announce: false });
+  if (mobile === null) dock.hidden = false;
+  else controller.open(opener);
+  const control = descendants(element("#conversation")).find(node => node.textContent === "Preview this repair");
+  assert.ok(control && !control.disabled);
+  const pending = control.listeners.click({ currentTarget: control });
+  function chooseEvidence() {
+    const evidence = descendants(element("#conversation")).find(node => node.textContent === "Review evidence");
+    assert.ok(evidence && !evidence.disabled, "Read-only Evidence must be usable during Preview");
+    evidence.listeners.click();
+    assert.deepEqual(routes, ["/app/evidence"]);
+    assert.equal(dock.hidden, true);
+  }
+  if (change === "evidence_while_evaluating") {
+    controller.previewStateChanged();
+    chooseEvidence();
+    finishPreview();
+  }
+  for (let i = 0; reads < 2 && change !== "preview_failed" && i < 20; i++) await Promise.resolve();
+  assert.deepEqual(routes, change === "evidence_while_evaluating" ? ["/app/evidence"] : [],
+    "Only explicit navigation is allowed before the transcript read settles");
+  assert.equal(dock.hidden, change === "evidence_while_evaluating");
+  if (change !== "preview_failed") {
+    assert.equal(reads, 2);
+    if (change === "epoch") state.previewRuntime.epoch++;
+    if (change === "draft") { state.session.draft = []; state.session.revision++; }
+    if (change === "owner") { state.session.session_id = "new_session"; state.session.conversation_id = "new_conversation"; }
+    if (change === "child") state.session.proposal.child_plan_id = "new_child";
+    if (change === "map_identity") preview.mapPlanId = "wrong_child";
+    if (change === "content_hash") preview.contentHash = "b".repeat(64);
+    if (change === "undo_pending") state.undoPending = true;
+    if (change === "evidence_during_restore") chooseEvidence();
+    if (change === "manual_navigation") state.navigationRevision++;
+    if (change === "dismissed") controller.close();
+    if (change === "restore_failed") reject(new Error("Transcript read failed"));
+    else release({ session: structuredClone(state.session), conversation });
+  }
+  const expectedSession = structuredClone(state.session);
+  await pending;
+  assert.deepEqual(state.session, expectedSession, "Handoff does not mutate the session, accepted pointer or draft");
+  assert.equal(previews, 1);
+  assert.equal(reads, change === "preview_failed" ? 1 : 2);
+  assert.equal(state.previewRuntime.status, change === "preview_failed" ? "PARENT_RENDERED" : status,
+    "Navigation must not manufacture a rendered-map ACK");
+  return { routes, dock, background, opener, activeElement: document.activeElement };
+}
+
+for (const status of ["PREVIEW_DATA_READY", "PREVIEW_RENDERED"]) {
+  const result = await previewHandoff({ status });
+  assert.deepEqual(result.routes, ["/app/map"]);
+  assert.equal(result.dock.hidden, true);
+  assert.equal(result.background.inert, false, "Use real dock close semantics to restore the background");
+  assert.equal(result.activeElement, result.opener, "Use the existing close focus restoration");
+}
+for (const change of ["evidence_while_evaluating", "evidence_during_restore"]) {
+  const result = await previewHandoff({ change });
+  assert.deepEqual(result.routes, ["/app/evidence"]);
+  assert.equal(result.dock.hidden, true);
+  assert.equal(result.background.inert, false);
+}
+assert.deepEqual((await previewHandoff({ change: "dismissed" })).routes, []);
+for (const options of [
+  { mobile: false }, { mobile: null }, { status: "PREVIEW_INELIGIBLE" },
+  { status: "PREVIEW_FAILED" }, { status: "MAP_RENDER_FAILED" }, { status: "MAP_IDENTITY_FAILED" },
+  ...["preview_failed", "restore_failed", "epoch", "draft", "owner", "child", "content_hash", "undo_pending", "manual_navigation"]
+    .map(change => ({ change })),
+  { status: "PREVIEW_RENDERED", change: "map_identity" },
+]) {
+  const result = await previewHandoff(options);
+  assert.deepEqual(result.routes, [], JSON.stringify(options));
+  assert.equal(result.dock.hidden, false, "Keep failures, stale work and desktop results in Copilot");
+}
+console.log("Mobile Preview hands off only a current eligible child after restoration; stale/failure/desktop states stay put.");

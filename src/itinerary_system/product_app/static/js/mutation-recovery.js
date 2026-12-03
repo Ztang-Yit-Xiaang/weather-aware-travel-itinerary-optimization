@@ -129,7 +129,8 @@ export function createMutationRecovery({api, storage, key, getSession, onChange 
       // attempt: the explicit status/refresh sequence must resolve it instead.
       // draft_no_effect is raised while validating, before anything is saved:
       // the edit already matches the plan, so there is nothing left to confirm.
-      if (firstAttempt && error.status === 409 && ["stale_session_revision", "mutation_receipt_limit_reached", "mutation_workspace_changed", "draft_no_effect"].includes(error.code)) clear();
+      if (firstAttempt && error.status === 409 && ["stale_session_revision", "mutation_receipt_limit_reached", "mutation_workspace_changed", "draft_no_effect", "product_client_build_mismatch"].includes(error.code)) clear();
+      if (firstAttempt && error.status === 503 && error.code === "product_server_build_changed") clear();
       if (firstAttempt && record.action === "selection" && [400, 422].includes(error.status)
           && ["invalid_selected_day", "invalid_selected_stop", "invalid_selected_segment", "invalid_selected_candidate", "invalid_selected_alternative"].includes(error.code)) clear();
       throw error;

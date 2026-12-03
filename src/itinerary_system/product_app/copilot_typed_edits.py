@@ -42,6 +42,8 @@ def typed_edit_kind(message: str) -> str | None:
         return "set_stop_role"
     if re.search(r"\b(?:position|sequence|reorder)\b|\b(?:first|second|third|last) stop\b", message, re.I):
         return "set_stop_order"
+    if re.search(r"(?:停留|待|花|參觀|参观).*(?:分鐘|分钟|小時|小时)", message):
+        return "set_stop_duration"
     if re.search(
         r"\bduration\b|\b(?:spend|stay|visit|give)\b.*\b(?:minutes?|hours?)\b|\b(?:I'd like|I would like)\s+\d+\s+(?:minutes?|hours?)\b",
         message,
@@ -105,6 +107,74 @@ def typed_blocking_reason(
     return None
 
 
+def interpret_trip_endpoint_pair(context: Any, message: str) -> CopilotInterpretationV1 | None:
+    """Bind both explicitly named trip endpoints to accepted stops."""
+    if not isinstance(context, CopilotContextV2):
+        return None
+    chinese = re.fullmatch(
+        r"\s*(?:(?:將|将|把)目前的?(?:全程)?起[點点](?:與|与|和|及)[終终][點点](?:交換|交换|對調|对调)[：:]\s*)?"
+        r"以\s*([^，,。；;！？!?]+?)\s*(?:為|为|作為|作为)(?:全程)?起[點点]\s*[,，;；]\s*"
+        r"以\s*([^，,。；;！？!?]+?)\s*(?:為|为|作為|作为)(?:全程)?[終终][點点][。.!！]?\s*",
+        message,
+    )
+    english = re.fullmatch(
+        r"\s*(?:please\s+)?(?:use|set)\s+([^,;.!?]+?)\s+as\s+(?:the\s+)?(?:whole[- ]trip|trip)\s+origin"
+        r"(?:\s*[,;]\s*|\s+and\s+)(?:(?:use|set)\s+)?([^,;.!?]+?)\s+as\s+"
+        r"(?:the\s+)?(?:whole[- ]trip|trip)\s+destination[.!]?\s*",
+        message,
+        re.I,
+    )
+    everyday_english = re.fullmatch(
+        r"\s*(?:please\s+)?make\s+([^,;.!?]+?)\s+(?:my|the)\s+starting point\s+and\s+"
+        r"([^,;.!?]+?)\s+(?:my|the)\s+last stop(?:\.\s+keep the other stops)?[.!]?\s*",
+        message,
+        re.I,
+    )
+    pair = chinese or english or everyday_english
+    if pair is None:
+        return None
+    targets = []
+    for name in pair.groups():
+        value = " ".join(name.casefold().split())
+        matches = {
+            place["place_id"]
+            for place in context.known_places
+            if place["route_status"] == "accepted_stop"
+            and place["place_id"] in context.allowed_stop_ids
+            and value in {" ".join(alias.casefold().split()) for alias in (place["name"], *place["aliases"])}
+        }
+        if len(matches) == 1:
+            targets.append(next(iter(matches)))
+    if len(set(targets)) != 2:
+        question = (
+            "請指定兩個不同的已接受停靠點，分別作為全程起點和終點。"
+            if chinese
+            else "Please name two distinct accepted stops for the trip origin and destination."
+        )
+        return CopilotInterpretationV1(
+            state="clarification_required",
+            assistant_message=question,
+            intents=(CopilotIntentV1(type="request_clarification", clarification_question=question),),
+        )
+    intents = tuple(
+        CopilotIntentV2(type="set_stop_role", target_stop_id=target, parameters={"role": role})
+        for target, role in zip(targets, ("origin", "destination"), strict=True)
+    )
+    for intent in intents:
+        reason = typed_blocking_reason(context, intent)
+        if reason:
+            return _unsupported(reason)
+    return CopilotInterpretationV2(
+        state="proposal_ready",
+        assistant_message=(
+            "已準備全程起點和終點的組合修改，可以預覽新路線。"
+            if chinese
+            else "I prepared both trip endpoints as one suggestion for preview."
+        ),
+        intents=intents,
+    )
+
+
 def interpret_typed_edit(context: Any, message: str) -> CopilotInterpretationV1 | None:
     if not isinstance(context, CopilotContextV2):
         return None
@@ -129,45 +199,61 @@ def interpret_typed_edit(context: Any, message: str) -> CopilotInterpretationV1 
         return _unsupported("This stop edit is not enabled for evaluated preview on the current accepted plan.")
     parameters = None
     if target and kind == "set_stop_duration":
-        if re.search(
-            r"\b(?:at least|at most|minimum|maximum|between|prefer)\b|"
-            r"\b(?:up to|(?:no )?(?:more|less|fewer|greater) than|over|under|about|approximately|"
-            r"around|roughly|nearly|almost|not|except)\s+\d|"
-            r"[~≈<>≤≥]\s*=?\s*\d|\b\d+\s*(?:minutes?|hours?)\s*(?:tops\b|\+)",
-            message,
-            re.I,
-        ):
-            return _unsupported("Only an exact visit duration is supported for evaluated chat previews.")
-        # Do not turn one fragment of a compound, signed, decimal, or alternative
-        # quantity into an exact edit. Both adapters run this check before any
-        # provider dispatch; unsupported expressions fall through to clarification.
         stop_day = next(
             (row["day"] for row in context.capabilities.get("stop_positions", ()) if row["stop_id"] == target), None
         )
         numeric_text = re.sub(
-            r"\bday\s+([0-9]+)\b",
-            lambda match: "" if int(match[1]) == stop_day else match[0],
-            message,
-            flags=re.I,
+            r"\bday\s+([0-9]+)\b", lambda match: "" if int(match[1]) == stop_day else match[0], message, flags=re.I
         )
-        # An explicitly labelled old value is context, not a second new value.
         numeric_text = re.sub(r"\binstead of\s+\d+\s*(?:minutes?|hours?)?\b", "", numeric_text, flags=re.I)
-        duration = re.search(r"\b(\d+)\s*(minutes?|hours?)\b", numeric_text, re.I)
         numbers = [
-            value.strip()
-            for value in re.findall(
-                r"[+\-\u2212]?\s*(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)",
-                numeric_text,
-            )
+            value.strip() for value in re.findall(r"[+\-\u2212]?\s*(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)", numeric_text)
         ]
-        if duration and numbers == [duration[1]] and not re.search(r"\bor\b", numeric_text, re.I):
-            minutes = int(duration[1]) * (60 if duration[2].lower().startswith("hour") else 1)
+        # Preserve explicit bounds; ambiguous, signed and compound quantities
+        # still require clarification rather than guessing one exact number.
+        span = re.search(
+            r"(\d+)\s*(?:and|to|到|至|[–—-])\s*(\d+)\s*(minutes?|hours?|分鐘|分钟|小時|小时)", numeric_text, re.I
+        )
+        quantity = re.search(r"(\d+)\s*(minutes?|hours?|分鐘|分钟|小時|小时)", numeric_text, re.I)
+        ambiguous = re.search(
+            r"\b(?:about|approximately|around|roughly|nearly|almost|over|under|not|except|or|no|less|more|fewer|greater|tops)\b|[~≈<>≤≥]|\d+\s*(?:minutes?|hours?)\s*\+",
+            numeric_text,
+            re.I,
+        )
+        if (
+            span
+            and len(numbers) == 2
+            and numbers[0] == span[1]
+            and numbers[1].lstrip("-").strip() == span[2]
+            and not ambiguous
+        ):
+            factor = 60 if span[3].lower().startswith("hour") or span[3] in {"小時", "小时"} else 1
             parameters = {
                 "duration": {
-                    "mode": "exact",
-                    "preferred_minutes": minutes,
-                    "minimum_minutes": minutes,
-                    "maximum_minutes": minutes,
+                    "mode": "range",
+                    "preferred_minutes": None,
+                    "minimum_minutes": int(span[1]) * factor,
+                    "maximum_minutes": int(span[2]) * factor,
+                }
+            }
+        elif quantity and numbers == [quantity[1]] and not ambiguous:
+            factor = 60 if quantity[2].lower().startswith("hour") or quantity[2] in {"小時", "小时"} else 1
+            minutes = int(quantity[1]) * factor
+            mode = (
+                "minimum"
+                if re.search(r"\b(?:at least|minimum)\b|至少", numeric_text, re.I)
+                else "maximum"
+                if re.search(r"\b(?:at most|maximum|up to)\b|最多|至多", numeric_text, re.I)
+                else "preferred"
+                if re.search(r"\b(?:prefer|preferred|ideally)\b|希望", numeric_text, re.I)
+                else "exact"
+            )
+            parameters = {
+                "duration": {
+                    "mode": mode,
+                    "preferred_minutes": minutes if mode in {"exact", "preferred"} else None,
+                    "minimum_minutes": minutes if mode in {"exact", "minimum"} else None,
+                    "maximum_minutes": minutes if mode in {"exact", "maximum"} else None,
                 }
             }
     elif target and kind == "set_stop_order":
@@ -243,10 +329,10 @@ def interpret_typed_edit(context: Any, message: str) -> CopilotInterpretationV1 
         question = (
             "Please restate this one edit with the accepted stop name and "
             + {
-                "set_stop_duration": "an exact duration in minutes.",
+                "set_stop_duration": "a duration or explicit range in minutes, such as 60-120 minutes.",
                 "set_stop_order": "a stop position such as position 1.",
                 "set_stop_role": "a role such as meal or scenic stop.",
-                "set_stop_time_window": "a time window such as 10:00-12:00.",
+                "set_stop_time_window": "an earliest arrival, a latest departure, or both. For example, “Set Stearns Wharf latest departure to 16:00.”",
             }[kind]
         )
         return CopilotInterpretationV1(

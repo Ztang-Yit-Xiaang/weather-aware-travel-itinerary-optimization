@@ -28,6 +28,8 @@ from .models import (
     TimeShift,
     TimeWindowChange,
     active_owned_constraints,
+    canonical_duration_constraint,
+    duration_satisfies,
 )
 
 
@@ -775,22 +777,7 @@ def _plan_stop_index(plan: PlanArtifactV2) -> dict[str, _PlanStop]:
 def _duration_constraint(value: Any) -> dict[str, Any] | None:
     if value is None:
         return None
-    if not isinstance(value, dict):
-        raise ValueError("duration_constraint must be canonical exact duration or null")
-    fields = ("mode", "preferred_minutes", "minimum_minutes", "maximum_minutes")
-    if set(value) != set(fields):
-        raise ValueError("duration_constraint must be canonical exact duration or null")
-    preferred = value.get("preferred_minutes")
-    if (
-        value.get("mode") != "exact"
-        or isinstance(preferred, bool)
-        or not isinstance(preferred, int)
-        or not 15 <= preferred <= 480
-        or value.get("minimum_minutes") != preferred
-        or value.get("maximum_minutes") != preferred
-    ):
-        raise ValueError("duration_constraint must be canonical exact duration or null")
-    return {field: value[field] for field in fields}
+    return canonical_duration_constraint(value)
 
 
 def _time_window_constraint(value: Any) -> dict[str, Any] | None:
@@ -845,7 +832,7 @@ def _duration_state(
         values.append((key, float(value)))
     if len({minutes for _, minutes in values}) > 1:
         raise ValueError("duration scalar aliases disagree")
-    if constraint is not None and (not values or values[0][1] != float(constraint["preferred_minutes"])):
+    if constraint is not None and (not values or not duration_satisfies(values[0][1], constraint)):
         raise ValueError("duration_constraint and scalar duration disagree")
     if not values:
         return constraint, None, "unavailable"
@@ -873,10 +860,8 @@ def _ownership_duration_value(
     constraint: dict[str, Any] | None,
     minutes: float | None,
 ) -> dict[str, Any] | None:
-    if constraint is not None:
-        return dict(constraint)
     if minutes is None:
-        return None
+        return dict(constraint) if constraint is not None else None
     if not float(minutes).is_integer():
         raise ValueError("relation-specific duration ownership requires integer minutes")
     exact_minutes = int(minutes)

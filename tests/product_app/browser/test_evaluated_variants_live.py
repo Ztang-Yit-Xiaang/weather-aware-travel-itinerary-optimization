@@ -26,6 +26,7 @@ from test_e2e1_live_copilot_chat import (
     _http_record,
     _independent_geometry_hash,
     _map_ack,
+    _open_visit_details,
     _preserve_browser_evidence,
     _write_json,
     expect,
@@ -142,11 +143,38 @@ def test_real_evaluated_variants_preview_reload_and_undo(tmp_path, plan_context)
             if details.get_attribute("open") is None:
                 details.locator(":scope > summary").click()
 
-        def open_stop(day):
+        def open_stop(day, target):
             if page.locator("#map-edit-dialog").is_visible():
                 page.locator("#close-map-edit").click()
-            page.locator(f'.day-card[data-day="{day}"]').click()
+            session_id = observed["session"]["session_id"]
+            plan_id = parent["active_plan_id"]
+            stop = next(
+                feature["properties"]
+                for plan in observed["workspace"]["geography"]["plans"]
+                if plan["plan_id"] == plan_id
+                for feature in plan["stops"]["features"]
+                if feature["properties"]["stop_id"] == target and feature["properties"]["day"] == day
+            )
+            card = page.locator(f'.day-card[data-day="{day}"]')
+            expect(card).to_have_attribute("data-stop", target)
+            with page.expect_response(
+                lambda response: (
+                    response.request.method == "POST"
+                    and response.url == f"{BASE_URL}/api/sessions/{session_id}/selection"
+                    and response.request.post_data_json.get("selected_day") == day
+                    and response.request.post_data_json.get("selected_stop_id") == target
+                )
+            ) as selection:
+                card.click()
+            _write_json(evidence / f"{phase}_editor_selection_http.json", _http_record(selection.value))
+            assert selection.value.status == 200, selection.value.text()
+            selected = selection.value.json()["session"]
+            assert (selected["session_id"], selected["accepted_plan_id"]) == (session_id, plan_id)
+            assert (selected["selected_day"], selected["selected_stop_id"]) == (day, target)
+            expect(card).to_have_attribute("aria-pressed", "true")
+            expect(page.locator("#map-context-title")).to_have_text(stop["name"])
             page.locator("#map-edit-button").click()
+            _open_visit_details(page)
             page.locator("#inspect-edit-stop").click()
             expect(page.locator('[data-editor-kind="stop"]')).to_be_visible()
 
@@ -199,6 +227,7 @@ def test_real_evaluated_variants_preview_reload_and_undo(tmp_path, plan_context)
                 page.locator('.nav-item[data-route="/app/repairs"]').click()
             elif selector.startswith("#draft-"):
                 page.locator("#map-edit-button").click()
+                _open_visit_details(page)
                 page.locator("#inspect-edit-stop").click()
                 expect(page.locator("#map-edit-dialog")).to_be_visible()
                 expand(page.locator(".legacy-edit-controls"))
@@ -267,7 +296,7 @@ def test_real_evaluated_variants_preview_reload_and_undo(tmp_path, plan_context)
                 _capture_ready(page, evidence / "initial.png")
                 if plan_context == "accepted_child":
                     phase = "baseline_replace_accept"
-                    open_stop(5)
+                    open_stop(5, "bixby_creek_bridge_viewpoint")
                     expand(page.locator(".legacy-edit-controls"))
                     page.locator("#registered-candidate").select_option("pfeiffer_big_sur_state_park")
                     stage(
@@ -361,7 +390,7 @@ def test_real_evaluated_variants_preview_reload_and_undo(tmp_path, plan_context)
                     phase = f"{kind}_{variant}"
                     case = evidence / phase
                     case.mkdir()
-                    open_stop(day)
+                    open_stop(day, target)
                     operation_type = "set_stop_" + kind
                     form = page.locator(f'[data-typed-operation="{operation_type}"]')
                     expand(form.locator("xpath=ancestor::details[1]"))

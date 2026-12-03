@@ -6,6 +6,7 @@ synthetic input/output is retained under pytest's disposable evidence directory.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 from copy import deepcopy
@@ -625,6 +626,24 @@ def _record(path, request, response, phase="add_route_waypoint"):
     }
 
 
+def _undo_receipt(request, revision):
+    return {
+        "action": "undo",
+        "mutation_id": request.get("mutation_id"),
+        "expected_revision": request["expected_revision"],
+        "committed_revision": revision,
+        "request_sha256": hashlib.sha256(
+            json.dumps(
+                {"action": "undo", "payload": request},
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+                allow_nan=False,
+            ).encode("utf-8")
+        ).hexdigest(),
+    }
+
+
 def _mutations(context):
     result, revision = [], 2
     actions = [(KINDS[0], action) for action in ("snap", "confirm", "undo")]
@@ -647,6 +666,9 @@ def _mutations(context):
                 "operation" if action == "confirm" else "undone": {"type": kind},
                 "session": {"session_id": "session", "revision": revision},
             }
+        if action == "undo":
+            request["mutation_id"] = "mutation_" + f"{len(result):032x}"
+            response["mutation_receipt"] = _undo_receipt(request, revision)
         result.append(_record(path, request, response, kind))
     return result
 
@@ -687,8 +709,10 @@ def test_http_counterexamples_rejected_before_claiming_waypoint_coverage(fault, 
         else:
             duplicate = deepcopy(rows[-1])
             response = json.loads(rows[-1]["response_body_utf8"])
-            duplicate["request_body_utf8"] = json.dumps({"expected_revision": response["session"]["revision"]})
+            request = {"expected_revision": response["session"]["revision"], "mutation_id": "mutation_" + "f" * 32}
+            duplicate["request_body_utf8"] = json.dumps(request)
             response["session"]["revision"] += 1
+            response["mutation_receipt"] = _undo_receipt(request, response["session"]["revision"])
             duplicate["response_body_utf8"] = json.dumps(response)
             rows.append(duplicate)
     elif fault == "other_endpoint_session":
@@ -984,3 +1008,85 @@ def test_accepted_context_cannot_be_claimed_from_staging_or_unrelated_artifacts(
     with pytest.raises(core.E2E1VerificationError, match=code) as caught:
         verifier.accepted_baseline(*case)
     _write_io(tmp_path, {"fault": fault, "case": case}, {"rejected": str(caught.value)})
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "missing_id",
+        "invalid_id",
+        "extra_request_resigned",
+        "missing_receipt",
+        "wrong_action",
+        "wrong_id",
+        "wrong_sha",
+        "extra_receipt",
+        "missing_receipt_field",
+        "extra_response",
+        "float_request_resigned",
+        "bool_session_resigned",
+        "float_session_resigned",
+        "bool_receipt_expected",
+        "float_receipt_expected",
+        "negative_receipt_expected",
+        "bool_receipt_committed",
+        "float_receipt_committed",
+        "skipped_committed_revision",
+        "request_edit_without_resign",
+    ],
+)
+def test_undo_requires_exact_current_mutation_envelope(fault):
+    rows = _mutations("original")
+    row = rows[-1]
+    request = json.loads(row["request_body_utf8"])
+    response = json.loads(row["response_body_utf8"])
+    if fault == "missing_id":
+        request.pop("mutation_id")
+    elif fault == "invalid_id":
+        request["mutation_id"] = "not_a_mutation_id"
+    elif fault == "extra_request_resigned":
+        request["target"] = "unapproved_extra"
+    elif fault == "float_request_resigned":
+        request["expected_revision"] = float(request["expected_revision"])
+    elif fault == "bool_session_resigned":
+        response["session"]["revision"] = True
+    elif fault == "float_session_resigned":
+        response["session"]["revision"] = float(response["session"]["revision"])
+    response["mutation_receipt"] = _undo_receipt(request, response["session"]["revision"])
+    receipt = response["mutation_receipt"]
+    if fault == "missing_receipt":
+        response.pop("mutation_receipt")
+    elif fault == "wrong_action":
+        receipt["action"] = "operations"
+    elif fault == "wrong_id":
+        receipt["mutation_id"] = "mutation_" + "f" * 32
+    elif fault == "wrong_sha":
+        receipt["request_sha256"] = "0" * 64
+    elif fault == "extra_receipt":
+        receipt["unexpected"] = "unapproved_extra"
+    elif fault == "missing_receipt_field":
+        receipt.pop("action")
+    elif fault == "extra_response":
+        response["unexpected"] = "unapproved_extra"
+    elif fault == "bool_receipt_expected":
+        receipt["expected_revision"] = True
+    elif fault == "float_receipt_expected":
+        receipt["expected_revision"] = float(receipt["expected_revision"])
+    elif fault == "negative_receipt_expected":
+        receipt["expected_revision"] = -1
+    elif fault == "bool_receipt_committed":
+        receipt["committed_revision"] = True
+    elif fault == "float_receipt_committed":
+        receipt["committed_revision"] = float(receipt["committed_revision"])
+    elif fault == "skipped_committed_revision":
+        receipt["committed_revision"] += 1
+    elif fault == "request_edit_without_resign":
+        request["mutation_id"] = "mutation_" + "e" * 32
+    row["request_body_utf8"] = json.dumps(request)
+    row["response_body_utf8"] = json.dumps(response)
+    if fault is None:
+        verifier.mutation_order(rows, "session", "original")
+    else:
+        with pytest.raises(core.E2E1VerificationError):
+            verifier.mutation_order(rows, "session", "original")

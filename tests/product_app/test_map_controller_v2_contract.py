@@ -10,15 +10,16 @@ def _source() -> str:
 
 
 def test_independent_map_identity_and_readiness_guards() -> None:
-    result = subprocess.run(
-        ["node", "--test", str(Path(__file__).with_name("map_guard_independent_review.test.mjs"))],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        timeout=30,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
+    for filename in ("map_guard_independent_review.test.mjs", "map_presentation_edge_review.test.mjs"):
+        result = subprocess.run(
+            ["node", "--test", str(Path(__file__).with_name(filename))],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=30,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_camera_survives_editor_rerenders_and_size_changes() -> None:

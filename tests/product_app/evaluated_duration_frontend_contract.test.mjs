@@ -130,10 +130,10 @@ for (const [name, row] of [
 }
 assert.deepEqual(actual.preferred.impact.summary, {
   operation_count: 1,
-  evaluated_executable_count: 0,
-  draft_only_count: 1,
-  can_run_evaluated_preview: false,
-  blocking_codes: ["duration_mode_evaluation_not_supported"],
+  evaluated_executable_count: 1,
+  draft_only_count: 0,
+  can_run_evaluated_preview: true,
+  blocking_codes: [],
 });
 assert.equal(actual.mixed.impact.summary.can_run_evaluated_preview, true);
 assert.deepEqual(actual.mixed.impact.summary.blocking_codes, []);

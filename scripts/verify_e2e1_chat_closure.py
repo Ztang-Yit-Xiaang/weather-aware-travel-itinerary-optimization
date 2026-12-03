@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import xml.etree.ElementTree as ET
 from collections import Counter
 
@@ -37,11 +38,11 @@ NEGATIVE_MESSAGES = {
     "unsupported_lock": "Lock Stearns Wharf.",
     "unsupported_flexible": "Mark Stearns Wharf flexible.",
     "unsupported_move": "Move Stearns Wharf to day 7.",
-    "unsupported_route_feedback": "Reduce driving.",
     "unsupported_duration_mode": "Spend at least 60 minutes at Griffith Observatory.",
     "unsupported_structural_role": "Set Stearns Wharf role to lodging.",
 }
 NUMERIC_CLARIFICATIONS = {
+    "driving_limit": "Reduce driving.",
     "compound_duration": "Spend 1 hour 30 minutes at Stearns Wharf.",
     "alternative_duration": "Set Stearns Wharf duration to 60 or 90 minutes.",
 }
@@ -79,6 +80,12 @@ def numeric_clarification(row, parent):
         and bool(interpretation["intents"][0].get("clarification_question")),
         "numeric_clarification_missing",
     )
+    if row["case"] == "driving_limit":
+        question = interpretation["intents"][0]["clarification_question"].lower()
+        require(
+            "maximum daily driving" in question and "hours or minutes" in question,
+            "driving_limit_question_missing",
+        )
     require(
         session["draft"] == []
         and session["proposal"] is None
@@ -433,6 +440,57 @@ def journey_lifecycle_http(row, payload, records):
             )
 
 
+def undo_mutation_envelope(record, expected_revision, reason):
+    """Bind the current Undo wire to its idempotent committed mutation."""
+    request, result = json.loads(record["request_body_utf8"]), json.loads(record["response_body_utf8"])
+    mutation_receipt = result.get("mutation_receipt") if isinstance(result, dict) else None
+    session = result.get("session") if isinstance(result, dict) else None
+    require(
+        record["response_status_code"] == 200
+        and record["request_body_sha256"] == hashlib.sha256(record["request_body_utf8"].encode()).hexdigest()
+        and record["response_body_sha256"] == hashlib.sha256(record["response_body_utf8"].encode()).hexdigest()
+        and type(expected_revision) is int
+        and expected_revision >= 0
+        and isinstance(request, dict)
+        and set(request) == {"expected_revision", "mutation_id"}
+        and type(request["expected_revision"]) is int
+        and request["expected_revision"] == expected_revision
+        and isinstance(request["mutation_id"], str)
+        and re.fullmatch(r"mutation_[0-9a-f]{32}", request["mutation_id"]) is not None
+        and isinstance(result, dict)
+        and set(result) == {"undone", "session", "mutation_receipt"}
+        and isinstance(mutation_receipt, dict)
+        and isinstance(session, dict)
+        and all(
+            type(value) is int
+            for value in (
+                mutation_receipt.get("expected_revision"),
+                mutation_receipt.get("committed_revision"),
+                session.get("revision"),
+            )
+        )
+        and session["revision"] == expected_revision + 1
+        and mutation_receipt
+        == {
+            "mutation_id": request["mutation_id"],
+            "action": "undo",
+            "expected_revision": expected_revision,
+            "committed_revision": expected_revision + 1,
+            "request_sha256": hashlib.sha256(
+                json.dumps(
+                    {"action": "undo", "payload": request},
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    ensure_ascii=False,
+                    allow_nan=False,
+                ).encode("utf-8")
+            ).hexdigest(),
+        },
+        reason,
+    )
+    return request["mutation_id"], result
+
+
 def undo_selection_receipt(row, receipt, records, geography):
     """Recompute accepted selection from actual pre-Undo and mutation wire bodies."""
     phase = [record for record in records if record["phase"] == row["case"]]
@@ -463,15 +521,11 @@ def undo_selection_receipt(row, receipt, records, geography):
     )
     stops = {feature["properties"]["stop_id"]: feature["properties"] for feature in geography["stops"]["features"]}
     segments = {feature["properties"]["route_leg_id"] for feature in geography["validated_legs"]["features"]}
+    mutation_ids = set()
     for record in undos:
-        request, result = json.loads(record["request_body_utf8"]), json.loads(record["response_body_utf8"])
-        require(
-            record["response_status_code"] == 200
-            and record["request_body_sha256"] == hashlib.sha256(record["request_body_utf8"].encode()).hexdigest()
-            and record["response_body_sha256"] == hashlib.sha256(record["response_body_utf8"].encode()).hexdigest()
-            and request == {"expected_revision": before["revision"]},
-            "undo_selection_revision_unbound",
-        )
+        mutation_id, result = undo_mutation_envelope(record, before["revision"], "undo_selection_revision_unbound")
+        require(mutation_id not in mutation_ids, "undo_selection_revision_unbound")
+        mutation_ids.add(mutation_id)
         expected = {**before, "revision": before["revision"] + 1, "draft": before["draft"][:-1], "proposal": None}
         proposal = before.get("proposal") or {}
         if proposal.get("state") == "eligible":
@@ -584,7 +638,7 @@ def late_conversation_undo_race(row, payload, race, records, geography, ready):
         and undo["response_body_sha256"] == hashlib.sha256(undo["response_body_utf8"].encode()).hexdigest(),
         "late_read_undo_http_unbound",
     )
-    request, undone = json.loads(undo["request_body_utf8"]), json.loads(undo["response_body_utf8"])
+    _, undone = undo_mutation_envelope(undo, old["revision"], "late_read_revision_or_persistence_mismatch")
     current = undone["session"]
     require(
         old == race["before_undo"]["persisted_session"]
@@ -594,7 +648,6 @@ def late_conversation_undo_race(row, payload, race, records, geography, ready):
         and old["proposal"] == payload["proposal"]
         and type(old["revision"]) is int
         and type(current["revision"]) is int
-        and request == {"expected_revision": old["revision"]}
         and current["revision"] == old["revision"] + 1
         and current["draft"] == []
         and current["proposal"] is None

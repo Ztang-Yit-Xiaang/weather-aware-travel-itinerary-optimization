@@ -21,7 +21,7 @@ _REQUIRED = {
     "add_candidate": ("candidate_id", "destination_day"),
 }
 _SLOTS = ("intent_type", "target_stop_id", "candidate_id", "destination_day")
-_CAPABILITY_TYPES = frozenset((*_REQUIRED, "route_feedback", "replan_trip")) | TYPED_CHAT_OPERATIONS
+_CAPABILITY_TYPES = frozenset((*_REQUIRED, "route_feedback", "replan_trip", "remove_stop")) | TYPED_CHAT_OPERATIONS
 _PREFERENCE_PATTERNS = {
     "reduce_driving": r"(?:less|reduce|reduced|minimal|shorter)\s+driving",
     "reduce_contextual_risk": r"(?:less|reduce|reduced|lower)\s+(?:weather\s+)?risk|safer\s+(?:travel|route)",

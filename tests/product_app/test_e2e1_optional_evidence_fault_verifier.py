@@ -182,6 +182,26 @@ def fixture():
     after = deepcopy(before)
     del after["workspace"]["alternative_evidence"]["plan_optional"]
     selected = {"session": {**session, "selected_alternative_id": "plan_optional", "revision": 6}}
+    selection_request = {
+        "selected_alternative_id": "plan_optional",
+        "expected_revision": 5,
+        "mutation_id": "mutation_" + "a" * 32,
+    }
+    selected["mutation_receipt"] = {
+        "action": "selection",
+        "mutation_id": selection_request["mutation_id"],
+        "expected_revision": 5,
+        "committed_revision": 6,
+        "request_sha256": hashlib.sha256(
+            json.dumps(
+                {"action": "selection", "payload": selection_request},
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+                allow_nan=False,
+            ).encode("utf-8")
+        ).hexdigest(),
+    }
     maps = [
         {
             "renderedMapPlanId": plan["plan_id"],
@@ -274,7 +294,7 @@ def fixture():
             "/selection",
             selected,
             "select_optional",
-            request={"selected_alternative_id": "plan_optional", "expected_revision": 5},
+            request=selection_request,
         ),
     ]
     trip = hashlib.sha256(b"trip").hexdigest()[:32]
@@ -574,6 +594,10 @@ def test_raw_request_universe_rejects_missing_or_disconnected_responses(fault):
     lifecycle = {"installed_at": "2026-09-08T10:00:00Z", "finalized_at": "2026-09-08T10:00:10Z"}
     row = {
         "sequence": 1,
+        "resource_type": "fetch",
+        "is_navigation_request": False,
+        "is_main_frame_navigation": False,
+        "network_record": None,
         "phase": "generation_b_reload",
         "method": "GET",
         "url": verifier.BASE_URL + "/api/health",
@@ -623,6 +647,71 @@ def test_raw_request_universe_rejects_missing_or_disconnected_responses(fault):
         verifier.raw_http_contract([row], records, [lifecycle, lifecycle])
 
 
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "status200",
+        "status202",
+        "navigation",
+        "document",
+        "missing_type",
+        "finished",
+        "callback_phase",
+        "owner_phase",
+        "foreign_api",
+        "omitted_raw",
+        "late_failure",
+        "unfinished_success",
+    ],
+)
+def test_private_generations_only_allow_proved_non_navigation_206_cancellations(tmp_path, fault):
+    from test_e2e1_network_observations_verifier import BASE, cohort_inputs, cohort_requests, write_cohort
+
+    data, expected, lifecycles = cohort_inputs(tmp_path, generations=True)
+    requests, records = cohort_requests(tmp_path, data)
+    for row in [*requests, *records, *data["network_config_index.json"], *data["network_observations.json"]]:
+        if row["phase"] == "generation_b":
+            row["phase"] = "generation_b_reload"
+    for index, record in enumerate(records, 1):
+        (tmp_path / f"http_{index:03d}.json").write_text(json.dumps(record), encoding="utf-8")
+    failed = requests[1]
+    if fault in {"status200", "status202"}:
+        failed["status"] = 200 if fault == "status200" else 202
+    elif fault == "navigation":
+        failed["is_navigation_request"] = True
+    elif fault == "document":
+        failed["resource_type"] = failed["network_record"]["resource_type"] = "document"
+    elif fault == "missing_type":
+        del failed["resource_type"]
+    elif fault == "finished":
+        failed["finished_at"] = failed["failed_at"]
+    elif fault == "callback_phase":
+        failed["network_record"]["phase"] = "generation_b"
+    elif fault == "owner_phase":
+        failed["phase"] = "generation_b_reload"
+    elif fault == "foreign_api":
+        failed["url"] = failed["network_record"]["url"] = BASE + "/api/sessions/foreign/accept"
+    elif fault == "omitted_raw":
+        data["network_observations.json"] = data["network_observations.json"][1:]
+    elif fault == "late_failure":
+        failed["failed_at"] = "2026-09-08T16:00:07+00:00"
+    elif fault == "unfinished_success":
+        requests[0]["finished_at"] = None
+    write_cohort(tmp_path, data)
+
+    def verify():
+        cancelled = core._verify_cohort_map_network(tmp_path, BASE, expected, lifecycles=lifecycles, requests=requests)
+        verifier.raw_http_contract(requests, records, list(lifecycles.values()), cancelled)
+        return cancelled
+
+    if fault:
+        with pytest.raises((core.E2E1VerificationError, KeyError)):
+            verify()
+    else:
+        assert verify() == frozenset({2, 4})
+
+
 def test_fault_projection_is_explicit_and_never_credits_natural_or_original_branch():
     import e2e1_runtime_gate_coverage as coverage
 
@@ -660,3 +749,117 @@ def test_old_original_wording_cannot_describe_accepted_baseline():
     value["compare_labels"]["baseline_heading"] = "Original route"
     with pytest.raises(core.E2E1VerificationError, match="compare_baseline_label_misleading"):
         verifier.semantic_contract(value, events, records, patch)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "missing_receipt",
+        "wrong_action",
+        "wrong_id",
+        "wrong_digest",
+        "missing_request_id",
+        "invalid_id_format",
+        "request_extra_resigned",
+        "receipt_extra",
+        "receipt_missing_field",
+        "bool_request_revision_resigned",
+        "bool_session_revision_resigned",
+        "bool_receipt_expected",
+        "bool_receipt_committed",
+        "negative_revision_resigned",
+        "skipped_revision_resigned",
+        "selection_mismatch_resigned",
+        "request_edit_without_resign",
+        "accepted_parent_changed",
+        "owner_changed",
+        "draft_changed",
+    ],
+)
+def test_post_restart_selection_binds_full_mutation_envelope(fault):
+    value, _, records, _, _ = fixture()
+    session = deepcopy(value["initial"]["session"])
+    session["revision"] = 0
+    pointer = value["acceptance"]["result"]["pointer"]
+    row = deepcopy(records[-1])
+    request = json.loads(row["request_body_utf8"])
+    response = json.loads(row["response_body_utf8"])
+    request["expected_revision"] = 0
+    response["session"]["revision"] = 1
+    receipt = response["mutation_receipt"]
+
+    def resign():
+        receipt.update(
+            mutation_id=request.get("mutation_id"),
+            expected_revision=request["expected_revision"],
+            committed_revision=response["session"]["revision"],
+            request_sha256=hashlib.sha256(
+                json.dumps(
+                    {"action": "selection", "payload": request},
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    ensure_ascii=False,
+                    allow_nan=False,
+                ).encode("utf-8")
+            ).hexdigest(),
+        )
+
+    resign()
+    if fault == "missing_receipt":
+        response.pop("mutation_receipt")
+    elif fault == "wrong_action":
+        receipt["action"] = "operations"
+    elif fault == "wrong_id":
+        receipt["mutation_id"] = "mutation_" + "b" * 32
+    elif fault == "wrong_digest":
+        receipt["request_sha256"] = "0" * 64
+    elif fault == "missing_request_id":
+        request.pop("mutation_id")
+        resign()
+    elif fault == "invalid_id_format":
+        request["mutation_id"] = "not_a_mutation_id"
+        resign()
+    elif fault == "request_extra_resigned":
+        request["unknown_metadata"] = "still not allowed when signed"
+        resign()
+    elif fault == "receipt_extra":
+        receipt["unknown_metadata"] = "not part of receipt"
+    elif fault == "receipt_missing_field":
+        receipt.pop("action")
+    elif fault == "bool_request_revision_resigned":
+        request["expected_revision"] = False
+        resign()
+    elif fault == "bool_session_revision_resigned":
+        response["session"]["revision"] = True
+        resign()
+    elif fault == "bool_receipt_expected":
+        receipt["expected_revision"] = False
+    elif fault == "bool_receipt_committed":
+        receipt["committed_revision"] = True
+    elif fault == "negative_revision_resigned":
+        session["revision"] = request["expected_revision"] = -1
+        response["session"]["revision"] = 0
+        resign()
+    elif fault == "skipped_revision_resigned":
+        response["session"]["revision"] = 2
+        resign()
+    elif fault == "selection_mismatch_resigned":
+        request["selected_alternative_id"] = "different_target"
+        resign()
+    elif fault == "request_edit_without_resign":
+        request["selected_alternative_id"] = "different_target"
+        response["session"]["selected_alternative_id"] = "different_target"
+    elif fault == "accepted_parent_changed":
+        response["session"]["accepted_plan_id"] = "foreign_parent"
+    elif fault == "owner_changed":
+        response["session"]["session_id"] = "foreign_session"
+    elif fault == "draft_changed":
+        response["session"]["draft"] = [{"type": "replace_nearby"}]
+    row["request_body_utf8"] = json.dumps(request)
+    row["response_body_utf8"] = json.dumps(response)
+    if fault:
+        with pytest.raises(core.E2E1VerificationError):
+            verifier.post_restart_contract([row], session, pointer)
+    else:
+        verifier.post_restart_contract([row], session, pointer)

@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import re
-from pathlib import Path
+from datetime import datetime
+from pathlib import Path, PurePosixPath
+from urllib.parse import parse_qs, urlsplit
+from zipfile import BadZipFile, ZipFile, is_zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 CONTROL_GATE = "runtime_enabled_control_inventory_receipt_missing"
@@ -39,6 +43,9 @@ class Receipts:
         self.used = []
 
     def read(self, mode, relative):
+        return json.loads(self.read_bytes(mode, relative))
+
+    def read_bytes(self, mode, relative):
         suite = self.suites.get(mode, {})
         verification = suite.get("verification") or {}
         if self.directory is None or suite.get("status") != "passed" or verification.get("verified") is not True:
@@ -75,7 +82,7 @@ class Receipts:
                 "verified_manifest_sha256": verification["manifest_sha256"],
             }
         )
-        return json.loads(value)
+        return value
 
 
 def require(condition, code):
@@ -295,6 +302,1253 @@ def negative_gate(receipts, variants):
     }
 
 
+INTEREST_CONTROLS = {
+    "interest_regions_open",
+    "interest_regions_explore",
+    "interest_regions_refresh",
+    "interest_places_browse",
+    "interest_region_whole",
+    "interest_place_scope",
+    "interest_place_select",
+    "interest_regions_close",
+    "interest_preference_change",
+    "interest_mass_change",
+    "interest_place_selector",
+    "interest_place_explore",
+    "interest_places_refresh",
+    "interest_regions_retry",
+    "interest_search_area",
+    "interest_search_radius",
+}
+JOURNAL_CONTROLS = {
+    "refresh_current_workspace",
+    "refresh_protected_workspace",
+    "check_saved_action",
+    "retry_saved_action",
+    "cancel_pending_action",
+}
+DOMAIN_CONTROLS = {
+    **dict.fromkeys(INTEREST_CONTROLS, "control-interest-v1"),
+    **dict.fromkeys(JOURNAL_CONTROLS, "control-journal-recovery-v1"),
+    "retry_draft_impact": "control-draft-impact-recovery-v1",
+    "evidence_download": "control-evidence-download-v1",
+}
+
+
+def control_artifact(receipts, prefix, name, *, binary=False):
+    require(
+        isinstance(name, str)
+        and name
+        and "\\" not in name
+        and ":" not in name
+        and not PurePosixPath(name).is_absolute()
+        and ".." not in PurePosixPath(name).parts,
+        "control_artifact_context_escape",
+    )
+    value = (receipts.read_bytes if binary else receipts.read)("capability-controls", prefix + name)
+    if (
+        not binary
+        and isinstance(value, dict)
+        and value.get("schema_version")
+        in {
+            "e2e1-product-http-io-v1",
+            "e2e1-served-source-http-v1",
+        }
+    ):
+        is_source = value["schema_version"] == "e2e1-served-source-http-v1"
+        require(
+            urlsplit(value["url"]).path.startswith("/static/js/" if is_source else "/api/"),
+            "control_http_source_api_scope_mixed",
+        )
+        index_value = receipts.read(
+            "capability-controls", prefix + ("source_http_index.json" if is_source else "http_index.json")
+        )
+        index = index_value["records"] if is_source else index_value
+        matching = [item for item in index if item["file"] == name]
+        require(len(matching) == 1, "control_http_index_unbound")
+        if is_source:
+            require(
+                matching[0]["path"] == urlsplit(value["url"]).path
+                and matching[0]["page_role"] == value["page_role"]
+                and index_value["latest"].get(matching[0]["path"]) == name,
+                "control_source_index_unbound",
+            )
+        else:
+            require(
+                all(matching[0][key] == value[key] for key in ("phase", "method", "url"))
+                and matching[0]["status"] == value["response_status_code"],
+                "control_http_index_unbound",
+            )
+    return value
+
+
+def resolve_map_sources(surface, receipts, prefix):
+    require(surface.get("map_source_capture_schema") == "map-style-data-files-v1", "map_source_capture_schema_invalid")
+    sources, references = surface.get("sources"), surface.get("source_data_files")
+    require(
+        isinstance(sources, dict)
+        and isinstance(references, dict)
+        and set(sources) == set(references)
+        and all(isinstance(identifier, str) and identifier for identifier in sources),
+        "map_source_reference_ids_unbound",
+    )
+    resolved = {}
+    for identifier, source in sources.items():
+        reference = references[identifier]
+        require(
+            isinstance(source, dict) and source.get("type") == "geojson" and "data" not in source,
+            "map_source_inline_or_config_invalid",
+        )
+        require(
+            isinstance(reference, dict)
+            and set(reference) == {"file", "sha256", "bytes"}
+            and isinstance(reference["sha256"], str)
+            and re.fullmatch(r"[0-9a-f]{64}", reference["sha256"]) is not None
+            and type(reference["bytes"]) is int
+            and reference["bytes"] > 0
+            and reference["file"] == "mapdata_" + reference["sha256"][:24] + ".json",
+            "map_source_reference_metadata_invalid",
+        )
+        try:
+            raw = control_artifact(receipts, prefix, reference["file"], binary=True)
+        except FileNotFoundError as error:
+            raise ReceiptError("map_source_data_file_missing") from error
+        require(
+            len(raw) == reference["bytes"] and hashlib.sha256(raw).hexdigest() == reference["sha256"],
+            "map_source_data_bytes_unbound",
+        )
+        try:
+            data = json.loads(raw.decode("utf-8"))
+            canonical = json.dumps(
+                data, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+            ).encode("utf-8")
+        except (UnicodeError, ValueError) as error:
+            raise ReceiptError("map_source_data_json_invalid") from error
+        require(raw == canonical, "map_source_data_not_canonical")
+        require(
+            isinstance(data, dict)
+            and data.get("type") == "FeatureCollection"
+            and isinstance(data.get("features"), list),
+            "map_source_data_not_feature_collection",
+        )
+        for feature in data["features"]:
+            require(
+                isinstance(feature, dict)
+                and feature.get("type") == "Feature"
+                and "properties" in feature
+                and isinstance(feature["properties"], (dict, type(None)))
+                and "geometry" in feature
+                and isinstance(feature["geometry"], (dict, type(None))),
+                "map_source_data_feature_invalid",
+            )
+            geometry = feature["geometry"]
+            if geometry is not None:
+                require(
+                    isinstance(geometry.get("type"), str)
+                    and geometry["type"]
+                    in {
+                        "Point",
+                        "MultiPoint",
+                        "LineString",
+                        "MultiLineString",
+                        "Polygon",
+                        "MultiPolygon",
+                        "GeometryCollection",
+                    }
+                    and isinstance(
+                        geometry.get("geometries" if geometry["type"] == "GeometryCollection" else "coordinates"), list
+                    ),
+                    "map_source_data_geometry_invalid",
+                )
+        resolved[identifier] = {**source, "data": data}
+    return {**surface, "sources": resolved}
+
+
+def control_http(record):
+    from verify_e2e1_vertical_slice import E2E1VerificationError, _verify_product_http_capture
+
+    try:
+        _verify_product_http_capture(record)
+    except E2E1VerificationError as error:
+        raise ReceiptError("control_http_bytes_invalid") from error
+    return json.loads(record["response_body_utf8"])
+
+
+def control_stamp(value):
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    require(parsed.tzinfo is not None, "control_fault_timestamp_without_zone")
+    return parsed.timestamp()
+
+
+def delivery_fault(fault, row, receipts, prefix, *, method, path, boundary):
+    require(
+        fault["schema_version"] == "native-delivery-fault-v1" and fault["context"] == row["context"],
+        "control_delivery_fault_context_invalid",
+    )
+    call = fault["call"]
+    require(
+        call["method"] == method
+        and call["path"] == path
+        and urlsplit(call["url"]).path == path
+        and call["boundary"] == boundary
+        and call["response_substituted"] is False
+        and control_stamp(call["armed_at"])
+        <= control_stamp(call["requested_at"])
+        <= control_stamp(call["failed_at"])
+        <= control_stamp(fault["recorded_at"]),
+        "control_delivery_fault_not_actual_boundary",
+    )
+    captured = [control_artifact(receipts, prefix, name) for name in fault.get("http_files", [])]
+    wire = [
+        record
+        for record in captured
+        if record["method"] == method
+        and urlsplit(record["url"]).path == path
+        and record["request_body_utf8"] == call["request_body_utf8"]
+    ]
+    if boundary == "before_send":
+        require(
+            not wire
+            and all(
+                call[key] is None
+                for key in (
+                    "dispatch_at",
+                    "response_status",
+                    "response_body_utf8",
+                    "body_completed_at",
+                    "application_json_read_at",
+                )
+            ),
+            "control_before_send_was_dispatched",
+        )
+    else:
+        require(
+            len(wire) == 1
+            and wire[0]["response_status_code"] == call["response_status"] == 200
+            and wire[0]["response_body_utf8"] == call["response_body_utf8"]
+            and control_stamp(call["requested_at"])
+            <= control_stamp(call["dispatch_at"])
+            <= control_stamp(call["body_completed_at"])
+            <= control_stamp(call["application_json_read_at"])
+            <= control_stamp(call["failed_at"]),
+            "control_before_body_wire_or_chronology_invalid",
+        )
+        control_http(wire[0])
+    return call
+
+
+def control_identity(row, parent, *, revision_changes=False):
+    before, after = row["session_before"], row["session_after"]
+    require(
+        all(before[key] == after[key] for key in ("session_id", "run_id", "trip_id", "accepted_plan_id", "draft"))
+        and before["accepted_plan_id"] == parent["active_plan_id"]
+        and row["draft"] == after["draft"]
+        and type(before["revision"]) is int
+        and type(after["revision"]) is int
+        and (after["revision"] >= before["revision"] if revision_changes else after["revision"] == before["revision"]),
+        "control_session_or_draft_changed",
+    )
+
+
+def installed_control_surface(surface, session):
+    revisions = [
+        match[1] for value in surface["context_chip_values"] if (match := re.fullmatch(r"Revision (\d+)", value))
+    ]
+    count = len(session["draft"])
+    require(
+        surface["session"] == session
+        and revisions == [str(session["revision"])]
+        and surface["selected_day"] == str(session["selected_day"])
+        and surface["draft_count_text"].strip() == f"{count} draft {'change' if count == 1 else 'changes'}",
+        "control_primary_dom_session_not_installed",
+    )
+
+
+def interest_control(row, records, receipts, prefix, parent):
+    semantic, kind = row["semantic"], row["binding_id"]
+    before = resolve_map_sources(semantic["before"], receipts, prefix)
+    after = resolve_map_sources(semantic["after"], receipts, prefix)
+    control_identity(row, parent)
+    installed_control_surface(before, row["session_before"])
+    installed_control_surface(after, row["session_after"])
+    for surface in (before, after):
+        require(
+            all(
+                surface["map_ack"][key] == parent[key]
+                for key in (
+                    "active_plan_id",
+                    "active_plan_content_hash",
+                    "rendered_map_plan_id",
+                    "rendered_geometry_hash",
+                    "rendered_marker_ids",
+                )
+            ),
+            "interest_map_identity_changed",
+        )
+    require(all(record["method"] == "GET" for record in records.values()), "interest_action_mutated_workspace")
+    fetching = kind in {
+        "interest_regions_open",
+        "interest_regions_explore",
+        "interest_regions_refresh",
+        "interest_places_refresh",
+        "interest_regions_retry",
+        "interest_preference_change",
+        "interest_search_area",
+        "interest_search_radius",
+    }
+    name = semantic["response_file"] if fetching else semantic["basis_response_file"]
+    require(not fetching or name in records, "interest_response_not_in_action")
+    record = control_artifact(receipts, prefix, name)
+    payload = control_http(record)
+    url = urlsplit(record["url"])
+    query = parse_qs(url.query, keep_blank_values=True)
+    require(all(len(value) == 1 for value in query.values()), "interest_query_ambiguous")
+    query = {key: value[0] for key, value in query.items()}
+    required_query = {
+        "expected_revision",
+        "day",
+        "route_leg_id",
+        "nature_preference",
+        "plan_id",
+        "max_detour_minutes",
+        "radius_km",
+        "search_area",
+    }
+    require(
+        required_query <= query.keys() <= required_query | {"focus_stop_id", "replacement_target_id", "refresh_places"},
+        "interest_query_fields_changed",
+    )
+    session = row["session_after"]
+    surface = before if kind in {"interest_regions_close", "interest_place_explore"} else after
+    require(
+        record["method"] == "GET"
+        and record["response_status_code"] == 200
+        and url.path == f"/api/sessions/{session['session_id']}/map/interest-regions"
+        and payload["schema_version"] == "product-interest-regions-v1"
+        and payload["session_id"] == session["session_id"]
+        and payload["session_revision"] == session["revision"]
+        and payload["accepted_plan_id"] == parent["active_plan_id"]
+        and payload["accepted_plan_content_hash"] == parent["active_plan_content_hash"]
+        and payload["exploration_plan_id"] == surface["map_ack"]["active_plan_id"]
+        and payload["exploration_plan_content_hash"] == surface["map_ack"]["active_plan_content_hash"]
+        and payload["plan_scope"] == "accepted"
+        and query["expected_revision"] == str(session["revision"])
+        and query["plan_id"] == payload["exploration_plan_id"]
+        and int(query["day"]) == payload["context"]["day"] == session["selected_day"]
+        and query["route_leg_id"] == payload["context"]["route_leg_id"] == session["selected_segment_id"]
+        and float(query["nature_preference"]) == payload["nature_preference"] == float(surface["preference"])
+        and float(query["radius_km"]) == payload["search_context"]["radius_km"] == float(surface["radius"])
+        and query["search_area"] == payload["search_context"]["area_mode"] == surface["area"]
+        and query.get("focus_stop_id", payload["search_context"]["stop_id"]) == payload["search_context"]["stop_id"]
+        and query.get("replacement_target_id") == payload["context"]["replacement_target_id"],
+        "interest_response_context_unbound",
+    )
+    require(
+        payload["candidate_universe"]["truncated"] is False
+        and payload["candidate_universe"]["count"] == len(payload["poi_predictions"])
+        and payload["model"]["calibration_status"] == "not_calibrated"
+        and "not calibrated" in surface["status"].lower(),
+        "interest_uncertainty_disclosure_missing",
+    )
+    fixture = control_artifact(receipts, prefix, semantic["provider_fixture_file"])
+    state = str(fixture["state_root"]).replace("\\", "/").rstrip("/")
+    installed = json.loads(fixture["fault_utf8"])
+    installed_at, restored_at = control_stamp(fixture["installed_at"]), control_stamp(fixture["restored_at"])
+    state_path = Path(state)
+    private_state_scope = (
+        state_path.is_absolute()
+        and state_path.is_relative_to(ROOT / "tmp")
+        and ".." not in state_path.parts
+        and state_path.name == "state"
+        and re.fullmatch(r"e2e1-run-[A-Za-z0-9_-]+", state_path.parent.name) is not None
+    )
+    isolation = receipts.read("capability-controls", "provider_isolation.json")
+    disclosure = " ".join(surface["disclosure"]).lower()
+    require(
+        fixture["schema_version"] == "task-private-nearby-cooldown-v1"
+        and fixture["context"] == row["context"]
+        and private_state_scope
+        and str(fixture["path"]).replace("\\", "/") == state + "/nearby_places/provider.json"
+        and fixture["server_state_root"] == fixture["state_root"]
+        and fixture["disposable_server_flag"] == "1"
+        and type(fixture["server_pid"]) is int
+        and fixture["server_pid"] > 0
+        and isolation["schema_version"] == "e2e1-provider-isolation-v1"
+        and isolation["scope"] == "application_server"
+        and isolation["process_id"] == fixture["server_pid"]
+        and isolation["finalized"] is True
+        and isolation["server_started"] is True
+        and isolation["server_stopped"] is True
+        and isolation["actual_adapter"] == "DeterministicCopilotAdapter"
+        and isolation["api_key_disabled"] is True
+        and isolation["failure_code"] is None
+        and isolation["blocked_attempts"] == []
+        and isolation["sent_provider_calls"] == 0
+        and control_stamp(isolation["installed_at"])
+        <= installed_at
+        <= restored_at
+        <= control_stamp(isolation["finalized_at"])
+        and urlsplit(fixture["base_url"]).netloc == url.netloc
+        and url.hostname in {"127.0.0.1", "localhost"}
+        and fixture["restore_matches_original"] is True
+        and fixture["original_sha256"]
+        == fixture["restored_sha256"]
+        == (
+            hashlib.sha256(fixture["original_utf8"].encode()).hexdigest()
+            if fixture["original_utf8"] is not None
+            else None
+        )
+        and fixture["before_restore_utf8"] == fixture["fault_utf8"]
+        and fixture["before_restore_sha256"]
+        == fixture["fault_sha256"]
+        == hashlib.sha256(fixture["fault_utf8"].encode()).hexdigest()
+        and installed_at <= restored_at < installed["next_attempt_at"] <= installed_at + 86400
+        and all(installed_at <= event["at"] / 1000 <= restored_at for event in row["trusted_events"])
+        and installed["error_code"] == "nearby_refresh_cooldown"
+        and payload["place_data"]["status"] == "bundled_fallback"
+        and payload["place_data"]["error_code"] == installed["error_code"]
+        and payload["place_data"]["cache_persisted"] is False
+        and "saved place catalog" in disclosure
+        and "online refresh is temporarily paused" in disclosure,
+        "interest_private_fallback_fixture_unbound",
+    )
+    points = {point["place_id"]: point for point in payload["poi_predictions"]}
+    require(len(points) == len(payload["poi_predictions"]), "interest_duplicate_place")
+    expected_points = {
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "geometry": {
+                    "type": "Point",
+                    "coordinates": [point["display_coordinate"]["longitude"], point["display_coordinate"]["latitude"]],
+                },
+                "properties": {
+                    "place_id": point["place_id"],
+                    "name": point["name"],
+                    "probability": point["interest_probability_mean"],
+                },
+            }
+            for point in points.values()
+        ],
+    }
+    require(
+        surface["sources"].get("interest-pois", {}).get("data") == expected_points, "interest_rendered_points_unbound"
+    )
+    required_points = {
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "geometry": {"type": "Point", "coordinates": point["coordinate"]},
+                "properties": {"place_id": point["place_id"], "conflict_status": point["conflict_status"]},
+            }
+            for point in payload["required_points"]
+            if point.get("coordinate")
+        ],
+    }
+    require(
+        surface["sources"].get("interest-required", {}).get("data") == required_points,
+        "interest_required_markers_unbound",
+    )
+    if payload["surface"]["status"] == "ready":
+        boundary = [layer for layer in surface["layers"] if layer["id"] == "interest-region-boundary"]
+        require(
+            surface["sources"].get("interest-density", {}).get("data") == payload["surface"]["density_geojson"]
+            and surface["sources"].get("interest-regions", {}).get("data") == payload["surface"]["regions_geojson"]
+            and len(boundary) == 1
+            and boundary[0]["filter"] == ["==", ["get", "mass_level"], float(surface["mass"])]
+            and float(surface["mass"]) in {0.5, 0.8, 0.95},
+            "interest_rendered_surface_unbound",
+        )
+    else:
+        require(
+            payload["surface"]["status"] == "unavailable"
+            and all(
+                payload["surface"][key] == {"type": "FeatureCollection", "features": []}
+                for key in ("density_geojson", "regions_geojson")
+            )
+            and not any(key in surface["sources"] for key in ("interest-density", "interest-regions"))
+            and (
+                "unavailable" in surface["status"].lower()
+                if points
+                else surface["visible_place_ids"] == []
+                and " · 0 places · " in surface["status"]
+                and "no nearby places are recorded for this route yet" in surface["status"].lower()
+            ),
+            "interest_unavailable_surface_misrepresented",
+        )
+    if kind == "interest_regions_close":
+        require(
+            before["layer_pressed"] == "true"
+            and after["layer_pressed"] == "false"
+            and after["panel_visible"] is False
+            and after["selected_place"] is None
+            and not any(key.startswith("interest-") for key in after["sources"])
+            and before["sources"].get("v2-exploratory-pin") == after["sources"].get("v2-exploratory-pin"),
+            "interest_close_failed",
+        )
+    else:
+        require(after["layer_pressed"] == "true" and after["panel_visible"] is True, "interest_panel_not_open")
+    if fetching:
+        require(after["selected_place"] in {None, ""}, "interest_fetch_retained_stale_selection")
+    if kind == "interest_places_refresh":
+        require(query.get("refresh_places") == "true", "interest_refresh_not_requested")
+    changes = {
+        "interest_preference_change": ("preference", {"-1", "0", "1"}),
+        "interest_mass_change": ("mass", {"0.5", "0.8", "0.95"}),
+        "interest_search_area": ("area", {"visitor_area", "itinerary_pin"}),
+        "interest_search_radius": ("radius", {"1", "2", "5", "10"}),
+        "interest_place_scope": ("scope", {"all", "region"}),
+    }
+    if kind in changes:
+        key, allowed = changes[kind]
+        require(
+            after[key] in allowed and before[key] != after[key] and after[key] == row["input"]["select_value"],
+            "interest_selected_value_not_applied",
+        )
+    if kind == "interest_place_scope":
+        from shapely.geometry import Point, shape
+
+        region = next(
+            (
+                feature
+                for feature in payload["surface"]["regions_geojson"]["features"]
+                if feature["properties"]["mass_level"] == float(after["mass"])
+            ),
+            None,
+        )
+        visible = (
+            points.values()
+            if after["scope"] == "all" or region is None
+            else [
+                point
+                for point in points.values()
+                if shape(region["geometry"]).covers(
+                    Point(point["display_coordinate"]["longitude"], point["display_coordinate"]["latitude"])
+                )
+            ]
+        )
+        require(
+            len(after["visible_place_ids"]) == len(set(after["visible_place_ids"]))
+            and set(after["visible_place_ids"]) == {point["place_id"] for point in visible},
+            "interest_scope_list_not_applied",
+        )
+    if kind in {"interest_place_select", "interest_place_selector"}:
+        selected = (
+            row["input_attributes"].get("data-interest-place")
+            if kind == "interest_place_select"
+            else row["input"]["select_value"]
+        )
+        require(
+            selected in points
+            and after["selected_place"] == selected
+            and points[selected]["name"] in after["selected_place_detail"],
+            "interest_selected_place_unbound",
+        )
+    if kind == "interest_region_whole":
+        require(
+            before["selected_place"] in points and after["selected_place"] == "", "interest_whole_region_not_restored"
+        )
+    if kind == "interest_places_browse":
+        require(after["focused_element_id"] == "interest-place-search", "interest_browse_focus_missing")
+    if kind == "interest_place_explore":
+        selected = before["selected_place"]
+        require(selected in points, "interest_exploration_selection_unknown")
+        require(
+            before["layer_pressed"] == "true"
+            and before["panel_visible"] is True
+            and row["selector"] == "#explore-interest-place"
+            and row["input_attributes"].get("id") == "explore-interest-place"
+            and row["dom_result"]["visible"] is True
+            and row["dom_result"]["attributes"].get("id") == "check-road-access"
+            and after["selected_place"] == selected
+            and all(after[key] == before[key] for key in ("preference", "mass", "scope"))
+            and all(after[key] in {None, before[key]} for key in ("area", "radius"))
+            and {key: value for key, value in after["sources"].items() if key.startswith("interest-")}
+            == {key: value for key, value in before["sources"].items() if key.startswith("interest-")}
+            and [layer for layer in after["layers"] if layer["id"].startswith("interest-")]
+            == [layer for layer in before["layers"] if layer["id"].startswith("interest-")],
+            "interest_exploration_after_context_unbound",
+        )
+        expected = {
+            "type": "FeatureCollection",
+            "features": [
+                {
+                    "type": "Feature",
+                    "geometry": {
+                        "type": "Point",
+                        "coordinates": [
+                            points[selected]["display_coordinate"]["longitude"],
+                            points[selected]["display_coordinate"]["latitude"],
+                        ],
+                    },
+                    "properties": {"interaction_state": "exploratory", "validation_status": "raw_coordinate_only"},
+                }
+            ],
+        }
+        require(
+            after["sources"].get("v2-exploratory-pin", {}).get("data") == expected
+            and before["sources"].get("v2-exploratory-pin") != after["sources"].get("v2-exploratory-pin"),
+            "interest_exploration_not_exact_place",
+        )
+    if kind == "interest_regions_retry":
+        fault = control_artifact(receipts, prefix, semantic["fault_file"])
+        call = delivery_fault(fault, row, receipts, prefix, method="GET", path=url.path, boundary="before_body")
+        clicks = [
+            event
+            for event in row["trusted_events"]
+            if event.get("trusted") is True
+            and event.get("type") == "click"
+            and any(ancestor.get("id") == "retry-interest-regions" for ancestor in event.get("ancestors", []))
+        ]
+        # The caller has independently checked the visible/enabled phase_before inventory.
+        require(
+            row["selector"] == "#retry-interest-regions"
+            and row["input_attributes"].get("id") == "retry-interest-regions"
+            and before["panel_visible"] is True
+            and before["layer_pressed"] == "true"
+            and len(clicks) == 1
+            and type(clicks[0].get("at")) is int
+            and control_stamp(fault["recorded_at"]) <= clicks[0]["at"] / 1000
+            and call["url"] == record["url"]
+            and not set(fault["http_files"]) & set(row["http_files"]),
+            "interest_retry_fault_unproved",
+        )
+
+
+def control_mutation_receipt(receipt, request, action):
+    require(
+        isinstance(request.get("mutation_id"), str)
+        and re.fullmatch(r"mutation_[0-9a-f]{32}", request["mutation_id"]) is not None
+        and type(request.get("expected_revision")) is int
+        and request["expected_revision"] >= 0
+        and set(receipt) == {"mutation_id", "action", "request_sha256", "expected_revision", "committed_revision"}
+        and type(receipt["expected_revision"]) is int
+        and type(receipt["committed_revision"]) is int
+        and receipt
+        == {
+            "mutation_id": request["mutation_id"],
+            "action": action,
+            "expected_revision": request["expected_revision"],
+            "committed_revision": request["expected_revision"] + 1,
+            "request_sha256": hashlib.sha256(
+                json.dumps(
+                    {"action": action, "payload": request},
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    ensure_ascii=False,
+                    allow_nan=False,
+                ).encode()
+            ).hexdigest(),
+        },
+        "control_mutation_receipt_unbound",
+    )
+
+
+def current_impact_read(record, session, parent):
+    payload = control_http(record)
+    require(
+        record["method"] == "POST"
+        and record["response_status_code"] == 200
+        and urlsplit(record["url"]).path == f"/api/sessions/{session['session_id']}/draft/impact-preview"
+        and json.loads(record["request_body_utf8"]) == {"expected_revision": session["revision"]}
+        and payload["schema_version"] == "product-draft-impact-preview-v1"
+        and payload["session_id"] == session["session_id"]
+        and payload["session_revision"] == session["revision"]
+        and payload["parent_plan_id"] == parent["active_plan_id"]
+        and payload["parent_plan_content_hash"] == parent["active_plan_content_hash"]
+        and payload["summary"]["operation_count"] == len(session["draft"]),
+        "control_impact_not_current_read",
+    )
+    return payload
+
+
+def journal_control(row, records, receipts, prefix, parent):
+    semantic, kind = row["semantic"], row["binding_id"]
+    before, after = row["session_before"], row["session_after"]
+    control_identity(row, parent, revision_changes=True)
+    installed_control_surface(semantic["dom_before"], before)
+    installed_control_surface(semantic["dom_after"], after)
+    fault = control_artifact(receipts, prefix, semantic["fault_file"])
+    journal_before, journal_after = semantic["journal_before"], semantic["journal_after"]
+    require(
+        fault["context"] == row["context"]
+        and journal_after["raw"] is None
+        and journal_after["parsed"] is None
+        and journal_after["tab_raw"] is None
+        and journal_after["persistent_raw"] is None
+        and semantic["dom_before"]["recovery"]["visible"] is True
+        and semantic["dom_after"]["recovery"]["visible"] is False,
+        "journal_fault_or_disposition_unproved",
+    )
+    names = list(records)
+    for field in ("request_files", "resolution_files", "release_files"):
+        require(
+            isinstance(semantic[field], list) and len(semantic[field]) == len(set(semantic[field])),
+            "journal_duplicate_http_reference",
+        )
+        names.extend(semantic[field])
+    related = {name: control_artifact(receipts, prefix, name) for name in dict.fromkeys(names)}
+    index = control_artifact(receipts, prefix, "http_index.json")
+    order = {item["file"]: ordinal for ordinal, item in enumerate(index)}
+    calls = [related[name] for name in sorted(related, key=order.__getitem__)]
+    base = f"/api/sessions/{after['session_id']}"
+    for record in calls:
+        control_http(record)
+        require(
+            urlsplit(record["url"]).path == base or urlsplit(record["url"]).path.startswith(base + "/"),
+            "journal_foreign_session_http",
+        )
+        if record["method"] == "POST" and urlsplit(record["url"]).path == base + "/draft/impact-preview":
+            current_impact_read(record, after, parent)
+    snapshots = [
+        control_http(record)
+        for record in calls
+        if record["method"] == "GET" and urlsplit(record["url"]).path == base and record["response_status_code"] == 200
+    ]
+    workspace = semantic["workspace_after"]
+    require(
+        any(value.get("session") == after and value.get("workspace") == workspace for value in snapshots)
+        and workspace["accepted_plan_pointer"]["accepted_plan_id"] == parent["active_plan_id"],
+        "journal_authoritative_workspace_missing",
+    )
+    if kind == "refresh_current_workspace":
+        call = delivery_fault(fault, row, receipts, prefix, method="GET", path=base, boundary="before_body")
+        client = fault["client_session_before"]
+        candidates = [
+            record
+            for record in calls
+            if record["method"] == "POST"
+            and urlsplit(record["url"]).path == base + "/selection"
+            and record.get("page_role") == "secondary"
+        ]
+        require(len(candidates) == 1 and journal_before["raw"] is None, "stale_refresh_no_external_selection")
+        selection = candidates[0]
+        request, result = json.loads(selection["request_body_utf8"]), control_http(selection)
+        control_mutation_receipt(result["mutation_receipt"], request, "selection")
+        raw = control_artifact(receipts, prefix, "general_control_events.json")["events"]
+        require(
+            result == fault["secondary_selection"]
+            and result["session"] == after
+            and request["expected_revision"] == client["revision"] < after["revision"]
+            and any(
+                event["trusted"] is True
+                and event["type"] == "click"
+                and control_stamp(call["armed_at"]) <= event["at"] / 1000 <= control_stamp(call["requested_at"])
+                and any(
+                    ancestor["attributes"].get("data-day") == str(request["selected_day"])
+                    for ancestor in event["ancestors"]
+                )
+                for event in raw
+            ),
+            "stale_refresh_secondary_action_unbound",
+        )
+        require(
+            all(
+                record["method"] == "GET"
+                or record is selection
+                or urlsplit(record["url"]).path == base + "/draft/impact-preview"
+                for record in calls
+            ),
+            "stale_refresh_unexpected_mutation",
+        )
+        return
+    raw = journal_before["raw"]
+    require(
+        isinstance(raw, str) and raw and journal_before["tab_raw"] == journal_before["persistent_raw"] == raw,
+        "journal_original_bytes_missing",
+    )
+    if kind == "refresh_protected_workspace":
+        require(
+            fault["schema_version"] == "native-corrupt-journal-fault-v1"
+            and fault["journal"] == journal_before
+            and journal_before["parsed"] is None,
+            "protected_refresh_corruption_unbound",
+        )
+        try:
+            json.loads(raw)
+        except json.JSONDecodeError:
+            pass
+        else:
+            raise ReceiptError("protected_refresh_fixture_not_corrupt")
+        pending_values = []
+        for item in fault["journal_writes"]:
+            if item["key"] == journal_before["tab_key"]:
+                try:
+                    value = json.loads(item["raw"])
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(value, dict) and value.get("schema_version") == "product-pending-recovery-v1":
+                    require(
+                        control_stamp(fault["recorded_at"])
+                        <= control_stamp(item["at"])
+                        <= control_stamp(fault["recovery_observed_at"]),
+                        "protected_refresh_write_time_invalid",
+                    )
+                    pending_values.append(value)
+        require(
+            len(pending_values) == 1 and pending_values[0]["unreadable_record"] == raw,
+            "protected_refresh_real_recovery_record_missing",
+        )
+        pending = pending_values[0]
+        require(pending["action"] == "recovery", "protected_refresh_wrong_recovery_action")
+    else:
+        pending = json.loads(raw)
+        require(
+            pending == journal_before["parsed"]
+            and pending == fault["journal"]["parsed"]
+            and pending["schema_version"] == "product-pending-mutation-v1"
+            and pending["action"] == "selection",
+            "journal_original_action_unbound",
+        )
+        call = delivery_fault(
+            fault,
+            row,
+            receipts,
+            prefix,
+            method="POST",
+            path=base + "/selection",
+            boundary="before_body" if kind == "check_saved_action" else "before_send",
+        )
+        require(
+            call["request_body_utf8"] == pending["body"]
+            and fault["client_session_before"]["revision"] == pending["expected_revision"],
+            "journal_fault_request_changed",
+        )
+    request = json.loads(pending["body"])
+    action = "undo" if pending["action"] == "recovery" else "selection"
+    require(
+        all(pending[key] == before[key] for key in ("session_id", "trip_id", "run_id", "accepted_plan_id"))
+        and isinstance(request.get("mutation_id"), str)
+        and re.fullmatch(r"mutation_[0-9a-f]{32}", request["mutation_id"]) is not None
+        and type(request.get("expected_revision")) is int
+        and request["mutation_id"] == pending["mutation_id"]
+        and request["expected_revision"] == pending["expected_revision"] <= before["revision"]
+        and set(request)
+        <= {
+            "mutation_id",
+            "expected_revision",
+            "selected_day",
+            "selected_stop_id",
+            "selected_segment_id",
+            "selected_candidate_id",
+            "selected_alternative_id",
+        },
+        "journal_pending_owner_or_body_changed",
+    )
+    mutation = base + "/mutations/" + request["mutation_id"]
+    statuses = [
+        control_http(record)
+        for record in calls
+        if record["method"] == "GET" and urlsplit(record["url"]).path == mutation
+    ]
+    require(statuses, "journal_resolution_status_missing")
+    for status in statuses:
+        require(
+            set(status) == {"schema_version", "state", "mutation_id", "mutation_receipt", "result"}
+            and status["schema_version"] == "product-mutation-status-v1"
+            and status["mutation_id"] == request["mutation_id"]
+            and status["state"] in {"applied", "unseen"},
+            "journal_status_identity_changed",
+        )
+        if status["state"] == "applied":
+            control_mutation_receipt(status["mutation_receipt"], request, action)
+            require(isinstance(status["result"], dict), "journal_applied_result_missing")
+        else:
+            require(status["mutation_receipt"] is None and status["result"] is None, "journal_unseen_has_result")
+    originals = [
+        record for record in calls if record["method"] == "POST" and urlsplit(record["url"]).path == base + "/selection"
+    ]
+    for record in originals:
+        require(record["request_body_utf8"] == pending["body"], "journal_retry_changed_original_request")
+        if record["response_status_code"] == 200:
+            result = control_http(record)
+            control_mutation_receipt(result["mutation_receipt"], request, action)
+            require(result["session"] == after, "journal_original_result_session_changed")
+            for status in statuses:
+                if status["state"] == "applied":
+                    require(
+                        status["result"]
+                        == {key: value for key, value in result.items() if key not in {"session", "mutation_receipt"}},
+                        "journal_status_result_changed",
+                    )
+    if kind in {"check_saved_action", "retry_saved_action"}:
+        require(
+            after["revision"] == request["expected_revision"] + 1
+            and all(after[key] == value for key, value in request.items() if key.startswith("selected_")),
+            "journal_action_not_confirmed",
+        )
+        if kind == "check_saved_action":
+            require(
+                statuses[0]["state"] == "applied"
+                and len(originals) == 1
+                and all(
+                    record["method"] == "GET" or urlsplit(record["url"]).path == base + "/draft/impact-preview"
+                    for record in records.values()
+                ),
+                "journal_check_created_new_mutation",
+            )
+        else:
+            require(
+                statuses[0]["state"] == "unseen"
+                and len(originals) == 1
+                and originals[0]["response_status_code"] == 200,
+                "journal_retry_not_original_unseen_request",
+            )
+    else:
+        cancellations = [
+            record
+            for record in calls
+            if record["method"] == "POST" and urlsplit(record["url"]).path == mutation + "/cancel"
+        ]
+        require(
+            len(cancellations) == 1 and statuses[0]["state"] == "unseen" and not originals,
+            "journal_cancel_not_authoritative",
+        )
+        record, proof = cancellations[0], control_http(cancellations[0])
+        require(
+            record["response_status_code"] == 200
+            and json.loads(record["request_body_utf8"]) == {"action": action, "request": request}
+            and set(proof)
+            == {
+                "schema_version",
+                "state",
+                "mutation_id",
+                "action",
+                "expected_revision",
+                "resolved_revision",
+                "mutation_receipt",
+                "result",
+            }
+            and proof["schema_version"] == "product-mutation-resolution-v1"
+            and proof["state"] == "not_applied"
+            and proof["mutation_receipt"] is None
+            and proof["result"] is None
+            and proof["mutation_id"] == request["mutation_id"]
+            and proof["action"] == action
+            and type(proof["expected_revision"]) is int
+            and type(proof["resolved_revision"]) is int
+            and proof["expected_revision"] == request["expected_revision"]
+            and request["expected_revision"] < proof["resolved_revision"] == after["revision"],
+            "journal_cancel_fence_unbound",
+        )
+        require(
+            all(after[key] == value for key, value in before.items() if key.startswith("selected_")),
+            "journal_fenced_action_changed_selection",
+        )
+    require(
+        all(
+            record["method"] == "GET"
+            or record in originals
+            or urlsplit(record["url"]).path in {mutation + "/cancel", base + "/draft/impact-preview"}
+            for record in calls
+        ),
+        "journal_unexpected_mutation",
+    )
+
+
+def impact_control(row, records, receipts, prefix, parent):
+    semantic = row["semantic"]
+    control_identity(row, parent)
+    session = row["session_after"]
+    installed_control_surface(semantic["dom_before"], row["session_before"])
+    installed_control_surface(semantic["dom_after"], session)
+    fault = control_artifact(receipts, prefix, semantic["fault_file"])
+    call = delivery_fault(
+        fault,
+        row,
+        receipts,
+        prefix,
+        method="POST",
+        path=f"/api/sessions/{session['session_id']}/draft/impact-preview",
+        boundary="before_body",
+    )
+    failed = control_artifact(receipts, prefix, semantic["failed_response_file"])
+    recovery = records.get(semantic["recovery_response_file"])
+    require(
+        recovery is not None and semantic["failed_response_file"] in fault["http_files"], "impact_recovery_http_missing"
+    )
+    require(failed["response_body_utf8"] == call["response_body_utf8"], "impact_failed_wire_changed")
+    payload = current_impact_read(recovery, session, parent)
+    current_impact_read(failed, session, parent)
+    require(
+        len(session["draft"]) > 0
+        and all(record is recovery or record["method"] == "GET" for record in records.values())
+        and semantic["workspace_after"]["accepted_plan_pointer"]["accepted_plan_id"] == parent["active_plan_id"]
+        and semantic["dom_before"]["impact"]["retry_visible"] is True
+        and semantic["dom_after"]["impact"]["retry_visible"] is False
+        and semantic["dom_after"]["impact"]["text"]
+        and str(payload["summary"]["operation_count"]) in semantic["dom_after"]["impact"]["text"]
+        and "unavailable" not in semantic["dom_after"]["impact"]["text"].lower(),
+        "impact_retry_not_exact_current_read",
+    )
+
+
+def download_source_inventory(receipts, session, evidence):
+    manifest = receipts.directory / "suites/capability-controls/file_io_manifest.json"
+    raw = manifest.read_bytes()
+    require(
+        hashlib.sha256(raw).hexdigest() == receipts.suites["capability-controls"]["verification"]["manifest_sha256"],
+        "verified_child_manifest_changed",
+    )
+    rows = json.loads(raw)["source_inputs"]
+    inputs = {item["path"]: item for item in rows}
+    require(len(inputs) == len(rows), "download_frozen_source_duplicate")
+
+    def source_path(relative):
+        require(
+            isinstance(relative, str)
+            and relative
+            and relative != "."
+            and "\\" not in relative
+            and ":" not in relative
+            and not PurePosixPath(relative).is_absolute()
+            and ".." not in PurePosixPath(relative).parts
+            and PurePosixPath(relative).as_posix() == relative,
+            "download_frozen_source_path_invalid",
+        )
+        return relative
+
+    def frozen_json(relative):
+        source_path(relative)
+        path = (ROOT / relative).resolve()
+        require(path.is_relative_to(ROOT.resolve()) and relative in inputs, "download_frozen_source_unbound")
+        value = path.read_bytes()
+        require(
+            len(value) == inputs[relative]["size_bytes"]
+            and hashlib.sha256(value).hexdigest() == inputs[relative]["sha256"],
+            "download_frozen_source_bytes_changed",
+        )
+        return json.loads(value)
+
+    registry = frozen_json("configs/product_app_registry.json")
+    registered = [item for item in registry["runs"] if item["run_id"] == session["run_id"]]
+    require(
+        registry["schema_version"] == "product-run-registry-v1"
+        and session["run_id"] == "california_coast_coherent_demo_v1"
+        and len(registered) == 1
+        and registered[0]["default"] is True
+        and sum(item["default"] is True for item in registry["runs"]) == 1
+        and registered[0]["trip_id"] == session["trip_id"],
+        "download_registered_package_scope_invalid",
+    )
+    relative_root = source_path(registered[0]["relative_path"])
+    manifest_path = relative_root + "/manifest.json"
+    package = frozen_json(manifest_path)
+    require(
+        inputs[manifest_path]["sha256"] == registered[0]["manifest_sha256"]
+        and package["schema_version"] == "product-demo-package-v2"
+        and package["run_id"] == session["run_id"]
+        and len(package["alternatives"]) == 2
+        and {item["role"] for item in package["alternatives"]} == {"recommended", "low_driving"}
+        and len({item["plan_id"] for item in package["alternatives"]}) == 2,
+        "download_package_manifest_unbound",
+    )
+    alternatives = [item for item in package["alternatives"] if item["plan_id"] == session["selected_alternative_id"]]
+    require(
+        len(alternatives) == 1
+        and alternatives[0]["plan_id"] == evidence["plan_id"]
+        and alternatives[0]["plan_content_hash"] == evidence["plan_content_hash"]
+        and alternatives[0]["certificate_id"] == evidence["certificate_id"],
+        "download_package_selection_unbound",
+    )
+    selected = alternatives[0]
+    source_paths = {
+        "requests": [selected["request_relative_path"]],
+        "plans": [package["parent"]["plan_relative_path"], selected["plan_relative_path"]],
+        "diffs": [selected["diff_relative_path"]],
+        "evaluations": [selected["certificate_relative_path"]],
+        "explanations": [selected["explanation_relative_path"]],
+        "routing": [package["route_evidence"]["relative_path"]],
+        "planner_runs": [package["planner_runs_relative_path"]],
+        "metrics": [selected["metrics_relative_path"]],
+    }
+    relative_paths = [source_path(path) for paths in source_paths.values() for path in paths]
+    require(
+        len(set(relative_paths)) == len(relative_paths) and set(relative_paths) == set(evidence["source_hashes"]),
+        "download_selected_source_inventory_changed",
+    )
+    expected = {}
+    for category, paths in source_paths.items():
+        for relative in paths:
+            name = category + "/" + PurePosixPath(relative).name
+            source = inputs.get(relative_root + "/" + relative)
+            require(
+                name not in expected
+                and source is not None
+                and evidence["source_hashes"][relative] == package["artifacts_sha256"][relative] == source["sha256"],
+                "download_package_source_hash_unbound",
+            )
+            expected[name] = source
+    return expected
+
+
+def evidence_download_control(row, receipts, prefix, parent):
+    semantic = row["semantic"]
+    control_identity(row, parent)
+    require(semantic["workspace_after"] == row["workspace_before"], "download_workspace_changed")
+    wire = control_artifact(receipts, prefix, semantic["response_metadata_file"])
+    binary_index = control_artifact(receipts, prefix, "binary_http_index.json")
+    require(
+        [item for item in binary_index if item["file"] == semantic["response_metadata_file"]]
+        == [{"file": semantic["response_metadata_file"], **wire}]
+        and wire["schema_version"] == "e2e1-binary-download-http-v2"
+        and wire["phase"] == row["phase"]
+        and wire["page_role"] == "primary"
+        and wire["authorization_persisted"] is False
+        and wire["session_token_persisted"] is False,
+        "download_binary_index_or_scope_unbound",
+    )
+    data = control_artifact(receipts, prefix, semantic["download_file"], binary=True)
+    session = row["session_before"]
+    selected = session["selected_alternative_id"]
+    evidence = row["workspace_before"]["alternative_evidence"][selected]
+    index = control_artifact(receipts, prefix, "http_index.json")
+    basis_file, boundary = semantic["workspace_before_http_file"], semantic["http_before_action_count"]
+    positions = [position for position, item in enumerate(index) if item["file"] == basis_file]
+    require(
+        type(boundary) is int and 0 < boundary <= len(index) and len(positions) == 1 and positions[0] < boundary,
+        "download_workspace_not_before_action",
+    )
+    journeys = control_artifact(receipts, prefix, "general_control_journeys.json")["journeys"]
+    phases = [item["phase"] for item in journeys]
+    require(phases.count(row["phase"]) == 1, "download_action_phase_unbound")
+    position = phases.index(row["phase"])
+    basis = control_artifact(receipts, prefix, basis_file)
+    require(
+        basis["phase"] in {"initial", "baseline_replace_accept", *phases[:position]}
+        and all(number >= boundary for number, item in enumerate(index) if item["phase"] in phases[position:])
+        and basis["page_role"] == "primary"
+        and basis["response_status_code"] == 200,
+        "download_workspace_phase_not_before_action",
+    )
+    payload = control_http(basis)
+    path = urlsplit(basis["url"]).path
+    if basis["method"] == "GET" and path == f"/api/runs/{session['run_id']}/workspace":
+        workspace = payload
+    else:
+        require(
+            (basis["method"] == "GET" and path == f"/api/sessions/{session['session_id']}")
+            or (basis["method"] == "POST" and path == "/api/sessions"),
+            "download_workspace_basis_route_invalid",
+        )
+        owner = payload["session"]
+        require(
+            all(owner[key] == session[key] for key in ("session_id", "run_id", "trip_id", "accepted_plan_id"))
+            and payload["registry"]["run_id"] == session["run_id"]
+            and type(owner["revision"]) is int
+            and 0 <= owner["revision"] <= session["revision"],
+            "download_workspace_basis_owner_unbound",
+        )
+        if basis["method"] == "POST":
+            request = json.loads(basis["request_body_utf8"])
+            require(
+                isinstance(request, dict)
+                and set(request) <= {"run_id"}
+                and request.get("run_id", session["run_id"]) == session["run_id"],
+                "download_workspace_creation_run_unbound",
+            )
+        workspace = payload["workspace"]
+    require(workspace == row["workspace_before"], "download_workspace_evidence_not_actual_http")
+    body = control_artifact(receipts, prefix, wire["body_observation_file"])
+    require(
+        set(body)
+        == {
+            "schema_version",
+            "phase",
+            "page_role",
+            "method",
+            "url",
+            "response_url",
+            "response_status_code",
+            "content_type",
+            "response_substituted",
+            "requested_at",
+            "headers_at",
+            "completed_at",
+            "response_body_bytes",
+            "response_body_sha256",
+        }
+        and body["schema_version"] == "browser-response-clone-v1"
+        and body["response_substituted"] is False
+        and body["response_url"] == body["url"]
+        and all(
+            body[key] == wire[key]
+            for key in (
+                "phase",
+                "page_role",
+                "method",
+                "url",
+                "response_status_code",
+                "content_type",
+                "response_body_bytes",
+                "response_body_sha256",
+            )
+        ),
+        "download_browser_clone_unbound",
+    )
+    clicks = [
+        event["at"] / 1000
+        for event in row["trusted_events"]
+        if event["trusted"] is True
+        and event["type"] == "click"
+        and any(
+            match["binding_id"] == "evidence_download" and match["selector"] == row["selector"]
+            for match in event["matches"]
+        )
+    ]
+    require(
+        len(clicks) == 1
+        and clicks[0]
+        <= control_stamp(body["requested_at"])
+        <= control_stamp(body["headers_at"])
+        <= control_stamp(body["completed_at"])
+        <= control_stamp(semantic["capture_finalized_at"])
+        and control_stamp(body["headers_at"])
+        <= control_stamp(semantic["download_completed_at"])
+        <= control_stamp(semantic["capture_finalized_at"]),
+        "download_browser_clone_chronology_invalid",
+    )
+    parsed = urlsplit(wire["url"])
+    require(
+        wire["method"] == "GET"
+        and wire["response_status_code"] == 200
+        and wire["content_type"].split(";", 1)[0] == "application/zip"
+        and parsed.path == f"/api/runs/{session['run_id']}/evidence-bundle"
+        and parse_qs(parsed.query) == {"plan_id": [selected]}
+        and len(data) == wire["response_body_bytes"] == semantic["download_bytes"]
+        and hashlib.sha256(data).hexdigest() == wire["response_body_sha256"] == semantic["download_sha256"]
+        and semantic["download_name"] == re.sub(r"[^\w.-]", "_", f"{session['run_id']}-{selected}-evidence.zip"),
+        "download_wire_or_selection_unbound",
+    )
+    expected = download_source_inventory(receipts, session, evidence)
+    require(is_zipfile(io.BytesIO(data)), "download_archive_invalid")
+    with ZipFile(io.BytesIO(data)) as archive:
+        names = archive.namelist()
+        require(
+            len(names) == len(expected) and len(set(names)) == len(names) and set(names) == set(expected),
+            "download_archive_inventory_changed",
+        )
+        for name in names:
+            value = archive.read(name)
+            require(
+                hashlib.sha256(value).hexdigest() == expected[name]["sha256"]
+                and len(value) == expected[name]["size_bytes"],
+                "download_archive_source_bytes_changed",
+            )
+        plans = [json.loads(archive.read(name)) for name in names if name.startswith("plans/")]
+        certificates = [json.loads(archive.read(name)) for name in names if name.startswith("evaluations/")]
+    require(
+        any(
+            plan.get("plan_id") == selected and plan.get("content_hash") == evidence["plan_content_hash"]
+            for plan in plans
+        )
+        and any(certificate.get("certificate_id") == evidence["certificate_id"] for certificate in certificates),
+        "download_selected_evidence_missing",
+    )
+
+
 GENERAL_OUTCOMES = {
     "close_map_editor": {"selector": "#map-edit-dialog", "visible": False},
     "inspect_stop": {"selector": '[data-editor-kind="stop"]', "visible": True},
@@ -331,7 +1585,45 @@ def verify_general_journey(row, binding, observations, events, parent):
     kind, selector = row["binding_id"], row["selector"]
     require(selector in binding["selectors"], "general_journey_selector_unmapped")
     expected = GENERAL_OUTCOMES.get(kind)
-    if kind == "navigate_global":
+    if kind in DOMAIN_CONTROLS:
+        require(row["semantic"]["schema_version"] == DOMAIN_CONTROLS[kind], "control_domain_contract_changed")
+        expected = row["outcome"]
+        require(
+            isinstance(expected, dict)
+            and set(expected)
+            <= {
+                "path",
+                "selector",
+                "visible",
+                "attribute",
+                "value",
+                "text",
+                "value_text",
+                "open",
+                "focused",
+            },
+            "control_domain_outcome_invalid",
+        )
+    elif kind == "destination_details_tab":
+        tab = row["input_attributes"]["data-destination-tab"]
+        require(tab in {"overview", "visit", "photos", "reviews", "sources"}, "destination_tab_not_bound")
+        expected = {"selector": f"#destination-panel-{tab}", "visible": True}
+        require(
+            row["dom_result"]["selected_tab"] == tab and row["dom_result"]["selected_tab_aria_selected"] == "true",
+            "destination_tab_selection_missing",
+        )
+    elif kind == "destination_details_expand":
+        expanded = row["input_attributes"]["aria-expanded"]
+        require(expanded in {"true", "false"}, "destination_expansion_before_missing")
+        expected = {
+            "selector": "#expand-destination-details",
+            "attribute": "aria-expanded",
+            "value": "false" if expanded == "true" else "true",
+        }
+        require(
+            row["dom_result"]["details_expanded"] is (expanded == "false"), "destination_expansion_content_unchanged"
+        )
+    elif kind == "navigate_global":
         match = re.fullmatch(
             r'(?:\.nav-item|\.mobile-nav button)\[data-route="(/app/(?:itinerary|map|repairs|compare|evidence))"\]',
             selector,
@@ -422,7 +1714,11 @@ def verify_general_journey(row, binding, observations, events, parent):
         row["context"] in binding["contexts"]
         and row["accepted_plan_id"] == parent["active_plan_id"]
         and row["accepted_plan_content_hash"] == parent["active_plan_content_hash"]
-        and row["draft"] == [],
+        and (
+            row["draft"] == row["session_before"]["draft"] == row["session_after"]["draft"]
+            if kind in DOMAIN_CONTROLS
+            else row["draft"] == []
+        ),
         "general_control_parent_identity_changed",
     )
     # All event slices must occur unchanged in the separately recorded raw log.
@@ -453,6 +1749,19 @@ def verify_general_journey(row, binding, observations, events, parent):
             ),
             "quick_prompt_event_value_mismatch",
         )
+    if kind in DOMAIN_CONTROLS and row["input"].get("select_value") is not None:
+        require(
+            any(event.get("value") == row["input"]["select_value"] for event in matches),
+            "control_native_selected_value_unbound",
+        )
+    if kind in {"interest_place_select", "destination_details_tab", "destination_details_expand"}:
+        require(
+            any(
+                any(ancestor["attributes"] == row["input_attributes"] for ancestor in event["ancestors"])
+                for event in matches
+            ),
+            "control_native_target_attributes_unbound",
+        )
     if kind in {"select_day", "text_select_stop", "text_select_leg", "candidate_select", "compare_select"}:
         require(
             any(
@@ -478,6 +1787,13 @@ def verify_general_journey(row, binding, observations, events, parent):
             require(result["value"] == expected["value_text"], "general_composer_result_mismatch")
         if "open" in expected:
             require(result["open"] is expected["open"], "general_open_state_mismatch")
+        if "focused" in expected:
+            require(
+                kind == "interest_places_browse"
+                and expected["focused"] is True
+                and row["semantic"]["after"]["focused_element_id"] == "interest-place-search",
+                "general_focus_result_mismatch",
+            )
     require(
         any(
             item["binding_id"] == kind
@@ -487,6 +1803,8 @@ def verify_general_journey(row, binding, observations, events, parent):
         ),
         "general_visible_enabled_input_missing",
     )
+    if kind in DOMAIN_CONTROLS:
+        control_identity(row, parent, revision_changes=kind in JOURNAL_CONTROLS)
 
 
 def verify_selection_journey(row, records, parent):
@@ -713,13 +2031,14 @@ def existing_control_proofs(receipts):
                 if key not in proofs:
                     proofs[key] = {**proof, "receipts": []}
                 proofs[key]["receipts"].append(proof)
-        except (ReceiptError, OSError, KeyError, TypeError, ValueError, AttributeError, RuntimeError):
+        except (ReceiptError, OSError, KeyError, TypeError, ValueError, AttributeError, RuntimeError) as error:
             unavailable.append(
                 {
                     "mode": mode,
                     "context": context,
                     "bindings": sorted(bindings),
                     "reason": "existing_exact_control_receipt_unavailable",
+                    "verification_error": str(error) if isinstance(error, ReceiptError) else type(error).__name__,
                 }
             )
 
@@ -804,9 +2123,16 @@ def existing_control_proofs(receipts):
         )
         stage = recovered["map_stage"]
         require(
-            trace["schema_version"] == "map-config-recovery-browser-v2"
+            trace["schema_version"] == "map-config-recovery-browser-v3"
             and trace["context"] == context
             and trace["assertions_passed"] is True
+            and trace["maximum_attempts_per_cycle"] == 3
+            and trace["normal_unmodified_reloads"] == 3
+            and trace["injected_config_responses"] == 4
+            and trace["new_sessions_after_initial"] == 0
+            and trace["chat_messages_submitted"] == 0
+            and trace["screenshots_require_stable_map_ready"] is True
+            and trace["console_errors"] == trace["http_errors"] == []
             and blocked["retry_visible"] is True
             and blocked["map_stage"].get("renderedMapPlanId") is None
             and blocked["geographic_map"].get("mapReady") != "true"
@@ -817,6 +2143,85 @@ def existing_control_proofs(receipts):
                 row["method"] != "GET" for row in requests if row["phase"] == "explicit_retry_after_fault_removed"
             ),
             "existing_retry_identity_invalid",
+        )
+        from verify_e2e1_vertical_slice import _isolation_timestamp, _verify_product_http_capture
+
+        index = read(base + "browser_http_index.json")
+        require(len(index) == len({row["file"] for row in index}), "existing_retry_duplicate_http_file")
+        records = [read(base + row["file"]) for row in index]
+        for entry, record in zip(index, records, strict=True):
+            _verify_product_http_capture(record)
+            require(
+                all(entry[key] == record[key] for key in ("method", "url", "phase")),
+                "existing_retry_http_index_unbound",
+            )
+        phase = "explicit_retry_after_fault_removed"
+        configs = [
+            (entry, record)
+            for entry, record in zip(index, records, strict=True)
+            if record["phase"] == phase and record["url"].endswith("/api/map/config")
+        ]
+        health = [record for record in records if record["phase"] == phase and record["url"].endswith("/api/health")]
+        attempts = read(base + "retry_attempts.json")
+        require(
+            1 <= len(configs) <= 3
+            and len(health) == len(configs)
+            and all(type(row["attempt"]) is int for row in attempts)
+            and attempts
+            == [{"attempt": number, "http_file": entry["file"]} for number, (entry, _record) in enumerate(configs, 1)],
+            "existing_retry_attempt_inventory_unbound",
+        )
+        origin = configs[0][1]["url"].removesuffix("/api/map/config")
+        require(
+            [(row["method"], row["url"]) for row in requests if row["phase"] == phase]
+            == [("GET", origin + path) for _entry, _record in configs for path in ("/api/health", "/api/map/config")]
+            and all(row["method"] == "GET" and row["response_status_code"] == 200 for row in health)
+            and all(row["method"] == "GET" and row["response_status_code"] == 200 for _entry, row in configs),
+            "existing_retry_request_sequence_unbound",
+        )
+        pairs = [
+            (json.loads(h["response_body_utf8"]), json.loads(c["response_body_utf8"]))
+            for h, (_entry, c) in zip(health, configs, strict=True)
+        ]
+        retry_response = read(base + "retry_response.json")
+        _verify_product_http_capture(retry_response)
+        require(
+            all(
+                h["schema_version"] == "product-health-v2"
+                and h["core_ready"] is True
+                and h["product_id"] == "itinerary-repair-copilot"
+                and c["schema_version"] == "product-map-configuration-v2"
+                for h, c in pairs
+            )
+            and pairs[-1][0]["components"]["map"]["status"] == pairs[-1][1]["status"] == "ready"
+            and all(not (h["components"]["map"]["status"] == c["status"] == "ready") for h, c in pairs[:-1])
+            and all(configs[-1][1].get(key) == value for key, value in retry_response.items()),
+            "existing_retry_final_ready_or_termination_invalid",
+        )
+        inputs = read(base + "retry_control_input.json")
+        ready = read(base + "recovered_after_explicit_retry.readiness.json")
+        require(
+            len(inputs) == 1
+            and inputs[0]["trusted"] is True
+            and inputs[0]["selector"] == "#retry-map-runtime"
+            and inputs[0]["map_ready"] != "true"
+            and not inputs[0]["map_stage"].get("renderedMapPlanId")
+            and inputs[0]["map_stage"]["activePlanId"] == trace["active_plan_id"]
+            and inputs[0]["map_stage"]["activePlanContentHash"] == trace["active_plan_content_hash"]
+            and _isolation_timestamp(blocked["observed_at"])
+            <= _isolation_timestamp(inputs[0]["clicked_at"])
+            <= _isolation_timestamp(health[0]["observed_at"])
+            and all(
+                _isolation_timestamp(h["observed_at"]) <= _isolation_timestamp(c["observed_at"])
+                for h, (_entry, c) in zip(health, configs, strict=True)
+            )
+            and all(
+                _isolation_timestamp(left[1]["observed_at"]) <= _isolation_timestamp(right["observed_at"])
+                for left, right in zip(configs[:-1], health[1:], strict=True)
+            )
+            and _isolation_timestamp(configs[-1][1]["observed_at"])
+            <= _isolation_timestamp(ready["screenshot_started_at"]),
+            "existing_retry_trusted_action_or_time_unbound",
         )
         if context == "accepted_child":
             acceptance = read(base + "accept_response.json")
@@ -1531,6 +2936,134 @@ def existing_control_proofs(receipts):
     return proofs, unavailable
 
 
+def control_availability(receipts, registry, context, parent, bindings):
+    allowed = {"hosted_sign_in", "hosted_sign_out", "yosemite_guide_open", "yosemite_guide_day"}
+    wanted = {binding["binding_id"] for binding in bindings} & allowed
+    if not wanted:
+        return {}
+    prefix = f"capability_controls/{context}/"
+    value = control_artifact(receipts, prefix, "control_availability.json")
+    require(
+        value["schema_version"] == "control-availability-v1" and value["context"] == context,
+        "control_availability_scope_invalid",
+    )
+    result = {}
+    policies = registry.get("external_gate_policy", {}).get("conditional_control_requirements", {})
+    for row in value["observations"]:
+        kind = row["binding_id"]
+        require(kind in wanted and kind not in result, "control_availability_unregistered_or_duplicate")
+        policy = policies.get(kind, {})
+        require(
+            policy.get("required_for_full_phase") is True
+            and policy.get("required_for_deterministic_aggregate") is False
+            and policy.get("contexts") == ["original", "accepted_child"]
+            and isinstance(policy.get("gate"), str)
+            and policy["gate"]
+            and row["required_external_gate"] == policy["gate"],
+            "control_availability_external_requirement_missing",
+        )
+        sources = {}
+        manifest = receipts.directory / "suites/capability-controls/file_io_manifest.json"
+        data = manifest.read_bytes()
+        require(
+            hashlib.sha256(data).hexdigest()
+            == receipts.suites["capability-controls"]["verification"]["manifest_sha256"],
+            "verified_child_manifest_changed",
+        )
+        inputs = {item["path"]: item for item in json.loads(data)["source_inputs"]}
+        for name in row["source_files"]:
+            capture = control_artifact(receipts, prefix, name)
+            path = capture["source_path"]
+            require(path not in sources and path in inputs, "control_served_source_duplicate_or_unbound")
+            require(
+                capture["schema_version"] == "e2e1-served-source-http-v1"
+                and capture["method"] == "GET"
+                and capture["response_status_code"] == 200
+                and capture["response_body_sha256"]
+                == inputs[path]["sha256"]
+                == hashlib.sha256(capture["response_body_utf8"].encode()).hexdigest()
+                and urlsplit(capture["url"]).path == "/static/js/" + PurePosixPath(path).name,
+                "control_served_source_bytes_changed",
+            )
+            sources[path] = capture["response_body_utf8"]
+        app_path = "src/itinerary_system/product_app/static/js/app.js"
+        require(app_path in sources, "control_served_app_source_missing")
+        for surface in (row["before"], row["after"]):
+            ack, session = surface["map"], surface["session"]
+            require(
+                session["accepted_plan_id"] == parent["active_plan_id"]
+                and ack["active_plan_id"] == ack["rendered_map_plan_id"] == parent["active_plan_id"]
+                and ack["active_plan_content_hash"] == parent["active_plan_content_hash"]
+                and ack["rendered_geometry_hash"] == parent["rendered_geometry_hash"]
+                and ack["rendered_marker_ids"] == parent["rendered_marker_ids"],
+                "control_availability_parent_changed",
+            )
+        first, last = row["before"]["session"], row["after"]["session"]
+        require(
+            all(first[key] == last[key] for key in ("session_id", "run_id", "trip_id", "accepted_plan_id", "draft"))
+            and first["draft"] == []
+            and type(first["revision"]) is int
+            and type(last["revision"]) is int
+            and first["revision"] <= last["revision"],
+            "control_availability_session_changed",
+        )
+        if kind.startswith("hosted_"):
+            require(row["status"] == "unavailable_by_verified_local_mode", "hosted_mode_status_invalid")
+            base = "src/itinerary_system/product_app/static/js/"
+            require(
+                set(sources) == {app_path, base + "deployment.js", base + "deployment-client.js"}
+                and re.fullmatch(
+                    r"\s*(?://[^\n]*\n\s*)*window\.PRODUCT_DEPLOYMENT\s*=\s*null;\s*", sources[base + "deployment.js"]
+                )
+                is not None
+                and "if (config == null)" in sources[base + "deployment-client.js"]
+                and "ensureHostedLogin: async () => {}" in sources[base + "deployment-client.js"]
+                and "signOutHosted: () => {}" in sources[base + "deployment-client.js"]
+                and "signOut.hidden = window.PRODUCT_DEPLOYMENT?.static_frontend !== true;" in sources[app_path]
+                and 'if (!signOut.hidden) signOut.addEventListener("click"' in sources[app_path],
+                "hosted_mode_source_guard_missing",
+            )
+            for surface in (row["before"], row["after"]):
+                require(
+                    surface["config_own_property"] is True
+                    and surface["config_value"] is None
+                    and surface["sign_in_count"] == 0
+                    and surface["auth_requests"] == []
+                    and surface["sign_out"] == [{"hidden": True, "visible": False, "disabled": False}],
+                    "hosted_mode_actual_dom_or_config_invalid",
+                )
+            require(row["http_files"] == [], "local_mode_must_not_execute_auth")
+        else:
+            require(
+                row["status"] == "unavailable_in_current_planning_context"
+                and "additional_yosemite_days!==3" in sources[app_path],
+                "guide_context_status_or_guard_invalid",
+            )
+            for surface in (row["before"], row["after"]):
+                bundle = ((surface["session"].get("proposal") or {}).get("runtime_execution") or {}).get(
+                    "planning_bundle"
+                )
+                available = (
+                    isinstance(bundle, dict)
+                    and bundle.get("parameters", {}).get("additional_yosemite_days") == 3
+                    and bundle.get("plan", {}).get("plan_id") == surface["map"]["active_plan_id"]
+                )
+                require(
+                    not available and surface["guide_open_count"] == surface["guide_day_count"] == 0,
+                    "guide_context_not_genuinely_unavailable",
+                )
+        result[kind] = {
+            "binding_id": kind,
+            "context": context,
+            "status": row["status"],
+            "executed": False,
+            "unsupported_claimed": False,
+            "required_external_gate": policy["gate"],
+            "external_acceptance_verified": False,
+        }
+    return result
+
+
 def control_gate(receipts, registry, inventory):
     mappings = registry.get("controls")
     require(
@@ -1542,7 +3075,7 @@ def control_gate(receipts, registry, inventory):
     require(len({row["action_id"] for row in mappings}) == len(mappings), "control_mapping_duplicate")
     source, unmapped, stale = binding_inventory(registry, inventory)
     source = source + registry.get("native_controls", [])
-    missing, executed, disabled, observed_only = [], [], [], []
+    missing, executed, disabled, observed_only, unavailable = [], [], [], [], []
     external, external_unavailable = existing_control_proofs(receipts)
     for context in registry["required_contexts"]:
         prefix = f"capability_controls/{context}/"
@@ -1566,6 +3099,7 @@ def control_gate(receipts, registry, inventory):
         )
         observations = value["observations"]
         indexed = {row["binding_id"]: row for row in source}
+        availability = control_availability(receipts, registry, context, parent, source)
         for item in observations:
             require(
                 item["binding_id"] in indexed
@@ -1578,24 +3112,45 @@ def control_gate(receipts, registry, inventory):
             require(journey["binding_id"] in indexed, "general_journey_unregistered")
             verify_general_journey(journey, indexed[journey["binding_id"]], observations, raw["events"], parent)
             selection_records = []
+            records = {}
+            if journey["binding_id"] in DOMAIN_CONTROLS:
+                index = receipts.read("capability-controls", prefix + "http_index.json")
+                expected_http = [item["file"] for item in index if item["phase"] == journey["phase"]]
+                require(journey["http_files"] == expected_http, "control_action_http_inventory_incomplete")
             for name in journey["http_files"]:
-                http = receipts.read("capability-controls", prefix + name)
+                require(name not in records, "control_duplicate_http_file")
+                http = control_artifact(receipts, prefix, name)
+                records[name] = http
                 selection_records.append(http)
+                domain = journey["binding_id"] in DOMAIN_CONTROLS
                 require(
                     http["phase"] == journey["phase"]
                     and http["response_status_code"] < 400
-                    and not http["url"].endswith(
-                        ("/draft/operations", "/draft/undo", "/preview", "/accept", "/copilot/messages")
+                    and (
+                        domain
+                        or not http["url"].endswith(
+                            ("/draft/operations", "/draft/undo", "/preview", "/accept", "/copilot/messages")
+                        )
                     ),
                     "general_navigation_mutated_or_http_unbound",
                 )
-                payload = json.loads(http["response_body_utf8"])
+                payload = control_http(http) if domain else json.loads(http["response_body_utf8"])
                 if isinstance(payload, dict) and "session" in payload:
                     require(
                         payload["session"]["accepted_plan_id"] == parent["active_plan_id"]
-                        and payload["session"]["draft"] == [],
+                        and payload["session"]["draft"] == (journey["session_before"]["draft"] if domain else []),
                         "general_http_parent_or_draft_changed",
                     )
+            kind = journey["binding_id"]
+            if kind in INTEREST_CONTROLS:
+                interest_control(journey, records, receipts, prefix, parent)
+            elif kind in JOURNAL_CONTROLS:
+                journal_control(journey, records, receipts, prefix, parent)
+            elif kind == "retry_draft_impact":
+                impact_control(journey, records, receipts, prefix, parent)
+            elif kind == "evidence_download":
+                require(all(http["method"] == "GET" for http in records.values()), "download_mutated_workspace")
+                evidence_download_control(journey, receipts, prefix, parent)
             verify_selection_journey(journey, selection_records, parent)
         for row in source:
             descriptor = {"binding_id": row["binding_id"], "context": context, "selectors": row["selectors"]}
@@ -1657,6 +3212,11 @@ def control_gate(receipts, registry, inventory):
                             ],
                         }
                     )
+            elif row["binding_id"] in availability:
+                require(
+                    not completed and not proof_rows and not matches, "control_availability_conflicts_with_execution"
+                )
+                unavailable.append(availability[row["binding_id"]])
             else:
                 finding = {
                     **descriptor,
@@ -1681,6 +3241,8 @@ def control_gate(receipts, registry, inventory):
         "missing_control_receipts": missing,
         "executed_controls": executed,
         "disabled_controls": disabled,
+        "unavailable_controls": unavailable,
+        "required_external_gates": sorted({row["required_external_gate"] for row in unavailable}),
         "observed_only_controls": observed_only,
         "existing_control_proofs_unavailable": external_unavailable,
         "scope": "Exact source bindings; separate visible/disabled DOM evidence and independently checked trusted-action results. Conditional absence never means unsupported.",
@@ -1734,7 +3296,7 @@ def gate_report(directory, suites, registry, variants, *, root=ROOT):
             gates.append({"requirement": code, **value, "passed": passed, "evidence": receipts.used[start:]})
             if not passed:
                 findings.append({"code": code})
-        except (ReceiptError, OSError, KeyError, TypeError, ValueError, AttributeError) as error:
+        except (ReceiptError, OSError, KeyError, TypeError, ValueError, AttributeError, BadZipFile) as error:
             detail = str(error) if isinstance(error, ReceiptError) else "runtime_requirement_evidence_malformed"
             gates.append({"requirement": code, "passed": False, "reason": detail, "evidence": receipts.used[start:]})
             findings.append({"code": code, "reason": detail})
@@ -1750,6 +3312,17 @@ def gate_report(directory, suites, registry, variants, *, root=ROOT):
             "scope": "A separately authorized real website chat must use the live provider and independently evaluated exact rendered child.",
         }
     ]
+    for requirement in sorted({name for gate in gates for name in gate.get("required_external_gates", [])}):
+        external.append(
+            {
+                "requirement": requirement,
+                "required_for_full_phase": True,
+                "required_for_deterministic_aggregate": False,
+                "status": "not_evaluated_by_deterministic_aggregate",
+                "verified": False,
+                "scope": "Configured-mode availability is not an executed control or external acceptance proof.",
+            }
+        )
     return {
         "findings": findings,
         "requirements": gates,

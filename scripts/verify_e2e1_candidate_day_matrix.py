@@ -11,6 +11,7 @@ import argparse
 import hashlib
 import json
 import math
+import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -310,6 +311,8 @@ def legacy_add_control_receipt(case, records):
     events, start, end = receipt["raw_events"], receipt["event_start"], receipt["event_end"]
     staged_http = one_http(records, "/draft/operations", request=case["request"])
     staged = json.loads(staged_http["response_body_utf8"])
+    require(staged_http["response_status_code"] == 200, "stage_http_status_invalid")
+    mutation_receipt(case["request"], staged, "operations")
     require(
         receipt["assertions_passed"] is True
         and receipt["context"] == case["context"]
@@ -341,6 +344,44 @@ def legacy_add_control_receipt(case, records):
     }
 
 
+def mutation_receipt(request, response, action):
+    identity, revision = request.get("mutation_id"), request.get("expected_revision")
+    committed = response.get("session", {}).get("revision")
+    require(
+        action in {"operations", "undo"}
+        and isinstance(identity, str)
+        and re.fullmatch(r"mutation_[0-9a-f]{32}", identity) is not None
+        and type(revision) is int
+        and revision >= 0
+        and type(committed) is int
+        and committed == revision + 1,
+        "mutation_envelope_invalid",
+    )
+    receipt = response.get("mutation_receipt")
+    require(
+        isinstance(receipt, dict)
+        and type(receipt.get("expected_revision")) is int
+        and type(receipt.get("committed_revision")) is int
+        and receipt
+        == {
+            "action": action,
+            "mutation_id": identity,
+            "expected_revision": revision,
+            "committed_revision": committed,
+            "request_sha256": hashlib.sha256(
+                json.dumps(
+                    {"action": action, "payload": request},
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    ensure_ascii=False,
+                    allow_nan=False,
+                ).encode("utf-8")
+            ).hexdigest(),
+        },
+        "mutation_receipt_invalid",
+    )
+
+
 def staged_pair(case, records, snapshot, candidates, days):
     parent, operation, impact = snapshot["parent"], case["operation"], case["impact"]
     fields = {
@@ -351,12 +392,14 @@ def staged_pair(case, records, snapshot, candidates, days):
     }
     require(
         all(operation[key] == case["request"][key] == value for key, value in fields.items())
-        and set(case["request"]) == set(fields) | {"expected_revision"}
+        and set(case["request"]) == set(fields) | {"expected_revision", "mutation_id"}
         and case["draft_request_delta"] == 1,
         "staged_pair_semantics_mismatch",
     )
     staged_http = one_http(records, "/draft/operations", request=case["request"])
     staged = json.loads(staged_http["response_body_utf8"])
+    require(staged_http["response_status_code"] == 200, "stage_http_status_invalid")
+    mutation_receipt(case["request"], staged, "operations")
     legacy_add_control_receipt(case, records)
     session = staged["session"]
     require(
@@ -406,8 +449,12 @@ def staged_pair(case, records, snapshot, candidates, days):
     )
     undo_http = one_http(records, "/draft/undo", response=case["undo_response"])
     undone = case["undo_response"]
+    undo_request = json.loads(undo_http["request_body_utf8"])
+    require(set(undo_request) == {"expected_revision", "mutation_id"}, "undo_request_fields_invalid")
+    require(undo_http["response_status_code"] == 200, "undo_http_status_invalid")
+    mutation_receipt(undo_request, undone, "undo")
     require(
-        json.loads(undo_http["request_body_utf8"]) == {"expected_revision": session["revision"]}
+        undo_request["expected_revision"] == session["revision"]
         and undone["undone"] == operation
         and undone["session"]["draft"] == []
         and undone["session"]["proposal"] is None

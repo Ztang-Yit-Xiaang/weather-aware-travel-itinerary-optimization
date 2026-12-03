@@ -8,14 +8,16 @@ from math import isfinite
 from typing import Any
 
 from ..evaluation import PlanEvaluationCertificate, PlanEvaluator
-from ..evaluation.plan_evaluator import PlanEvaluatorConfig
+from ..evaluation.plan_evaluator import PlanEvaluatorConfig, _visit_duration_state
 from ..plans import (
     ConstraintScope,
     ConstraintStrength,
     OwnedConstraint,
     active_owned_constraints,
 )
+from ..plans.attribute_ownership import attribute_ownership_rows
 from ..plans.diff import PlanDiffBuilder
+from ..plans.models import canonical_duration_constraint, duration_bounds, duration_satisfies
 from ..research_artifacts import PlanArtifactV2, PlannerRun, stable_content_hash
 from ..routing import RouteMatrix
 from .workspace import WorkspaceError
@@ -210,6 +212,41 @@ class EvaluatedStopOrderCompiler:
         if ordered_by_day == parent_ordered_by_day:
             raise WorkspaceError("draft_no_effect", 409)
 
+        return self._compile_sequence(operations, ordered_by_day, method_id=self.METHOD_ID)
+
+    def compile_day(self, operations: tuple[dict[str, Any], ...]) -> EvaluatedStopEditArtifacts:
+        """Move stops simultaneously; preserve other stops and append at destination."""
+        if not operations:
+            raise WorkspaceError("draft_is_empty")
+        ordered = _ordered_stop_ids(self._parent)
+        original_day = {stop: day for day, stops in ordered.items() for stop in stops}
+        destinations: dict[str, int] = {}
+        for operation in operations:
+            target = operation["target"]
+            parameters = operation["parameters"]
+            day = parameters.get("day")
+            if target not in original_day:
+                raise WorkspaceError("draft_target_not_in_parent", 409)
+            if operation["type"] not in {"move_day", "set_stop_day"} or set(parameters) != {"day"}:
+                raise WorkspaceError("draft_operation_parameters_invalid", 409)
+            if isinstance(day, bool) or not isinstance(day, int) or day not in ordered:
+                raise WorkspaceError("draft_destination_day_invalid", 409)
+            if target in destinations:
+                raise WorkspaceError("draft_conflicting_day_moves", 409)
+            if original_day[target] == day:
+                raise WorkspaceError("draft_no_effect", 409)
+            destinations[target] = day
+        for day in ordered:
+            ordered[day] = [stop for stop in ordered[day] if stop not in destinations]
+        for target, day in destinations.items():
+            ordered[day].append(target)
+        return self._compile_sequence(operations, ordered, method_id="typed_stop_day_v1")
+
+    def _compile_sequence(
+        self, operations: tuple[dict[str, Any], ...], ordered_by_day: dict[int, list[str]], *, method_id: str
+    ) -> EvaluatedStopEditArtifacts:
+        parent_ordered_by_day = _ordered_stop_ids(self._parent)
+        moving_days = method_id == "typed_stop_day_v1"
         semantic_operations = tuple(
             {
                 "type": operation["type"],
@@ -223,18 +260,21 @@ class EvaluatedStopOrderCompiler:
             "parent_content_hash": self._parent.content_hash,
             "route_matrix_id": self._route_matrix.matrix_id,
             "operations": semantic_operations,
-            "method": self.METHOD_ID,
+            "method": method_id,
         }
         request_hash = stable_content_hash(request_seed)
-        source_request_id = f"w4r_order_{request_hash}"
-        source_run_id = f"w4r_order_run_{request_hash}"
+        prefix = "w4r_day" if moving_days else "w4r_order"
+        source_request_id = f"{prefix}_{request_hash}"
+        source_run_id = f"{prefix}_run_{request_hash}"
         child_plan_id = f"plan_{stable_content_hash({**request_seed, 'source_run_id': source_run_id})}"
         route_ids = dict(self._parent.route_ids_by_day)
         affected_days = {day for day in ordered_by_day if ordered_by_day[day] != parent_ordered_by_day[day]}
         for day in affected_days:
             route_ids[day] = self._route_id(day, ordered_by_day[day])
 
-        selected_stops = _reordered_stop_records(self._parent, ordered_by_day, affected_days)
+        selected_stops = _reordered_stop_records(
+            self._parent, ordered_by_day, affected_days, allow_day_changes=moving_days
+        )
         ordered_days = tuple(
             {"day": day, "stop_ids": tuple(stop_ids)} for day, stop_ids in sorted(ordered_by_day.items())
         )
@@ -265,16 +305,16 @@ class EvaluatedStopOrderCompiler:
             planning_request_id=source_request_id,
             catalog_snapshot_id=child.catalog_snapshot_id,
             context_snapshot_id=child.context_snapshot_id,
-            planner_specification_id=self.METHOD_ID,
-            method_requested=self.METHOD_ID,
-            method_executed=self.METHOD_ID,
+            planner_specification_id=method_id,
+            method_requested=method_id,
+            method_executed=method_id,
             execution_status="COMPLETED",
             solver_certification="FEASIBILITY_CERTIFIED",
             solver_backend="independent_plan_evaluator",
             result_plan_id=child.plan_id,
         )
         diff = PlanDiffBuilder().diff(self._parent, child)
-        if not diff.reorder_changes or not diff.road_changes:
+        if not (diff.day_moves if moving_days else diff.reorder_changes) or not diff.road_changes:
             raise WorkspaceError("draft_pipeline_diff_invalid", 409)
         evaluator = PlanEvaluator(
             route_matrix=self._route_matrix,
@@ -308,13 +348,15 @@ class EvaluatedStopOrderCompiler:
         sequence = [value for value in sequence if value]
         query_hashes: list[str] = []
         for origin_id, destination_id in zip(sequence, sequence[1:], strict=False):
+            if origin_id == destination_id:
+                continue
             cell = _required_cell(self._route_matrix, origin_id, destination_id)
             query_hashes.append(cell.query_hash)
         return f"route_w4r_{stable_content_hash({'day': day, 'stops': stop_ids, 'matrix_id': self._route_matrix.matrix_id, 'query_hashes': query_hashes})}"
 
 
 class EvaluatedStopDurationCompiler:
-    """Compile canonical exact visit durations and independently evaluate them."""
+    """Choose bounded visit durations and independently evaluate the full schedule."""
 
     METHOD_ID = "typed_exact_stop_duration_v1"
 
@@ -372,14 +414,30 @@ class EvaluatedStopDurationCompiler:
             if target in seen_targets:
                 raise WorkspaceError("draft_conflicting_attribute_edits", 409)
             seen_targets.add(target)
-            duration = _canonical_exact_duration(operation.get("parameters"))
-            minutes = int(duration["preferred_minutes"])
-            if _is_explicit_exact_no_effect(stop_lookup[target], duration):
-                raise WorkspaceError("draft_no_effect", 409)
+            duration = _canonical_duration(operation.get("parameters"))
+            lower, upper = duration_bounds(duration)
+            old_minutes, _ = _visit_duration_state(stop_lookup[target], self._default_visit_minutes)
+            minutes = max(lower, min(upper, int(duration["preferred_minutes"] or old_minutes)))
             for legacy_key in ("duration_minutes", "service_minutes", "dwell_minutes"):
                 changed_stops[target].pop(legacy_key, None)
             changed_stops[target]["duration_constraint"] = duration
             changed_stops[target]["visit_duration_minutes"] = minutes
+
+        allocation = allocate_duration_minutes(
+            replace(self._parent, selected_stops=tuple(changed_stops.values())),
+            self._route_matrix,
+            self._config,
+            seen_targets,
+        )
+        changed_stops = {
+            str(stop.get("stop_id") or stop.get("poi_id")): dict(stop) for stop in allocation.selected_stops
+        }
+        for target in seen_targets:
+            if (
+                stop_lookup[target].get("duration_constraint") == changed_stops[target]["duration_constraint"]
+                and stop_lookup[target].get("visit_duration_minutes") == changed_stops[target]["visit_duration_minutes"]
+            ):
+                raise WorkspaceError("draft_no_effect", 409)
 
         semantic_operations = tuple(
             {
@@ -1084,6 +1142,8 @@ def _time_window_route_evidence(
         sequence = [start_anchors.get(day), *stop_ids, end_anchors.get(day)]
         sequence = [value for value in sequence if value]
         for origin_id, destination_id in zip(sequence, sequence[1:], strict=False):
+            if origin_id == destination_id:
+                continue
             cell = _required_cell(route_matrix, origin_id, destination_id)
             evidence.append(
                 {
@@ -1129,52 +1189,81 @@ def _clock_minutes(value: str) -> int:
     return int(hours) * 60 + int(minutes)
 
 
-def _canonical_exact_duration(parameters: Any) -> dict[str, Any]:
+def _canonical_duration(parameters: Any) -> dict[str, Any]:
     if not isinstance(parameters, dict) or set(parameters) != {"duration"}:
         raise WorkspaceError("draft_operation_parameters_invalid", 409)
-    value = parameters.get("duration")
-    fields = {"mode", "preferred_minutes", "minimum_minutes", "maximum_minutes"}
-    if not isinstance(value, dict) or set(value) != fields:
-        raise WorkspaceError("invalid_stop_duration", 422)
-    preferred = value.get("preferred_minutes")
-    if (
-        value.get("mode") != "exact"
-        or isinstance(preferred, bool)
-        or not isinstance(preferred, int)
-        or not 15 <= preferred <= 480
-        or value.get("minimum_minutes") != preferred
-        or value.get("maximum_minutes") != preferred
-    ):
-        mode = value.get("mode")
-        if mode in {"preferred", "minimum", "maximum", "range"}:
-            raise WorkspaceError("duration_mode_evaluation_not_supported", 409)
-        raise WorkspaceError("invalid_stop_duration", 422)
-    return {
-        "mode": "exact",
-        "preferred_minutes": preferred,
-        "minimum_minutes": preferred,
-        "maximum_minutes": preferred,
-    }
+    try:
+        return canonical_duration_constraint(parameters["duration"])
+    except ValueError as exc:
+        raise WorkspaceError("invalid_stop_duration", 422) from exc
 
 
-def _is_explicit_exact_no_effect(stop: dict[str, Any], duration: dict[str, Any]) -> bool:
-    constraint = stop.get("duration_constraint")
-    if not isinstance(constraint, dict) or constraint != duration:
-        return False
-    scalar = next(
-        (
-            stop.get(key)
-            for key in (
-                "visit_duration_minutes",
-                "duration_minutes",
-                "service_minutes",
-                "dwell_minutes",
-            )
-            if stop.get(key) is not None
-        ),
-        None,
+def allocate_duration_minutes(
+    plan: PlanArtifactV2,
+    route_matrix: RouteMatrix,
+    config: PlanEvaluatorConfig,
+    targets: set[str],
+) -> PlanArtifactV2:
+    """Retain requested visit lengths where feasible; shorten only explicit flexible targets.
+
+    Fixed order, real road durations and evaluator schedule checks are shared with
+    final certification. This bounded allocation makes no global optimality claim.
+    """
+    stops = {str(stop.get("stop_id") or stop.get("poi_id")): dict(stop) for stop in plan.selected_stops}
+    ownership = attribute_ownership_rows(plan.owned_constraints, frozenset((target, "duration") for target in targets))
+    bounds = {}
+    desired = {}
+    for target in targets:
+        stop = stops[target]
+        lower, upper = duration_bounds(stop["duration_constraint"])
+        for row in ownership.get((target, "duration"), ()):
+            if (
+                row["strength"] in {"locked", "booked", "hard"}
+                or row["relaxation_policy"] in {"never", "explicit_only"}
+                or row["origin"] in {"booking", "user_booking"}
+            ):
+                required_lower, required_upper = duration_bounds(row["canonical_value"])
+                lower, upper = max(lower, required_lower), min(upper, required_upper)
+        if lower > upper:
+            # Keep the request intact; final certification reports the protected conflict.
+            continue
+        bounds[target] = (lower, upper)
+        preferred = stop["duration_constraint"]["preferred_minutes"]
+        desired[target] = max(lower, min(upper, int(preferred or stop["visit_duration_minutes"])))
+        stop["visit_duration_minutes"] = desired[target]
+    evaluator = PlanEvaluator(route_matrix=route_matrix, config=config)
+    for day, ids in _ordered_stop_ids(plan).items():
+        flexible = [target for target in ids if target in bounds and bounds[target][0] < desired[target]]
+        if not flexible:
+            continue
+
+        def schedule_fits(day=day, ids=tuple(ids)) -> bool:
+            failures = []
+            evaluator._check_day_schedule(day, tuple(ids), route_matrix, stops, failures)
+            return not failures
+
+        if schedule_fits():
+            continue
+        for target in flexible:
+            stops[target]["visit_duration_minutes"] = bounds[target][0]
+        if not schedule_fits():
+            for target in flexible:
+                stops[target]["visit_duration_minutes"] = desired[target]
+            continue
+        for target in flexible:
+            low, high = bounds[target][0], desired[target]
+            while low < high:
+                middle = (low + high + 1) // 2
+                stops[target]["visit_duration_minutes"] = middle
+                if schedule_fits():
+                    low = middle
+                else:
+                    high = middle - 1
+            stops[target]["visit_duration_minutes"] = low
+    return replace(
+        plan,
+        selected_stops=tuple(stops[str(stop.get("stop_id") or stop.get("poi_id"))] for stop in plan.selected_stops),
     )
-    return isinstance(scalar, int) and not isinstance(scalar, bool) and scalar == duration["preferred_minutes"]
 
 
 def _validate_parent_duration_record(stop: dict[str, Any]) -> None:
@@ -1201,10 +1290,10 @@ def _validate_parent_duration_record(stop: dict[str, Any]) -> None:
     if not isinstance(constraint, dict):
         raise WorkspaceError("draft_parent_duration_invalid", 409)
     try:
-        canonical = _canonical_exact_duration({"duration": constraint})
+        canonical = _canonical_duration({"duration": constraint})
     except WorkspaceError as exc:
         raise WorkspaceError("draft_parent_duration_invalid", 409) from exc
-    if not scalar_values or scalar_values[0] != canonical["preferred_minutes"]:
+    if not scalar_values or not duration_satisfies(scalar_values[0], canonical):
         raise WorkspaceError("draft_parent_duration_invalid", 409)
 
 
@@ -1230,6 +1319,8 @@ def _route_legs(
         if end:
             sequence.append(end)
         for origin_id, destination_id in zip(sequence, sequence[1:], strict=False):
+            if origin_id == destination_id:
+                continue
             if previous_destination is not None and previous_destination != origin_id:
                 raise WorkspaceError("draft_route_sequence_discontinuous", 409)
             _required_cell(route_matrix, origin_id, destination_id)
@@ -1254,7 +1345,7 @@ def _ordered_stop_ids(plan: PlanArtifactV2) -> dict[int, list[str]]:
         if isinstance(day, bool) or not isinstance(day, int) or not isinstance(stop_ids, (list, tuple)):
             raise WorkspaceError("draft_parent_order_invalid", 409)
         values = [str(stop_id) for stop_id in stop_ids]
-        if not values or any(not stop_id or stop_id in seen for stop_id in values):
+        if day <= 0 or day in result or any(not stop_id or stop_id in seen for stop_id in values):
             raise WorkspaceError("draft_parent_order_invalid", 409)
         result[day] = values
         seen.update(values)
@@ -1269,6 +1360,8 @@ def _reordered_stop_records(
     parent: PlanArtifactV2,
     ordered_by_day: dict[int, list[str]],
     affected_days: set[int],
+    *,
+    allow_day_changes: bool = False,
 ) -> tuple[dict[str, Any], ...]:
     lookup = {str(stop.get("stop_id") or stop.get("poi_id") or ""): dict(stop) for stop in parent.selected_stops}
     if not lookup or any(not stop_id for stop_id in lookup):
@@ -1277,9 +1370,16 @@ def _reordered_stop_records(
     for day, stop_ids in sorted(ordered_by_day.items()):
         for stop_order, stop_id in enumerate(stop_ids, start=1):
             stop = lookup.get(stop_id)
-            if stop is None or stop.get("day") != day:
+            if stop is None or (not allow_day_changes and stop.get("day") != day):
                 raise WorkspaceError("draft_parent_order_invalid", 409)
-            result.append({**stop, "day": day, "stop_order": stop_order} if day in affected_days else stop)
+            if day in affected_days:
+                stop = {**stop, "day": day, "stop_order": stop_order}
+                if allow_day_changes and "lodging_id" in stop:
+                    stop["lodging_id"] = parent.lodging_assignments.get(str(day), "")
+                for alias in ("order", "route_sequence_index", "visit_order"):
+                    if alias in stop:
+                        stop[alias] = stop_order
+            result.append(stop)
     return tuple(result)
 
 

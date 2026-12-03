@@ -35,6 +35,7 @@ from itinerary_system.product_app import hosted, nearby_places
 from itinerary_system.product_app import runtime as runtime_module
 from itinerary_system.product_app.config import ProductConfigError
 from itinerary_system.product_app.postgres_state import PostgresStateError, PostgresStateStore
+from itinerary_system.product_app.routing_runtime import RuntimeRoutingError
 
 ROOT = Path(__file__).resolve().parents[2]
 API = "https://itinerary-test.up.railway.app"
@@ -247,6 +248,71 @@ def test_owner_can_read_real_registry_and_create_durable_session(hosted_factory)
         )
         assert restored.status_code == 200
         assert restored.json()["session"]["session_id"] == session["session_id"]
+
+
+def test_registered_accounts_keep_separate_durable_workspaces(hosted_factory, settings, monkeypatch):
+    from itinerary_system.product_app import postgres_state
+
+    second = str(uuid4())
+    accounts = {TOKEN: OWNER, "Bearer guest-one": OTHER_OWNER, "Bearer guest-two": second}
+    snapshots = {}
+    stores = []
+    released = []
+
+    class ObservedTemporaryDirectory(hosted.tempfile.TemporaryDirectory):
+        def cleanup(self):
+            released.append(Path(self.name))
+            super().cleanup()
+
+    class GuestStore(FakeStore):
+        def __init__(self, state_root, database_url, uid):
+            super().__init__(state_root)
+            assert database_url == DATABASE_URL
+            self.uid = uid
+            stores.append(self)
+
+        def restore(self):
+            super().restore()
+            for name, content in snapshots.get(self.uid, {}).items():
+                path = self.state_root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(content)
+
+        @contextmanager
+        def transaction(self):
+            with super().transaction():
+                yield self
+            snapshots[self.uid] = self.durable
+
+    monkeypatch.setattr(postgres_state, "PostgresStateStore", GuestStore)
+    monkeypatch.setattr(hosted.tempfile, "TemporaryDirectory", ObservedTemporaryDirectory)
+    monkeypatch.setattr(FakeAuth, "verified_uid", lambda _self, bearer: accounts.get(bearer), raising=False)
+
+    with hosted_factory(chosen_settings=replace(settings, allow_signup=True)) as bundle:
+
+        def create(bearer):
+            result = bundle.client.post("/api/sessions", headers={"Authorization": bearer}, json={})
+            assert result.status_code == 200, result.text
+            return result.json()
+
+        def resume(bearer, created):
+            session_id = created["session"]["session_id"]
+            return bundle.client.get(
+                f"/api/sessions/{session_id}",
+                headers={"Authorization": bearer, "X-Session-Token": created["mutation_token"]},
+            )
+
+        owner = create(TOKEN)
+        first = create("Bearer guest-one")
+        other = create("Bearer guest-two")
+        assert stores[0].state_root in released
+        assert resume("Bearer guest-two", first).status_code in {401, 404}
+        assert resume("Bearer guest-two", owner).status_code in {401, 404}
+        assert resume(TOKEN, other).status_code in {401, 404}
+        assert resume("Bearer guest-one", first).status_code == 200
+        assert resume(TOKEN, owner).status_code == 200
+        assert [store.uid for store in stores] == [OTHER_OWNER, second, OTHER_OWNER]
+    assert released == [store.state_root for store in stores]
 
 
 @pytest.mark.parametrize("origin", [None, API, FRONTEND])
@@ -577,8 +643,68 @@ def test_timed_out_preview_cannot_leave_live_runtime_while_worker_writes_cache(h
             assert finished.wait(5)
         assert (bundle.cache / "late-worker-cache.json").read_bytes() == b'{"late":true}'
         assert (response.status_code, bundle.store.poisoned) == (503, True)
+        assert response.json() == {"detail": "hosted_state_unavailable"}
+        assert response.headers["x-preview-code"] == "preview_execution_timeout"
+        assert response.headers["x-preview-stage"] == "compute"
         assert "late-worker-cache.json" not in bundle.store.durable
         assert bundle.client.get("/api/runs", headers=owner_headers(bundle)).status_code == 503
+
+
+def test_preview_matrix_rate_limit_is_logged_and_can_be_retried(hosted_factory, monkeypatch, caplog):
+    from itinerary_system.product_app import trip_replanner
+
+    with hosted_factory() as bundle:
+        created = bundle.client.post("/api/sessions", json={}, headers=owner_headers(bundle)).json()
+        session = created["session"]
+        base = f"/api/sessions/{session['session_id']}"
+        headers = owner_headers(bundle, Origin=FRONTEND, **{"X-Session-Token": created["mutation_token"]})
+        stage = bundle.client.post(
+            base + "/draft/operations",
+            headers=headers,
+            json={
+                "expected_revision": session["revision"],
+                "type": "replan_trip",
+                "target": "trip",
+                "source": "copilot",
+                "evidence_refs": [],
+                "parameters": {
+                    "start_city": None,
+                    "coastal": False,
+                    "required_place_ids": [],
+                    "excluded_place_ids": [],
+                    "avoid_regions": [],
+                    "verify_official": True,
+                    "max_daily_drive_minutes": 720,
+                },
+            },
+        )
+        assert stage.status_code == 200, stage.text
+        revision = stage.json()["session"]["revision"]
+        monkeypatch.setattr(trip_replanner, "read_official_sources", lambda **_: [])
+        calls = []
+
+        def fail_matrix(request):
+            calls.append(request)
+            raise RuntimeRoutingError("routing_rate_limited")
+
+        monkeypatch.setattr(bundle.router, "table", fail_matrix, raising=False)
+        for _ in range(2):
+            response = bundle.client.post(base + "/preview", headers=headers, json={"expected_revision": revision})
+            assert response.status_code == 429, response.text
+            assert response.json() == {"detail": "routing_rate_limited"}
+            assert response.headers["x-preview-stage"] == "routing"
+            assert response.headers["x-preview-code"] == "routing_rate_limited"
+            assert "x-preview-id" in response.headers["access-control-expose-headers"].lower()
+        assert len(calls) == 2
+        records = [json.loads(r.message) for r in caplog.records if r.message.startswith('{"event":"preview_outcome"')]
+        assert len(records) == 2 and len({r["preview_id"] for r in records}) == 2
+        assert records[-1]["preview_id"] == response.headers["x-preview-id"]
+        assert all(
+            r["stage"] == "routing" and r["code"] == "routing_rate_limited" and r["http_status"] == 429 for r in records
+        )
+        assert all(secret not in caplog.text for secret in (TOKEN, session["session_id"], created["mutation_token"]))
+        assert not bundle.store.poisoned
+        assert bundle.client.get("/api/runs", headers=headers).status_code == 200
 
 
 def test_auth_outage_is_sanitized_503_without_poisoning_unchanged_store(hosted_factory):

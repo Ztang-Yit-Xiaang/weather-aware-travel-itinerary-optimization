@@ -579,6 +579,7 @@ export async function renderGeographicMap({
   mapConfig,
   selectedAlternativeId,
   selectedDay = null,
+  selectedStopId = null,
   selectedRouteLegId = null,
   interactionMode = "select",
   exploratoryPin = null,
@@ -589,6 +590,7 @@ export async function renderGeographicMap({
   selectedCandidateId = null,
   showPoiCandidates = false,
   interestRegions = null,
+  interestViewContext = null,
   interestMassLevel = 0.8,
   selectedInterestId = null,
   onSelectStop = () => {},
@@ -605,8 +607,13 @@ export async function renderGeographicMap({
   const interestVisible = interestRegions?.exploration_plan_id === planId
     && interestRegions?.exploration_plan_content_hash === plan?.content_hash
     && interestRegions?.context?.day === selectedDay;
-  const viewKey = JSON.stringify([planId, plan?.content_hash, selectedDay, interestVisible, selectedInterestId,
-    interestRegions?.search_context?.stop_id, interestRegions?.search_context?.radius_km, interestRegions?.search_context?.area_mode]);
+  const cameraContext = interestVisible ? interestRegions.search_context || {} : interestViewContext;
+  const contextKey = context => JSON.stringify([planId, plan?.content_hash, selectedDay, context !== null, selectedInterestId,
+    context?.stop_id, context?.radius_km, context?.area_mode]);
+  const requestedKey = contextKey(cameraContext);
+  // A refresh hides stale estimates, but is not a new camera context. A first
+  // result or changed search still gets its own bounds once evidence arrives.
+  const viewKey = !interestVisible && requestedKey !== activeViewKey ? contextKey(null) : requestedKey;
   const initialCamera = viewKey === activeViewKey ? activeController?.camera() || retainedCamera : null;
   disposeGeographicMap();
   if (!planId) {
@@ -642,6 +649,7 @@ export async function renderGeographicMap({
     activePlanId: planId,
     selectedRouteLegId,
     selectedDay,
+    selectedStopId,
     interactionMode,
     exploratoryPin,
     draftWaypoints,

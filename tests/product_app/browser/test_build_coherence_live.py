@@ -32,10 +32,18 @@ from test_e2e1_live_copilot_chat import (
     _capture_ready,
     _http_record,
     _map_ack,
+    _open_visit_details,
     _preserve_browser_evidence,
     _write_json,
     expect,
     sync_playwright,
+)
+from waypoint_ui_fixture import (
+    CURRENT_MAP,
+    OBSERVE_REAL_MAPS,
+    browser_network_record,
+    classify_browser_network,
+    map_cancellation_policy,
 )
 
 BASE_URL = os.environ.get("PRODUCT_E2E_BASE_URL")
@@ -65,15 +73,16 @@ def test_cached_page_requires_reload_and_preserves_active_plan_across_real_resta
     run_id = os.environ["PRODUCT_E2E_RUN_ID"] + "_" + plan_context
     http_index, requests, checkpoints, page_errors = [], [], {}, []
     console_errors, request_failures = [], []
+    network_failures, response_errors = [], []
+    network_policy = network_assets = None
     phase = "generation_a"
     private_base = Path(__file__).resolve().parents[3] / "tmp"
     private_base.mkdir(exist_ok=True)
     # Pytest redirects the default temp root and expands names to 32 hex digits.
     # Keep the explicit root/prefix short enough for the copied routing paths.
-    with (
-        tempfile.TemporaryDirectory(prefix="b", dir=private_base, delete=False) as temporary,
-        sync_playwright() as runtime,
-    ):
+    # Keep the retained exact-copy fixture within Windows path limits.
+    temporary = tempfile.mkdtemp(prefix="b", dir=private_base)
+    with sync_playwright() as runtime:
         private = Path(temporary)
         repository, durable_state = private / "repo", private / "state"
         copy_product_inputs(repository, evidence)
@@ -81,6 +90,7 @@ def test_cached_page_requires_reload_and_preserves_active_plan_across_real_resta
             headless=True, **({"executable_path": str(CHROME)} if CHROME.is_file() else {})
         )
         context = browser.new_context(viewport={"width": 1440, "height": 900})
+        context.add_init_script(OBSERVE_REAL_MAPS)
         context.add_init_script("""document.addEventListener('click', event => {
           if (!event.target.closest?.('#reload-current-build')) return;
           sessionStorage.setItem('e2e.build.reload', JSON.stringify({
@@ -92,7 +102,12 @@ def test_cached_page_requires_reload_and_preserves_active_plan_across_real_resta
         page = context.new_page()
         page.on("pageerror", lambda error: page_errors.append(str(error)))
         page.on("console", lambda item: console_errors.append(item.text) if item.type == "error" else None)
-        page.on("requestfailed", lambda item: request_failures.append({"url": item.url, "failure": item.failure}))
+
+        def record_failure(request):
+            request_failures.append({"url": request.url, "failure": request.failure})
+            network_failures.append(browser_network_record(request, phase))
+
+        page.on("requestfailed", record_failure)
         page.on(
             "request",
             lambda request: requests.append(
@@ -106,6 +121,8 @@ def test_cached_page_requires_reload_and_preserves_active_plan_across_real_resta
         )
 
         def record(response):
+            if response.status >= 400:
+                response_errors.append(browser_network_record(response.request, phase, http_status=response.status))
             if "/api/" not in response.url:
                 return
             row = {"phase": phase, **_http_record(response)}
@@ -132,6 +149,8 @@ def test_cached_page_requires_reload_and_preserves_active_plan_across_real_resta
             _write_json(
                 evidence / f"{code}_visible_recovery.json",
                 {
+                    "app_shell_hidden": page.locator("#app-shell").is_hidden(),
+                    "reload_visible": page.locator("#reload-current-build").is_visible(),
                     "code": code,
                     "text": page.locator("#loading-screen").inner_text(),
                     "html": page.locator("#loading-screen").inner_html(),
@@ -144,6 +163,7 @@ def test_cached_page_requires_reload_and_preserves_active_plan_across_real_resta
             page.locator('.day-card[data-day="7"]').click()
             expect(page.locator("#map-context-title")).to_contain_text("Griffith")
             page.locator("#map-edit-button").click()
+            _open_visit_details(page)
             page.locator("#inspect-edit-stop").click()
             page.locator("#typed-edit-surface summary").filter(has_text="Duration and time window").click()
             form = page.locator('[data-typed-operation="set_stop_duration"]')
@@ -157,10 +177,11 @@ def test_cached_page_requires_reload_and_preserves_active_plan_across_real_resta
             page.wait_for_load_state("networkidle", timeout=20_000)
             return form
 
-        with _preserve_browser_evidence(
-            context, page, evidence, {"page_errors": page_errors, "request_failures": request_failures}
-        ):
-            try:
+        completed = False
+        try:
+            with _preserve_browser_evidence(
+                context, page, evidence, {"page_errors": page_errors, "request_failures": request_failures}
+            ):
                 with guarded_generation(repository, durable_state, evidence, BASE_URL, run_id, "generation_a") as first:
                     page.goto(f"{BASE_URL}/app/itinerary", wait_until="domcontentloaded")
                     parent = capture("initial_parent")
@@ -172,6 +193,7 @@ def test_cached_page_requires_reload_and_preserves_active_plan_across_real_resta
                         page.locator('.day-card[data-day="5"]').click()
                         expect(page.locator("#map-context-title")).to_contain_text("Bixby Creek Bridge")
                         page.locator("#map-edit-button").click()
+                        _open_visit_details(page)
                         page.locator("#inspect-edit-stop").click()
                         page.locator(".legacy-edit-controls summary").click()
                         page.locator("#registered-candidate").select_option("pfeiffer_big_sur_state_park")
@@ -251,6 +273,34 @@ def test_cached_page_requires_reload_and_preserves_active_plan_across_real_resta
                     assert pointer.get("decision_id") == (decision["decision_id"] if decision else None)
                     after_reload = capture("active_plan_after_update")
                     assert after_reload == accepted_ack
+                    network_assets = page.evaluate(
+                        """() => {const map="""
+                        + CURRENT_MAP
+                        + """,style=map.getStyle();
+                        return {observed_at:new Date().toISOString(),container_id:map.getContainer().id,
+                          map_dataset:{...map.getContainer().dataset},sprite:style.sprite??null,
+                          vector_sources:Object.fromEntries(Object.entries(style.sources).filter(([,s])=>s.type==='vector'))};}"""
+                    )
+                    configuration_file = next(
+                        row["file"]
+                        for row in reversed(http_index)
+                        if row["phase"] == "generation_b_reloaded"
+                        and row["method"] == "GET"
+                        and row["url"] == BASE_URL + "/api/map/config"
+                    )
+                    configuration_http = json.loads((evidence / configuration_file).read_text(encoding="utf-8"))
+                    assert configuration_http["response_status_code"] == 200
+                    network_policy = map_cancellation_policy(
+                        json.loads(configuration_http["response_body_utf8"]),
+                        {"sources": network_assets["vector_sources"], "sprite": network_assets["sprite"]},
+                    )
+                    network_assets.update(
+                        schema_version="real-map-asset-sources-v1",
+                        context=plan_context,
+                        phase="generation_b_reloaded",
+                        map_configuration_http_file=configuration_file,
+                    )
+                    _write_json(evidence / "map_asset_sources.json", network_assets)
                     reload_input = json.loads(page.evaluate("sessionStorage.getItem('e2e.build.reload')"))
                     assert reload_input["trusted"] is True and reload_input["client_build"] == client_build
                     _write_json(evidence / "reload_control_input.json", reload_input)
@@ -297,7 +347,6 @@ def test_cached_page_requires_reload_and_preserves_active_plan_across_real_resta
                             {"status": failure.code, "body_utf8": body},
                         )
                 assert page_errors == []
-                assert request_failures == []
                 assert all(
                     "server responded with a status of" in message
                     and any(f" {code} " in message for code in (409, 503))
@@ -351,7 +400,9 @@ def test_cached_page_requires_reload_and_preserves_active_plan_across_real_resta
                         ],
                     },
                 )
-            finally:
+            completed = True
+        finally:
+            try:
                 _write_json(evidence / "http_index.json", http_index)
                 _write_json(evidence / "request_index.json", requests)
                 _write_json(evidence / "map_checkpoints.json", checkpoints)
@@ -363,4 +414,33 @@ def test_cached_page_requires_reload_and_preserves_active_plan_across_real_resta
                         "request_failures": request_failures,
                     },
                 )
-        browser.close()
+                _write_json(evidence / "network_failures.json", network_failures)
+                _write_json(evidence / "response_errors.json", response_errors)
+                if network_policy is not None:
+                    classification = {
+                        "map_configuration_http_file": network_assets["map_configuration_http_file"],
+                        "rendered_map_asset_sources_file": "map_asset_sources.json",
+                        **classify_browser_network(network_failures, network_policy),
+                    }
+                    _write_json(evidence / "network_classification.json", classification)
+                if completed:
+                    assert page_errors == []
+                    assert all(
+                        "server responded with a status of" in message
+                        and any(f" {code} " in message for code in (409, 503))
+                        for message in console_errors
+                    )
+                    assert classification["blocking_failure_indexes"] == [], classification
+                    assert len(response_errors) == 2 and [row["http_status"] for row in response_errors] == [409, 503]
+                    _write_json(
+                        evidence / "network_completion.json",
+                        {
+                            "context": plan_context,
+                            "context_closed": True,
+                            "raw_record_count": len(network_failures),
+                            "final_state": "source_guard_latched",
+                            "completed_at": datetime.now(UTC).isoformat(),
+                        },
+                    )
+            finally:
+                browser.close()

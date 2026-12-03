@@ -8,7 +8,7 @@ from math import isfinite
 from typing import Any
 
 from ..research_artifacts import PlanArtifactV2, stable_content_hash
-from .models import OwnedConstraint, OwnershipPolicy
+from .models import OwnedConstraint, OwnershipPolicy, canonical_duration_constraint, duration_satisfies
 
 _ATTRIBUTE_RELATIONS = {
     "existence": frozenset({"must_keep", "existence", "exists", "attribute:existence"}),
@@ -379,22 +379,7 @@ def _bounded_int(value: Any, *, minimum: int, maximum: int, label: str) -> int:
 
 
 def _canonical_duration(value: Any) -> dict[str, Any]:
-    expected = {"mode", "preferred_minutes", "minimum_minutes", "maximum_minutes"}
-    if not isinstance(value, dict) or set(value) != expected or value.get("mode") != "exact":
-        raise ValueError("attribute duration value must be a canonical exact object")
-    values = tuple(value.get(key) for key in ("preferred_minutes", "minimum_minutes", "maximum_minutes"))
-    if (
-        any(isinstance(item, bool) or not isinstance(item, int) or not 15 <= item <= 480 for item in values)
-        or not values[0] == values[1] == values[2]
-    ):
-        raise ValueError("attribute duration value must be a canonical exact object")
-    minutes = values[0]
-    return {
-        "mode": "exact",
-        "preferred_minutes": minutes,
-        "minimum_minutes": minutes,
-        "maximum_minutes": minutes,
-    }
+    return canonical_duration_constraint(value)
 
 
 def _canonical_time_window(value: Any) -> dict[str, Any]:
@@ -428,4 +413,9 @@ def _canonical_time_window(value: Any) -> dict[str, Any]:
 def _satisfaction(actual: Any, required: Any) -> str:
     if actual is None:
         return "unavailable"
+    if isinstance(required, dict) and "mode" in required:
+        minutes = actual.get("preferred_minutes")
+        if minutes is None:
+            return "unavailable"
+        return "satisfied" if duration_satisfies(minutes, required) else "unsatisfied"
     return "satisfied" if actual == required else "unsatisfied"

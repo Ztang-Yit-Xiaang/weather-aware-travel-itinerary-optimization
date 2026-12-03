@@ -47,6 +47,7 @@ BUILD_FINGERPRINT_SUFFIXES = frozenset(
         ".py",
         ".svg",
         ".webmanifest",
+        ".woff",
     }
 )
 
@@ -151,6 +152,8 @@ class ProductRuntime:
         self.registry: ProductRunRegistry | None = None
         self.service: ProductService | None = None
         self.routing = routing
+        self._default_routing: RuntimeRoutingService | None = None
+        self._routing_health: RuntimeRoutingService | None = None
         self.state_layout = LocalStateLayout(config.state_root)
         self._components: dict[str, ComponentHealthV1] = {}
         self._initialized = False
@@ -232,6 +235,10 @@ class ProductRuntime:
             try:
                 if self.routing is None:
                     self.routing = RuntimeRoutingService(
+                        base_url=self.config.routing_base_url,
+                    )
+                    self._default_routing = self.routing
+                    self._routing_health = RuntimeRoutingService(
                         base_url=self.config.routing_base_url,
                         timeout_seconds=1.0,
                     )
@@ -343,10 +350,13 @@ class ProductRuntime:
     def _probe_routing(self) -> ComponentHealthV1:
         """Exercise one bounded nearest-road query without mutating product state."""
 
-        if self.routing is None:
+        router = self.routing
+        if router is self._default_routing:
+            router = self._routing_health
+        if router is None:
             return _component("routing", "degraded", False, "routing_unavailable")
         try:
-            result = self.routing.nearest("routing_health_probe", (34.0522, -118.2437))
+            result = router.nearest("routing_health_probe", (34.0522, -118.2437))
         except RuntimeRoutingError as exc:
             return _component("routing", "degraded", False, exc.code)
         if result.validation_state == "rejected":

@@ -9,6 +9,7 @@ import pytest
     [
         "mutation_recovery_frontend_contract.test.mjs",
         "mutation_ui_contract.test.mjs",
+        "undo_availability_contract.test.mjs",
     ],
 )
 def test_pending_mutation_recovery_contract(script: str) -> None:

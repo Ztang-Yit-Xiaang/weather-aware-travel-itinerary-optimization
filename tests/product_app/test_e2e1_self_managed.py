@@ -236,7 +236,11 @@ def test_self_managed_modes_never_consume_billed_authorization(monkeypatch, flag
 
 def test_new_modes_bind_all_actual_fixture_and_verifier_inputs():
     expected = {
+        "test_workspace_stability_live.py": {
+            "tests/product_app/browser/waypoint_ui_fixture.py",
+        },
         "test_copilot_queued_preview_live.py": {
+            "tests/product_app/browser/waypoint_ui_fixture.py",
             "tests/product_app/browser/copilot_conversation_fixture.py",
             "tests/product_app/browser/test_copilot_conversation_journeys_live.py",
             "tests/product_app/browser/test_selection_conversation_generation_live.py",
@@ -282,11 +286,116 @@ def test_new_modes_bind_all_actual_fixture_and_verifier_inputs():
             "scripts/verify_e2e1_waypoint_pointer.py",
         },
     }
+    cohort = {
+        "test_copilot_conversation_journeys_live.py",
+        "test_e2e1_vertical_slice_live.py",
+        "test_map_initialization_recovery_live.py",
+        "test_mobile_chat_journey_live.py",
+        "test_optional_evidence_fault_live.py",
+        "test_preview_geography_fault_live.py",
+        "test_same_plan_remount_live.py",
+        "test_selection_conversation_generation_live.py",
+        "test_webgl_recovery_live.py",
+        "test_workspace_stability_live.py",
+        "test_owned_combined_journey_live.py",
+        "test_evaluated_variants_live.py",
+        "test_candidate_day_matrix_live.py",
+        "test_copilot_combined_conflicts_live.py",
+        "test_copilot_queued_preview_live.py",
+    }
+    for filename in cohort:
+        expected.setdefault(filename, set()).update(
+            {
+                "tests/product_app/browser/waypoint_ui_fixture.py",
+                "scripts/verify_e2e1_network_observations.py",
+            }
+        )
+        if filename not in {
+            "test_e2e1_vertical_slice_live.py",
+            "test_evaluated_variants_live.py",
+            "test_candidate_day_matrix_live.py",
+        }:
+            expected[filename].add("tests/product_app/browser/test_e2e1_vertical_slice_live.py")
     for filename, helpers in expected.items():
         inputs = deterministic_source_inputs("tests/product_app/browser/" + filename)
         assert helpers | {"tests/product_app/browser/test_e2e1_live_copilot_chat.py"} <= set(inputs)
         assert len(inputs) == len(set(inputs))
         assert all((dispatch.ROOT / path).is_file() for path in inputs)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [None, "unrelated_post", "unapproved_case", "map_in_sdk_partition", "missing_sdk_record", "late_sdk_callback"],
+)
+def test_sdk_transport_proof_cannot_excuse_unrelated_network_observations(tmp_path, fault):
+    from test_e2e1_network_observations_verifier import BASE, cohort_inputs, write_cohort
+
+    data, expected, lifecycles = cohort_inputs(tmp_path, fake=True)
+    url = BASE + "/api/sessions/demo/copilot/messages"
+    if fault == "unrelated_post":
+        data["network_observations.json"][-1]["url"] = BASE + "/api/sessions/demo/draft/operations"
+    elif fault == "map_in_sdk_partition":
+        data["network_partitions.json"]["fake_sdk_stream_abort_indexes"] = [0, 1]
+        data["network_partitions.json"]["domains"][0]["observation_indexes"] = []
+    elif fault == "missing_sdk_record":
+        data["network_partitions.json"]["fake_sdk_stream_abort_indexes"] = []
+    elif fault == "late_sdk_callback":
+        data["network_observations.json"][-1]["observed_at"] = "2026-09-08T16:00:03+00:00"
+    write_cohort(tmp_path, data)
+    if fault:
+        with pytest.raises(core.E2E1VerificationError):
+            core._verify_cohort_map_network(
+                tmp_path,
+                BASE,
+                expected,
+                lifecycles=lifecycles,
+                fake_sdk_chat_urls=() if fault == "unapproved_case" else {url},
+            )
+    else:
+        core._verify_cohort_map_network(tmp_path, BASE, expected, lifecycles=lifecycles, fake_sdk_chat_urls={url})
+
+
+def test_conversation_network_projection_keeps_typed_and_selection_legacy_scopes_distinct(tmp_path):
+    import ast
+
+    from test_e2e1_network_observations_verifier import cohort_inputs
+
+    data, _, _ = cohort_inputs(tmp_path)
+    raw = data["network_observations.json"]
+    legacy = [{key: row[key] for key in ("url", "failure")} for row in raw]
+    source = Path(verifier.__file__)
+    function = next(
+        node
+        for node in ast.parse(source.read_text(encoding="utf-8")).body
+        if isinstance(node, ast.FunctionDef) and node.name == "_conversation"
+    )
+    loop = next(
+        node
+        for node in function.body
+        if isinstance(node, ast.For)
+        and isinstance(node.target, ast.Tuple)
+        and [target.id for target in node.target.elts] == ["name", "test_name"]
+    )
+    index = next(
+        i
+        for i, node in enumerate(loop.body)
+        if isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == "raw_network" for target in node.targets)
+    )
+    check = compile(ast.Module(body=loop.body[index : index + 2], type_ignores=[]), str(source), "exec")
+    for name, expected, wrong in (("fake_sdk_cancel", raw, legacy), ("selection_conversation_generation", legacy, raw)):
+        namespace = {
+            "case": tmp_path,
+            "load": verifier.load,
+            "require": verifier.require,
+            "name": name,
+            "failures": expected,
+        }
+        exec(check, namespace)
+        for forged in ([], wrong):
+            namespace["failures"] = forged
+            with pytest.raises(core.E2E1VerificationError, match="conversation_network_projection_unbound"):
+                exec(check, namespace)
 
 
 def test_owned_fixture_output_cannot_leave_repository(tmp_path, monkeypatch):
@@ -371,7 +480,9 @@ def test_incomplete_stream_cannot_be_counted_as_a_complete_model_response():
         verifier._stream(changed, complete=False)
 
 
-def test_private_copy_inventory_and_fingerprints_bind_exact_production_inputs():
+def test_private_copy_inventory_and_fingerprints_bind_exact_production_inputs(monkeypatch):
+    import verify_e2e1_bootstrap_recovery as bootstrap
+
     from itinerary_system.product_app.runtime import product_build_id
 
     paths = verifier._private_input_universe(core.ROOT)
@@ -391,6 +502,24 @@ def test_private_copy_inventory_and_fingerprints_bind_exact_production_inputs():
     rows = [{"path": path} for path in paths]
     registry = (core.ROOT / "configs/product_app_registry.json").read_bytes()
     assert verifier._private_build_id(core.ROOT, rows, registry) == product_build_id(core.ROOT)
+    baseline = product_build_id(core.ROOT)
+    assert bootstrap.fingerprint(rows, {}) == baseline
+    read_bytes = Path.read_bytes
+    for relative in (
+        "src/itinerary_system/product_app/static/js/app.js",
+        "src/itinerary_system/interest_model.py",
+    ):
+        target = core.ROOT / relative
+        changed = read_bytes(target) + b"\n"
+        with monkeypatch.context() as source_patch:
+            source_patch.setattr(
+                Path,
+                "read_bytes",
+                lambda path, target=target, changed=changed: changed if path == target else read_bytes(path),
+            )
+            expected = product_build_id(core.ROOT)
+        assert expected != baseline
+        assert bootstrap.fingerprint(rows, {relative: changed}) == expected
     value = json.loads(registry)
     next(row for row in value["runs"] if row["default"])["label"] += " unit alternate generation"
     alternate = json.dumps(value).encode()
@@ -878,22 +1007,26 @@ def test_combined_conflict_audit_rejects_forged_success_and_disconnected_state(c
 
 def test_scenario_reader_passes_list_artifacts_to_combined_receipt(tmp_path, monkeypatch):
     """Portable reader regression; mocked audit boundaries are not runtime proof."""
+    from test_e2e1_network_observations_verifier import cohort_inputs
+
     name, node = "combined_chat", "tests.product_app.browser.test_unit::test_unit"
     case = tmp_path / "conversation" / name
     case.mkdir(parents=True)
     state = tmp_path / "_state" / hashlib.sha256(name.encode()).hexdigest()[:12]
     state.mkdir(parents=True)
-    identity = {"active_plan_id": "parent"}
+    network, expected, lifecycles = cohort_inputs(case)
+    identity = expected["main"]
     artifacts = {
         "trace.json": {
             "schema_version": "conversation-browser-v1",
             "scenario": name,
             "assertions_passed": True,
             "initial": identity,
+            "accepted_map": identity,
         },
         "exact_chat_io.json": [],
         "console_errors.json": [],
-        "network_failures.json": [],
+        "network_failures.json": network["network_observations.json"],
         "server_lifecycle.json": {"state_directory": str(state.resolve())},
         "provider_scope.json": {
             "live_provider_call_count": 0,
@@ -929,8 +1062,7 @@ def test_scenario_reader_passes_list_artifacts_to_combined_receipt(tmp_path, mon
         verifier,
         "_lifecycle",
         lambda *args, **kwargs: {
-            "installed_at": "2026-10-07T00:00:01+00:00",
-            "finalized_at": "2026-10-07T00:00:02+00:00",
+            **lifecycles["main"],
             "run_id": "unit_combined_chat",
             "process_id": 77,
             "sent_provider_calls": 0,
@@ -949,7 +1081,7 @@ def test_scenario_reader_passes_list_artifacts_to_combined_receipt(tmp_path, mon
             "pid": 77,
             "exit_code": 0,
             "outer_app_server_started": False,
-            "started_at": "2026-10-07T00:00:00+00:00",
+            "started_at": lifecycles["main"]["installed_at"],
         },
     )
     assert observed == [("combined_chat", [])] and result["verified"] and result["test_count"] == 1

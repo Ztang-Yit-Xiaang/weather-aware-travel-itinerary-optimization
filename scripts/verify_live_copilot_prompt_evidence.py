@@ -27,6 +27,8 @@ from run_live_copilot_prompt_evaluation import (  # noqa: E402
     choose_effort,
 )
 
+from itinerary_system.product_app.copilot_prompt import PROMPT_VERSION, prompt_sha256  # noqa: E402
+
 _CASE_FIELDS = {
     "schema_version",
     "generated_at",
@@ -65,6 +67,8 @@ def _verify_case_document(*, path: Path, corpus_path: Path, corpus: dict[str, An
         raise ValueError("raw_provider_content_not_allowed")
     if document["reasoning_effort"] != effort or document["model"] == "offline-fake":
         raise ValueError("case_evidence_identity_mismatch")
+    if document["prompt_version"] != PROMPT_VERSION or document["prompt_sha256"] != prompt_sha256():
+        raise ValueError("case_evidence_prompt_identity_mismatch")
     if document["corpus_path"] != corpus_path.relative_to(REPOSITORY_ROOT).as_posix():
         raise ValueError("case_evidence_corpus_path_mismatch")
     if document["corpus_sha256"] != _file_sha256(corpus_path):
@@ -82,6 +86,10 @@ def _verify_case_document(*, path: Path, corpus_path: Path, corpus: dict[str, An
     if not isinstance(records, list) or not all(isinstance(record, dict) for record in records):
         raise ValueError("invalid_case_evidence_records")
     summary = evaluate_results(corpus, records, model=document["model"])
+    from verify_live_copilot_prompt_evidence_v2 import _validate_record_bindings, verify_rejection_witness
+
+    _validate_record_bindings(document, controls)
+    verify_rejection_witness(path, document, corpus, effort)
     failure_counts: dict[str, int] = {}
     for record in records:
         code = record.get("safe_failure_code")
@@ -117,6 +125,9 @@ def verify_evidence_directory(output_dir: Path, corpus_path: Path = DEFAULT_CORP
     for effort, recomputed in summaries.items():
         if _read_json(output_dir / f"{effort}_summary.json") != recomputed:
             raise ValueError(f"{effort}_summary_mismatch")
+    from verify_live_copilot_prompt_evidence_v2 import validate_unique_response_hashes
+
+    validate_unique_response_hashes([_read_json(output_dir / f"{effort}_cases.json") for effort in summaries])
     source_hashes = {summary["source_snapshot_sha256"] for summary in summaries.values()}
     if len(source_hashes) != 1:
         raise ValueError("comparison_source_snapshot_mismatch")

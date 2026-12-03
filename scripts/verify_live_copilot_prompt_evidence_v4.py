@@ -37,12 +37,17 @@ from run_live_copilot_prompt_evaluation_v2 import (  # noqa: E402
     build_source_snapshot,
     canonical_sha256,
 )
+from verify_live_copilot_prompt_evidence_v3 import validate_provider_response  # noqa: E402
 
-from itinerary_system.product_app.copilot_prompt import build  # noqa: E402
+from itinerary_system.product_app.copilot_prompt import PROMPT_VERSION, build  # noqa: E402
 from itinerary_system.product_app.openai_copilot import (  # noqa: E402
     OpenAIInterpretationSchemaV1,
-    _canonicalize_provider_copy,
-    _to_dataclass,
+)
+from itinerary_system.product_app.openai_copilot import (  # noqa: E402
+    _canonicalize_provider_copy as _canonicalize_provider_copy,
+)
+from itinerary_system.product_app.openai_copilot import (  # noqa: E402
+    _to_dataclass as _to_dataclass,
 )
 
 _REQUEST_FIELDS = {
@@ -155,6 +160,7 @@ def validate_exact_io(
     if (
         document["reasoning_effort"] != effort
         or document["model"] != case_document["model"]
+        or document["model"] == "offline-fake"
         or document["prompt_sha256"] != case_document["prompt_sha256"]
         or document["source_snapshot_sha256"] != case_document["source_snapshot"]["content_hash"]
         or document["request_controls_sha256"] != case_document["request_controls"]["content_hash"]
@@ -175,8 +181,15 @@ def validate_exact_io(
         raise ValueError("exact_io_records_invalid")
     cases = {case["case_id"]: case for case in corpus["cases"]}
     fixtures = corpus["context_fixtures"]
+    v2.evaluate_results(corpus, case_document["records"], model=case_document["model"])
     evidence_records = {record["case_id"]: record for record in case_document["records"]}
+    provider_case_ids = {
+        case_id
+        for case_id, record in evidence_records.items()
+        if record.get("case_evidence_schema") != v2.LOCAL_GUARD_RECORD_SCHEMA
+    }
     counts: dict[str, int] = {}
+    response_hashes: set[str] = set()
     previous_completed: datetime | None = None
     for sequence, record in enumerate(records, start=1):
         if not isinstance(record, dict) or set(record) != _TRANSPORT_FIELDS:
@@ -193,11 +206,13 @@ def validate_exact_io(
         ):
             raise ValueError("exact_transport_identity_invalid")
         case_id = record["case_id"]
-        if case_id not in evidence_records or case_id not in cases:
+        if case_id not in provider_case_ids or case_id not in cases:
             raise ValueError("exact_transport_case_invalid")
         counts[case_id] = counts.get(case_id, 0) + 1
         if record["case_attempt"] != counts[case_id]:
             raise ValueError("exact_transport_attempt_order_invalid")
+        if counts[case_id] != 1:
+            raise ValueError("exact_transport_retry_unsupported")
         started = parse_aware(record["started_at"], "exact_transport_time_invalid")
         completed = parse_aware(record["completed_at"], "exact_transport_time_invalid")
         if completed < started or (previous_completed is not None and started < previous_completed):
@@ -251,35 +266,15 @@ def validate_exact_io(
         ):
             raise ValueError("exact_request_semantics_mismatch")
         evidence = evidence_records[case_id]
-        response_id = response.get("id")
-        if (
-            response.get("status") != "completed"
-            or not isinstance(response_id, str)
-            or not response_id
-            or hash_text(response_id) != evidence["provider_response_id_sha256"]
-            or response.get("created_at") != evidence["provider_created_at"]
-            or response.get("model") != evidence["provider_model"]
-        ):
-            raise ValueError("exact_response_identity_mismatch")
-        try:
-            parsed_json = json.loads(output_text(response))
-            parsed = OpenAIInterpretationSchemaV1.model_validate(parsed_json, strict=True)
-        except (TypeError, ValueError) as exc:
-            raise ValueError("exact_response_schema_invalid") from exc
-        canonical = _canonicalize_provider_copy(_to_dataclass(parsed), context=context, message=case["input"])
-        parsed_intents = [intent.as_dict() for intent in canonical.intents]
-        if (
-            canonical.state != evidence["state"]
-            or [intent["type"] for intent in parsed_intents] != evidence["intents"]
-            or parsed_intents != evidence["typed_intents"]
-            or canonical.permission != evidence["permission"]
-            or parsed.highlights.model_dump(mode="json") != evidence["highlights"]
-        ):
-            raise ValueError("exact_response_projection_mismatch")
-    if set(counts) != set(evidence_records):
+        validate_provider_response(response, evidence, context=context, message=case["input"])
+        response_hash = evidence["provider_response_id_sha256"]
+        if response_hash in response_hashes:
+            raise ValueError("duplicate_provider_response_hash")
+        response_hashes.add(response_hash)
+    if set(counts) != provider_case_ids:
         raise ValueError("exact_transport_case_universe_mismatch")
     for case_id, evidence in evidence_records.items():
-        if counts[case_id] != evidence["attempt_count"]:
+        if counts.get(case_id, 0) != evidence["attempt_count"]:
             raise ValueError("exact_transport_attempt_count_mismatch")
     return {
         "path": path.name,
@@ -356,9 +351,11 @@ def validate_record_bindings(document: dict[str, Any], controls: dict[str, Any])
             raise ValueError("record_control_binding_mismatch")
         if record.get("source_snapshot_sha256") != document["source_snapshot"]["content_hash"]:
             raise ValueError("record_source_binding_mismatch")
+        if record.get("case_evidence_schema") == v2.LOCAL_GUARD_RECORD_SCHEMA:
+            continue  # Exact local metadata and semantic replay are checked by evaluate_results.
         if not provider_model_matches(document["model"], record.get("provider_model")):
             raise ValueError("record_provider_model_mismatch")
-        if record.get("structured_valid") is not True:
+        if record.get("provider_response_id_sha256") is None:
             continue
         created_value = record.get("provider_created_at")
         if not isinstance(created_value, (int, float)) or isinstance(created_value, bool):
@@ -402,7 +399,7 @@ def verify_case_document(
         raise ValueError("raw_provider_content_not_allowed")
     if document["reasoning_effort"] != effort or document["model"] == "offline-fake":
         raise ValueError("case_evidence_identity_mismatch")
-    if document["prompt_version"] != "copilot-prompt-v1" or document["prompt_sha256"] != v2.prompt_sha256():
+    if document["prompt_version"] != PROMPT_VERSION or document["prompt_sha256"] != v2.prompt_sha256():
         raise ValueError("case_evidence_prompt_identity_mismatch")
     if document["corpus_path"] != corpus_path.relative_to(REPOSITORY_ROOT).as_posix():
         raise ValueError("case_evidence_corpus_path_mismatch")
@@ -492,6 +489,7 @@ def verify_evidence_directory(output_dir: Path, corpus_path: Path = DEFAULT_CORP
         summaries[effort] = recomputed
         exact[effort] = exact_result
     recommended = choose_effort(summaries)
+    v2.validate_unique_response_hashes([read_json(output_dir / f"{effort}_cases.json") for effort in summaries])
     comparison = {
         "schema_version": "copilot-reasoning-comparison-v3",
         "model": summaries["low"]["model"],

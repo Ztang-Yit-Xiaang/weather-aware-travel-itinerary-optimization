@@ -34,6 +34,10 @@ from .config import ProductRuntimeConfig
 from .conversations import ConversationError
 from .copilot import CopilotAdapter
 from .map_interactions import MapInteractionError, MapInteractionService
+from .preview_diagnostics import (
+    PreviewDiagnostic,
+    is_preview_request,
+)
 from .registry import RegistryError
 from .runtime import PRODUCT_ID as RUNTIME_PRODUCT_ID
 from .runtime import PRODUCT_VERSION, ProductRuntime
@@ -163,6 +167,11 @@ def create_product_app(
 
     @app.middleware("http")
     async def product_security(request: Request, call_next):
+        diagnostic = request.scope.get("preview_diagnostic")
+        own_diagnostic = diagnostic is None and is_preview_request(request.method, request.url.path)
+        if own_diagnostic:
+            diagnostic = PreviewDiagnostic(runtime.build_id, "browser_build")
+            request.scope["preview_diagnostic"] = diagnostic
         try:
             security.validate_host(request)
             security.validate_origin(request)
@@ -170,15 +179,19 @@ def create_product_app(
                 await asyncio.to_thread(runtime.require_current_build)
             security.validate_browser_build(request, runtime.build_id)
         except HTTPException as exc:
+            if diagnostic:
+                diagnostic.error(exc.detail)
             response = JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
-            return security.apply_headers(request, response)
-        try:
-            response = await call_next(request)
-        except Exception:  # noqa: BLE001 - sanitize unexpected application failures
-            response = JSONResponse(
-                {"detail": "internal_server_error"},
-                status_code=500,
-            )
+        else:
+            try:
+                response = await call_next(request)
+            except Exception:  # noqa: BLE001 - sanitize unexpected application failures
+                if diagnostic:
+                    diagnostic.error("internal_server_error")
+                response = JSONResponse({"detail": "internal_server_error"}, status_code=500)
+        if own_diagnostic:
+            diagnostic.attach(response.headers)
+            diagnostic.log(response.status_code)
         return security.apply_headers(request, response)
 
     @app.exception_handler(WorkspaceError)
@@ -403,71 +416,102 @@ def create_product_app(
         )
         _validate_revision(payload)
         _validate_snap_preview(payload)
-        service = runtime.require_service()
-        _validate_session_id(session_id)
-        session = service.workspace.authenticate(session_id, x_session_token)
-        service.ensure_editable_baseline(session)
-        service.workspace.expect_revision(session, payload["expected_revision"])
-        _, view = service.load(session.run_id)
-        selected_day = payload["selected_day"]
-        if not 1 <= selected_day <= view["trip"]["day_count"]:
-            raise HTTPException(status_code=422, detail="request_validation_failed")
-        segment_id = payload.get("selected_route_segment_id")
-        predecessor = None
-        successor = None
-        target_waypoint_id = payload.get("target_waypoint_id")
-        if payload["operation_intent"] == "relocate_custom_waypoint":
-            existing = service.resolve_custom_waypoint(session, target_waypoint_id)
-            insertion = existing["insertion"]
-            if selected_day != existing["day"]:
-                raise WorkspaceError("waypoint_insertion_context_mismatch", 409)
-            if segment_id is not None and segment_id != insertion["route_leg_id"]:
-                raise WorkspaceError("waypoint_insertion_context_mismatch", 409)
-            segment_id = insertion["route_leg_id"]
-        if segment_id is not None:
-            predecessor, successor = service.resolve_validated_route_context(
-                session=session,
-                route_leg_id=segment_id,
-                selected_day=selected_day,
-            )
+        abandoned = Event()
+
+        def compute_preview():
+            service = runtime.require_service()
+            _validate_session_id(session_id)
+            with service.workspace._lock:
+                session = service.workspace.authenticate(session_id, x_session_token)
+                service.ensure_editable_baseline(session)
+                service.workspace.expect_revision(session, payload["expected_revision"])
+                accepted_plan_id = session.accepted_plan_id
+                _, view = service.load(session.run_id)
+                selected_day = payload["selected_day"]
+                if not 1 <= selected_day <= view["trip"]["day_count"]:
+                    raise HTTPException(status_code=422, detail="request_validation_failed")
+                segment_id = payload.get("selected_route_segment_id")
+                predecessor = None
+                successor = None
+                target_waypoint_id = payload.get("target_waypoint_id")
+                if payload["operation_intent"] == "relocate_custom_waypoint":
+                    existing = service.resolve_custom_waypoint(session, target_waypoint_id)
+                    insertion = existing["insertion"]
+                    if selected_day != existing["day"]:
+                        raise WorkspaceError("waypoint_insertion_context_mismatch", 409)
+                    if segment_id is not None and segment_id != insertion["route_leg_id"]:
+                        raise WorkspaceError("waypoint_insertion_context_mismatch", 409)
+                    segment_id = insertion["route_leg_id"]
+                if segment_id is not None:
+                    predecessor, successor = service.resolve_validated_route_context(
+                        session=session,
+                        route_leg_id=segment_id,
+                        selected_day=selected_day,
+                    )
+            try:
+                if payload["operation_intent"] == "relocate_custom_waypoint":
+                    preview_entity_id = str(target_waypoint_id)
+                elif payload["operation_intent"] in {"add_custom_waypoint", "add_route_waypoint"}:
+                    preview_entity_id = f"waypoint_{uuid4().hex}"
+                else:
+                    preview_entity_id = f"map_preview_{uuid4().hex}"
+                # Readiness may also perform network I/O; keep it outside the
+                # event loop and release workspace locks before any road query.
+                preview = MapInteractionService(runtime.require_routing()).preview(
+                    entity_id=preview_entity_id,
+                    raw_coordinate=(payload["latitude"], payload["longitude"]),
+                    operation_intent=payload["operation_intent"],
+                    predecessor=predecessor,
+                    successor=successor,
+                    travel_mode=payload["travel_mode"],
+                )
+            except MapInteractionError as exc:
+                raise HTTPException(status_code=503, detail=exc.code) from None
+
+            def publish_result():
+                # Confirmation takes these locks in this order. Reauthenticate
+                # from storage: the session may have changed while routing ran.
+                with service._map_preview_lock, service.workspace._lock:
+                    if abandoned.is_set():
+                        raise HTTPException(status_code=499, detail="preview_client_disconnected")
+                    session = service.workspace.authenticate(session_id, x_session_token)
+                    service.workspace.expect_revision(session, payload["expected_revision"])
+                    if session.accepted_plan_id != accepted_plan_id:
+                        raise WorkspaceError("stale_session_revision", 409)
+                    if abandoned.is_set():
+                        raise HTTPException(status_code=499, detail="preview_client_disconnected")
+                    service.store_map_snap_preview(
+                        session=session,
+                        preview=preview,
+                        selected_day=selected_day,
+                        route_leg_id=segment_id,
+                        predecessor_id=predecessor[0] if predecessor else None,
+                        successor_id=successor[0] if successor else None,
+                        travel_mode=payload["travel_mode"],
+                        target_waypoint_id=target_waypoint_id,
+                    )
+                    result = preview.as_dict()
+                    result.update(
+                        {
+                            "session_revision": session.revision,
+                            "selected_day": selected_day,
+                            "selected_route_segment_id": segment_id,
+                            "travel_mode": payload["travel_mode"],
+                            "persisted": False,
+                        }
+                    )
+                    return result
+
+            return publish_result
+
         try:
-            if payload["operation_intent"] == "relocate_custom_waypoint":
-                preview_entity_id = str(target_waypoint_id)
-            elif payload["operation_intent"] in {"add_custom_waypoint", "add_route_waypoint"}:
-                preview_entity_id = f"waypoint_{uuid4().hex}"
-            else:
-                preview_entity_id = f"map_preview_{uuid4().hex}"
-            preview = MapInteractionService(runtime.require_routing()).preview(
-                entity_id=preview_entity_id,
-                raw_coordinate=(payload["latitude"], payload["longitude"]),
-                operation_intent=payload["operation_intent"],
-                predecessor=predecessor,
-                successor=successor,
-                travel_mode=payload["travel_mode"],
-            )
-        except MapInteractionError as exc:
-            raise HTTPException(status_code=503, detail=exc.code) from None
-        service.store_map_snap_preview(
-            session=session,
-            preview=preview,
-            selected_day=selected_day,
-            route_leg_id=segment_id,
-            predecessor_id=predecessor[0] if predecessor else None,
-            successor_id=successor[0] if successor else None,
-            travel_mode=payload["travel_mode"],
-            target_waypoint_id=target_waypoint_id,
-        )
-        result = preview.as_dict()
-        result.update(
-            {
-                "session_revision": session.revision,
-                "selected_day": selected_day,
-                "selected_route_segment_id": segment_id,
-                "travel_mode": payload["travel_mode"],
-                "persisted": False,
-            }
-        )
-        return result
+            publish_result = await asyncio.to_thread(compute_preview)
+            if await request.is_disconnected():
+                raise HTTPException(status_code=499, detail="preview_client_disconnected")
+            return await asyncio.to_thread(publish_result)
+        except asyncio.CancelledError:
+            abandoned.set()
+            raise
 
     @app.post("/api/sessions/{session_id}/map/snap-previews/{snap_preview_id}/confirm")
     async def confirm_snap_preview(
@@ -702,8 +746,23 @@ def create_product_app(
         request: Request,
         x_session_token: str | None = Header(default=None),
     ) -> dict[str, Any]:
+        diagnostic = request.scope["preview_diagnostic"]
+        try:
+            return await run_preview(session_id, request, x_session_token, diagnostic)
+        except (HTTPException, WorkspaceError, AcceptanceError) as exc:
+            diagnostic.error(exc.detail if isinstance(exc, HTTPException) else exc.code)
+            raise
+        except asyncio.CancelledError:
+            diagnostic.error("preview_client_disconnected")
+            raise
+
+    async def run_preview(
+        session_id: str, request: Request, x_session_token: str | None, diagnostic: PreviewDiagnostic
+    ) -> dict[str, Any]:
+        diagnostic.stage = "request_validation"
         payload = await _revision_payload(request, security)
         _validate_session_id(session_id)
+        diagnostic.stage = "workspace_check"
         service = await asyncio.to_thread(runtime.require_service)
 
         def authenticated_context():
@@ -715,6 +774,7 @@ def create_product_app(
                 return session, session.revision
 
         _, source_revision = await asyncio.to_thread(authenticated_context)
+        diagnostic.stage = "queue"
         if not preview_slots.acquire(blocking=False):
             raise HTTPException(status_code=503, detail="preview_capacity_reached", headers={"Retry-After": "1"})
 
@@ -740,10 +800,12 @@ def create_product_app(
         work = await asyncio.shield(submission)
         result = asyncio.wrap_future(work)
         result.add_done_callback(lambda done: done.exception() if not done.cancelled() else None)
+        diagnostic.stage = "compute"
         try:
             proposal = await asyncio.wait_for(asyncio.shield(result), timeout=PREVIEW_TIMEOUT_SECONDS)
         except TimeoutError:
             raise HTTPException(status_code=504, detail="preview_execution_timeout") from None
+        diagnostic.stage = "publish"
         if await request.is_disconnected():
             raise HTTPException(status_code=499, detail="preview_client_disconnected")
         session, _ = await asyncio.to_thread(authenticated_context)
@@ -765,10 +827,13 @@ def create_product_app(
                 return {"proposal": proposal, "session": session.public_dict()}
 
         try:
-            return await asyncio.to_thread(publish_result)
+            response = await asyncio.to_thread(publish_result)
         except asyncio.CancelledError:
             abandoned.set()
             raise
+        diagnostic.stage = "publish"
+        diagnostic.evaluated(proposal)
+        return response
 
     @app.post("/api/sessions/{session_id}/copilot/messages")
     async def copilot_message(

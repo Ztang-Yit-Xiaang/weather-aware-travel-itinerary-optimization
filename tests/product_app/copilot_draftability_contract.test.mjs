@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import test from "node:test";
 
 import { copilotCombinedEligibility, copilotDraftability, copilotOperationForIntent } from "../../src/itinerary_system/product_app/static/js/copilot.js";
 
@@ -72,3 +73,39 @@ for (const malformed of [{}, {operations:null,cardinality:32}, {operations:["kee
 assert.equal(copilotCombinedEligibility([...combined, {type:"move_day",target_stop_id:"golden_gate_bridge",destination_day:3}], combinedWorkspace, {draft:[]}).allowed, false);
 assert.equal(copilotCombinedEligibility([combined[0], {...combined[0],target_stop_id:"golden_gate_bridge"}], combinedWorkspace, {draft:[]}).allowed, false);
 console.log("copilot draftability and atomic combined eligibility contract passed");
+
+const durationWorkspace = {...workspace, typed_edit_capabilities: {operations: {set_stop_duration: {
+  enabled: true, preview_executable: true,
+  supported_evaluated_modes: ["exact", "preferred", "minimum", "maximum", "range"],
+}}}};
+const durations = [
+  {mode: "exact", preferred_minutes: 60, minimum_minutes: 60, maximum_minutes: 60},
+  {mode: "preferred", preferred_minutes: 90, minimum_minutes: null, maximum_minutes: null},
+  {mode: "minimum", preferred_minutes: null, minimum_minutes: 30, maximum_minutes: null},
+  {mode: "maximum", preferred_minutes: null, minimum_minutes: null, maximum_minutes: 90},
+  {mode: "range", preferred_minutes: null, minimum_minutes: 30, maximum_minutes: 90},
+];
+const durationIntent = duration => ({type: "set_stop_duration", target_stop_id: "golden_gate_bridge", parameters: {duration}});
+test("Copilot preserves all five canonical duration requests without choosing a scalar", () => {
+  for (const duration of durations) {
+    const intent = durationIntent(duration);
+    assert.equal(copilotDraftability(intent, durationWorkspace).allowed, true);
+    const operation = copilotOperationForIntent(intent);
+    assert.deepEqual(operation.parameters, intent.parameters);
+    assert.notEqual(operation.parameters.duration, intent.parameters.duration);
+    assert.equal(Object.hasOwn(operation.parameters, "visit_duration_minutes"), false);
+  }
+});
+test("Copilot rejects malformed bounds and modes not advertised for evaluated preview", () => {
+  for (const patch of [{mode: "unknown"}, {preferred_minutes: 60}, {minimum_minutes: 100},
+    {minimum_minutes: true}, {maximum_minutes: "90"}, {extra: true}]) {
+    const intent = durationIntent({...durations[4], ...patch});
+    assert.equal(copilotDraftability(intent, durationWorkspace).allowed, false);
+    assert.equal(copilotOperationForIntent(intent), null);
+  }
+  const historical = structuredClone(durationWorkspace);
+  historical.typed_edit_capabilities.operations.set_stop_duration.supported_evaluated_modes = ["exact"];
+  assert.equal(copilotDraftability(durationIntent(durations[4]), historical).allowed, false);
+  delete historical.typed_edit_capabilities.operations.set_stop_duration.supported_evaluated_modes;
+  assert.equal(copilotDraftability(durationIntent(durations[0]), historical).allowed, false);
+});

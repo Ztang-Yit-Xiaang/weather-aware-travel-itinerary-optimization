@@ -22,7 +22,7 @@ test("day selection completes before the enabled layer refreshes automatically",
   const body = section("function selectContext(", "function resetPoiDiscovery(");
   let pendingSelection = null, finish, refreshes = 0;
   const state = {session: {session_id: "saved"}};
-  const select = new Function("state", "updateSelection", "scheduleInterestRefresh", "let pendingSelection=null;" + body + ";return selectContext;")(
+  const select = new Function("state", "updateSelection", "scheduleInterestRefresh", "let pendingSelection=null; function updateAcceptanceControl() {}" + body + ";return selectContext;")(
     state, () => new Promise(resolve => {finish = resolve;}), () => refreshes++);
   const waiting = select({selected_day: 2});
   await Promise.resolve(); await Promise.resolve();

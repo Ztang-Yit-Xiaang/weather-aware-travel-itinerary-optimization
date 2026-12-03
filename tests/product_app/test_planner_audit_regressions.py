@@ -213,7 +213,7 @@ def expired_cache(tmp_path, monkeypatch):
     from itinerary_system.product_app import trip_replanner
 
     compiler = SimpleNamespace(
-        parent_plan={"plan_id": "parent", "content_hash": "parent_hash"},
+        parent_plan={"plan_id": "parent", "content_hash": "parent_hash", "sequence": []},
         planning_state_root=tmp_path,
         _planning_baseline_bundle=None,
         _runtime_cache_lock=threading.RLock(),
@@ -229,7 +229,7 @@ def expired_cache(tmp_path, monkeypatch):
             raise WorkspaceError("trip_planning_evidence_expired", 409)
 
     monkeypatch.setattr(trip_replanner, "validate_planning_bundle", validate)
-    catalog = Mock(return_value=({}, set(), {}, set(), set(), "start", "end", {}))
+    catalog = Mock(return_value=({}, set(), {}, set(), set(), "start", "end", {}, {}))
     official = Mock(side_effect=WorkspaceError("official_source_unavailable", 409))
     monkeypatch.setattr(trip_replanner, "_catalog", catalog)
     monkeypatch.setattr(trip_replanner, "read_official_sources", official)

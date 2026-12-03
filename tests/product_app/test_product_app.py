@@ -262,10 +262,7 @@ def test_session_token_revision_replacement_preview_and_acceptance_persists(tmp_
     assert sha256(parent_path.read_bytes()).hexdigest() == parent_hash_before
 
 
-def test_ineligible_move_day_preview_cannot_be_accepted(tmp_path: Path) -> None:
-    # Cross-day moves run through repair since 2026-11-26. In a fresh session
-    # the weather-unsafe Bixby stop is still in the trip, so the moved child is
-    # evaluated but not eligible, and acceptance stays closed.
+def test_unsupported_route_feedback_cannot_preview_or_be_accepted(tmp_path: Path) -> None:
     with client(tmp_path) as test_client:
         session, headers = create_session(test_client)
         session_id = session["session_id"]
@@ -274,9 +271,9 @@ def test_ineligible_move_day_preview_cannot_be_accepted(tmp_path: Path) -> None:
             headers=headers,
             json={
                 "expected_revision": 0,
-                "type": "move_day",
-                "target": "golden_gate_bridge",
-                "parameters": {"day": 6},
+                "type": "route_feedback",
+                "target": "selected_route",
+                "parameters": {"preference": "reduce_driving"},
             },
         ).json()["session"]
 

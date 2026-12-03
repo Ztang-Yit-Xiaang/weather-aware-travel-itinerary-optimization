@@ -23,10 +23,18 @@ from test_e2e1_live_copilot_chat import (
     _http_record,
     _independent_geometry_hash,
     _map_ack,
+    _open_visit_details,
     _preserve_browser_evidence,
     _write_json,
     expect,
     sync_playwright,
+)
+from waypoint_ui_fixture import (
+    CURRENT_MAP,
+    OBSERVE_REAL_MAPS,
+    browser_network_record,
+    classify_browser_network,
+    map_cancellation_policy,
 )
 
 BASE_URL = os.environ.get("PRODUCT_E2E_BASE_URL")
@@ -52,6 +60,12 @@ def test_browser_accept_replacement_then_add_candidate_and_preserve_lineage(tmp_
     decision_controls, decision_events = [], []
     current_session = None
     phase = "initial_parent"
+    evidence_dir = evidence
+    console_errors = errors["console_errors"]
+    request_failures = errors["request_failures"]
+    http_errors = errors["http_errors"]
+    http_capture_errors = errors["http_capture_errors"]
+    completed = context_closed = False
 
     with sync_playwright() as runtime:
         launch = {
@@ -65,6 +79,7 @@ def test_browser_accept_replacement_then_add_candidate_and_preserve_lineage(tmp_
         if os.environ.get("PRODUCT_E2E_RECORD_VIDEO") == "1":
             options.update(record_video_dir=str(evidence), record_video_size={"width": 1440, "height": 900})
         context = browser.new_context(**options)
+        context.add_init_script(OBSERVE_REAL_MAPS)
         context.add_init_script("""(() => {
           window.__decisionControlEvents=[];
           document.addEventListener('click',event=>{
@@ -83,13 +98,14 @@ def test_browser_accept_replacement_then_add_candidate_and_preserve_lineage(tmp_
         page.on("pageerror", lambda error: errors["console_errors"].append(str(error)))
         page.on(
             "requestfailed",
-            lambda request: errors["request_failures"].append(f"{request.method} {request.url}: {request.failure}"),
+            lambda request: request_failures.append(browser_network_record(request, phase)),
         )
 
         def record_response(response):
             nonlocal current_session
             if response.status >= 400:
                 errors["http_errors"].append(f"{response.status} {response.url}")
+                request_failures.append(browser_network_record(response.request, phase, http_status=response.status))
             path = urlsplit(response.url).path
             if not (path.startswith("/api/sessions") or path in {"/api/health", "/api/map/config"}):
                 return
@@ -141,6 +157,7 @@ def test_browser_accept_replacement_then_add_candidate_and_preserve_lineage(tmp_
             expected_title = "Bixby Creek Bridge" if kind == "replace_nearby" else "Pfeiffer Big Sur State Park"
             expect(page.locator("#map-context-title")).to_contain_text(expected_title, timeout=15_000)
             page.locator("#map-edit-button").click()
+            _open_visit_details(page)
             page.locator("#inspect-edit-stop").click()
             expect(page.locator("#map-edit-dialog")).to_be_visible()
             shortcuts = page.locator(".legacy-edit-controls")
@@ -406,57 +423,89 @@ def test_browser_accept_replacement_then_add_candidate_and_preserve_lineage(tmp_
                 }
             )
 
-        with _preserve_browser_evidence(context, page, evidence, errors):
-            try:
-                page.goto(f"{BASE_URL}/app/itinerary", wait_until="domcontentloaded")
-                expect(page.locator("#app-shell")).to_be_visible(timeout=30_000)
-                initial = capture("a_initial")
-                assert BIXBY in initial["rendered_marker_ids"]
-                assert PFEIFFER not in initial["rendered_marker_ids"] and LOBOS not in initial["rendered_marker_ids"]
-                phase = "stage_replacement_b"
-                stage("replace_nearby", PFEIFFER)
-                same_render(capture("b_staged_parent_unchanged"), initial)
-                phase = "preview_b"
-                proposal_b, ack_b = preview(initial, "b")
-                diff_b = proposal_b["runtime_execution"]["plan_diff"]
-                assert {row["stop_id"] for row in diff_b["deleted_stops"]} == {BIXBY}
-                assert {row["stop_id"] for row in diff_b["added_stops"]} == {PFEIFFER}
-                assert BIXBY not in ack_b["rendered_marker_ids"] and PFEIFFER in ack_b["rendered_marker_ids"]
-                expect(page.locator('.day-card[data-day="5"]')).to_contain_text("Pfeiffer Big Sur State Park")
-                phase = "accept_b_and_reload"
-                restored_b = accept_and_reload(proposal_b, ack_b, "b")
-                readiness = restored_b["workspace"]["draft_capabilities"]["operations"]["add_candidate"][
-                    "candidate_day_readiness"
-                ]
-                assert [(row["candidate_id"], row["day"]) for row in readiness if row["preview_executable"]] == [
-                    (LOBOS, 5)
-                ]
-                phase = "stage_addition_c"
-                stage("add_candidate", LOBOS)
-                same_render(capture("c_staged_parent_unchanged"), ack_b)
-                phase = "preview_c"
-                proposal_c, ack_c = preview(ack_b, "c")
-                diff_c = proposal_c["runtime_execution"]["plan_diff"]
-                assert diff_c["deleted_stops"] == []
-                assert {row["stop_id"] for row in diff_c["added_stops"]} == {LOBOS}
-                assert set(ack_c["rendered_marker_ids"]) == set(ack_b["rendered_marker_ids"]) | {LOBOS}
-                day_five = page.locator('.day-card[data-day="5"]')
-                expect(day_five).to_contain_text("Pfeiffer Big Sur State Park")
-                expect(day_five).to_contain_text("Point Lobos State Natural Reserve")
-                assert "Bixby Creek Bridge" not in day_five.inner_text()
-                phase = "accept_c_and_reload"
-                accept_and_reload(proposal_c, ack_c, "c")
-                assert decisions[1]["previous_plan_id"] == decisions[0]["selected_plan_id"]
-                assert decisions[1]["pointer_revision_before"] == decisions[0]["pointer_revision_after"]
-                phase = "accepted_c_visible_evidence"
-                visible_evidence(proposal_c, "c_accepted_after_reload")
-                same_render(capture("c_final_after_evidence"), ack_c)
-                keep_original("accepted_child", ack_c)
-                keep_original("original", initial)
-                assert all(not rows for rows in errors.values()), errors
-                _write_json(
-                    evidence / "browser_assertions.json",
-                    {
+        try:
+            with _preserve_browser_evidence(context, page, evidence, errors):
+                try:
+                    page.goto(f"{BASE_URL}/app/itinerary", wait_until="domcontentloaded")
+                    expect(page.locator("#app-shell")).to_be_visible(timeout=30_000)
+                    initial = capture("a_initial")
+                    assert BIXBY in initial["rendered_marker_ids"]
+                    assert (
+                        PFEIFFER not in initial["rendered_marker_ids"] and LOBOS not in initial["rendered_marker_ids"]
+                    )
+                    phase = "stage_replacement_b"
+                    stage("replace_nearby", PFEIFFER)
+                    same_render(capture("b_staged_parent_unchanged"), initial)
+                    phase = "preview_b"
+                    proposal_b, ack_b = preview(initial, "b")
+                    diff_b = proposal_b["runtime_execution"]["plan_diff"]
+                    assert {row["stop_id"] for row in diff_b["deleted_stops"]} == {BIXBY}
+                    assert {row["stop_id"] for row in diff_b["added_stops"]} == {PFEIFFER}
+                    assert BIXBY not in ack_b["rendered_marker_ids"] and PFEIFFER in ack_b["rendered_marker_ids"]
+                    expect(page.locator('.day-card[data-day="5"]')).to_contain_text("Pfeiffer Big Sur State Park")
+                    phase = "accept_b_and_reload"
+                    restored_b = accept_and_reload(proposal_b, ack_b, "b")
+                    readiness = restored_b["workspace"]["draft_capabilities"]["operations"]["add_candidate"][
+                        "candidate_day_readiness"
+                    ]
+                    assert [(row["candidate_id"], row["day"]) for row in readiness if row["preview_executable"]] == [
+                        (LOBOS, 5)
+                    ]
+                    phase = "stage_addition_c"
+                    stage("add_candidate", LOBOS)
+                    same_render(capture("c_staged_parent_unchanged"), ack_b)
+                    phase = "preview_c"
+                    proposal_c, ack_c = preview(ack_b, "c")
+                    diff_c = proposal_c["runtime_execution"]["plan_diff"]
+                    assert diff_c["deleted_stops"] == []
+                    assert {row["stop_id"] for row in diff_c["added_stops"]} == {LOBOS}
+                    assert set(ack_c["rendered_marker_ids"]) == set(ack_b["rendered_marker_ids"]) | {LOBOS}
+                    day_five = page.locator('.day-card[data-day="5"]')
+                    expect(day_five).to_contain_text("Pfeiffer Big Sur State Park")
+                    expect(day_five).to_contain_text("Point Lobos State Natural Reserve")
+                    assert "Bixby Creek Bridge" not in day_five.inner_text()
+                    phase = "accept_c_and_reload"
+                    accept_and_reload(proposal_c, ack_c, "c")
+                    assert decisions[1]["previous_plan_id"] == decisions[0]["selected_plan_id"]
+                    assert decisions[1]["pointer_revision_before"] == decisions[0]["pointer_revision_after"]
+                    phase = "accepted_c_visible_evidence"
+                    visible_evidence(proposal_c, "c_accepted_after_reload")
+                    same_render(capture("c_final_after_evidence"), ack_c)
+                    keep_original("accepted_child", ack_c)
+                    keep_original("original", initial)
+                    assert all(not rows for key, rows in errors.items() if key != "request_failures"), errors
+                    page.locator('.nav-item[data-route="/app/repairs"]').click()
+                    expect(page.locator("#repair-heading")).to_be_visible(timeout=30_000)
+                    phase = "network_settled"
+                    page.locator('.nav-item[data-route="/app/itinerary"]').click()
+                    network_ack = capture("network_settled")
+                    assert network_ack == initial
+                    from verify_e2e1_network_observations import verify_settled_map_network
+
+                    network_assets = page.evaluate(
+                        """() => {const map="""
+                        + CURRENT_MAP
+                        + """;const style=map.getStyle();return {
+                      observed_at:new Date().toISOString(),container_id:map.getContainer().id,
+                      map_dataset:{...map.getContainer().dataset},sprite:style.sprite,
+                      vector_sources:Object.fromEntries(Object.entries(style.sources).filter(([,s])=>s.type==='vector'))};}"""
+                    )
+                    config_file = [
+                        row["file"]
+                        for row in http_index
+                        if row["url"] == BASE_URL + "/api/map/config" and row["status"] == 200
+                    ][-1]
+                    config = json.loads(
+                        json.loads((evidence / config_file).read_text(encoding="utf-8"))["response_body_utf8"]
+                    )
+                    network_assets.update(
+                        schema_version="real-map-asset-sources-v1",
+                        context="addition_continuation",
+                        phase=phase,
+                        map_configuration_http_file=config_file,
+                    )
+                    _write_json(evidence / "map_asset_sources.json", network_assets)
+                    assertions = {
                         "schema_version": "addition-continuation-browser-v1",
                         "assertions_passed": True,
                         "mocked_api_responses": False,
@@ -469,32 +518,78 @@ def test_browser_accept_replacement_then_add_candidate_and_preserve_lineage(tmp_
                         "c": ack_c,
                         "decisions": decisions,
                         **errors,
-                    },
-                )
-                _write_json(
-                    evidence / "llm_io.json",
-                    {
-                        "provider_call_count": 0,
-                        "llm_input": None,
-                        "llm_output": None,
-                        "reason": "Actual UI replacement and addition with two explicit acceptances and reloads; no Copilot submission or provider call.",
-                    },
-                )
+                        "network_settled": network_ack,
+                    }
+                    _write_json(evidence / "browser_assertions.json", assertions)
+                    completed = True
+                    _write_json(
+                        evidence / "llm_io.json",
+                        {
+                            "provider_call_count": 0,
+                            "llm_input": None,
+                            "llm_output": None,
+                            "reason": "Actual UI replacement and addition with two explicit acceptances and reloads; no Copilot submission or provider call.",
+                        },
+                    )
+                finally:
+                    _write_json(evidence / "decision_control_journeys.json", decision_controls)
+                    _write_json(
+                        evidence / "decision_control_events.json",
+                        decision_events + page.evaluate("window.__decisionControlEvents || []"),
+                    )
+                    _write_json(evidence / "http_index.json", http_index)
+                    _write_json(
+                        evidence / "journey_trace.json",
+                        {
+                            "last_phase": phase,
+                            "checkpoints": checkpoints,
+                            "decisions": decisions,
+                            "session_creation_ids": creations,
+                            **errors,
+                        },
+                    )
+                    phase = "context_close"
+            context_closed = True
+        finally:
+            # Flush after real context-close callbacks, even on an original UI failure.
+            _write_json(evidence_dir / "http_index.json", http_index)
+            _write_json(evidence_dir / "capture_errors.json", http_capture_errors)
+            _write_json(evidence_dir / "console_errors.json", console_errors)
+            _write_json(evidence_dir / "response_errors.json", http_errors)
+            _write_json(evidence_dir / "network_failures.json", request_failures)
+            trace_path = evidence / "journey_trace.json"
+            if trace_path.is_file():
+                final_trace = json.loads(trace_path.read_text(encoding="utf-8"))
+                final_trace.update(errors)
+                _write_json(trace_path, final_trace)
+            try:
+                if completed:
+                    _write_json(evidence_dir / "browser_assertions.json", assertions)
+                    assert context_closed, "Real browser context did not finish closing"
+                    assert console_errors == http_errors == http_capture_errors == []
+                    policy = map_cancellation_policy(
+                        config,
+                        {"sources": network_assets["vector_sources"], "sprite": network_assets["sprite"]},
+                    )
+                    classification = {
+                        "map_configuration_http_file": config_file,
+                        "rendered_map_asset_sources_file": "map_asset_sources.json",
+                        **classify_browser_network(request_failures, policy),
+                    }
+                    _write_json(evidence_dir / "network_classification.json", classification)
+                    assert classification["blocking_failure_indexes"] == [], classification
+                    _write_json(
+                        evidence_dir / "network_settled.json",
+                        {
+                            "schema_version": "conversation-network-settled-v1",
+                            "context": "addition_continuation",
+                            "phase": "network_settled",
+                            "ack": network_ack,
+                            "context_closed": True,
+                            "raw_record_count": len(request_failures),
+                            "completed_at": datetime.now(UTC).isoformat(),
+                        },
+                    )
+                    verify_settled_map_network(evidence_dir.resolve(), BASE_URL, network_ack, "addition_continuation")
             finally:
-                _write_json(evidence / "decision_control_journeys.json", decision_controls)
-                _write_json(
-                    evidence / "decision_control_events.json",
-                    decision_events + page.evaluate("window.__decisionControlEvents || []"),
-                )
-                _write_json(evidence / "http_index.json", http_index)
-                _write_json(
-                    evidence / "journey_trace.json",
-                    {
-                        "last_phase": phase,
-                        "checkpoints": checkpoints,
-                        "decisions": decisions,
-                        "session_creation_ids": creations,
-                        **errors,
-                    },
-                )
-        browser.close()
+                browser.close()

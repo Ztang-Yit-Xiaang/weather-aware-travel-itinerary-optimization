@@ -22,6 +22,7 @@ from test_e2e1_live_copilot_chat import (
     _http_record,
     _independent_geometry_hash,
     _map_ack,
+    _open_visit_details,
     _preserve_browser_evidence,
     _write_json,
     expect,
@@ -326,6 +327,7 @@ def test_route_checked_waypoint_contexts_preserve_accepted_plan(tmp_path: Path, 
                     phase = "baseline_replace_preview_accept"
                     page.locator('.day-card[data-day="5"]').click()
                     page.locator("#map-edit-button").click()
+                    _open_visit_details(page)
                     page.locator("#inspect-edit-stop").click()
                     page.locator(".legacy-edit-controls summary").click()
                     page.locator("#registered-candidate").select_option(PFEIFFER)

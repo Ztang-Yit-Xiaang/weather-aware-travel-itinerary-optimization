@@ -143,6 +143,8 @@ EVALUATED_TYPED_EDIT_OPERATIONS = frozenset(
 DRAFT_ONLY_TYPED_EDIT_OPERATIONS = frozenset(TYPED_EDIT_OPERATION_NAMES) - EVALUATED_TYPED_EDIT_OPERATIONS
 ATOMIC_DIRECT_EDIT_OPERATIONS = frozenset(
     {
+        "move_day",
+        DraftOperationTypeV2.SET_STOP_DAY.value,
         DraftOperationTypeV2.SET_STOP_ORDER.value,
         DraftOperationTypeV2.SET_STOP_ROLE.value,
         DraftOperationTypeV2.SET_STOP_DURATION.value,
@@ -196,13 +198,8 @@ def typed_edit_capabilities(*, combinable_operation_types: tuple[str, ...] = ())
     operations[DraftOperationTypeV2.SET_STOP_DURATION.value].update(
         {
             "feedback_tier": "conditional",
-            "supported_evaluated_modes": [DurationModeV1.EXACT.value],
-            "draft_only_modes": [
-                DurationModeV1.PREFERRED.value,
-                DurationModeV1.MINIMUM.value,
-                DurationModeV1.MAXIMUM.value,
-                DurationModeV1.RANGE.value,
-            ],
+            "supported_evaluated_modes": [item.value for item in DurationModeV1],
+            "draft_only_modes": [],
             "unsupported_mode_blocking_code": "duration_mode_evaluation_not_supported",
             "scalar_plan_field": "visit_duration_minutes",
             "typed_plan_field": "duration_constraint",
@@ -217,13 +214,13 @@ def typed_edit_capabilities(*, combinable_operation_types: tuple[str, ...] = ())
                 StopRoleV1.MEAL.value,
                 StopRoleV1.REST_STOP.value,
                 StopRoleV1.SCENIC_STOP.value,
+                StopRoleV1.ORIGIN.value,
+                StopRoleV1.DESTINATION.value,
             ],
             "draft_only_roles": [
                 StopRoleV1.LODGING.value,
                 StopRoleV1.TRANSPORT_HUB.value,
                 StopRoleV1.ROUTE_WAYPOINT.value,
-                StopRoleV1.ORIGIN.value,
-                StopRoleV1.DESTINATION.value,
             ],
             "unsupported_role_blocking_code": ("stop_role_evaluation_not_supported"),
             "typed_plan_field": "itinerary_role",

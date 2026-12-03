@@ -238,6 +238,9 @@ def main() -> int:
 
             load_local_environment(ROOT)
             app = create_product_app(state_root=args.state_root, application_port=args.port)
+            # The deterministic browser lane uses saved nearby places, as the
+            # hosted profile does. All transport guards remain active.
+            app.state.product_runtime.service.nearby_places.online_enabled = False
             guard.check_adapter(app.state.product_runtime)
             server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=args.port, log_level="info"))
             thread = threading.Thread(target=server.run, daemon=True)

@@ -435,6 +435,8 @@ class WorkspaceStore:
 
         if any(row.type == "replan_trip" for row in operations) and len(operations) != 1:
             raise WorkspaceError("trip_planning_requires_separate_draft", 409)
+        if any(row.type == "remove_stop" for row in operations) and len(operations) != 1:
+            raise WorkspaceError("stop_removal_requires_separate_draft", 409)
         cls.reduce_confirmed_map_draft(operations)
         # An order row in the same draft as a cross-day move refers to the days after the move:
         # the moved stop belongs to its destination day there, and no longer to its old day.
@@ -802,7 +804,17 @@ class WorkspaceStore:
         parent_operations = {"keep_stop", "lock_stop", "mark_flexible", "move_day", "replace_nearby", "remove_stop"}
         if operation_type in parent_operations and target not in parent_targets:
             raise WorkspaceError("invalid_draft_target", 422)
-        if operation_type in {"keep_stop", "lock_stop", "mark_flexible", "remove_stop"}:
+        if operation_type == "remove_stop":
+            if parameters:
+                raise WorkspaceError("invalid_draft_parameters", 422)
+            if (
+                target in protected_stop_ids
+                or parent_role_by_stop.get(target, {}).get("itinerary_role") in {"origin", "destination", "lodging"}
+                or len(parent_targets) == 1
+            ):
+                raise WorkspaceError("stop_removal_protected", 409)
+            return
+        if operation_type in {"keep_stop", "lock_stop", "mark_flexible"}:
             if parameters:
                 raise WorkspaceError("invalid_draft_parameters", 422)
             return

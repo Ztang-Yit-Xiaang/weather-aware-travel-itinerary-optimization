@@ -4,7 +4,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
 
-// Replay the exact failed browser responses, not substitute optimizer results.
+// Replay exact current browser responses, not substitute optimizer results.
 const root = process.env.ACTUAL_TYPED_BROWSER_EVIDENCE_DIR;
 assert.ok(root, "ACTUAL_TYPED_BROWSER_EVIDENCE_DIR must identify a real direct_edits capture");
 const hash = value => createHash("sha256").update(value).digest("hex");
@@ -60,25 +60,25 @@ for (const kind of ["duration", "time_window", "role"]) {
     }
     return functions.normalizeEvaluatedPreviewResponse(value, structuredClone(expected));
   };
-  function candidate() {
-    const value = structuredClone(actual);
-    // Historical v2 has a separately reproduced false-zero summary. Test the
-    // corrected canonical projection, without changing plan/diff/certificate.
-    value.proposal.repair.changed.affected_day_count = make({}).diffChangedDays(value.proposal.plan_diff).length;
-    value.session.proposal = structuredClone(value.proposal);
-    return value;
-  }
-  test(`${kind}: captured artifacts with corrected summary pass (role uses a synthetic unit key)`, async () => {
-    const result = await normalize(candidate());
+  test(`${kind}: current captured artifacts pass (role uses a synthetic transport key)`, async () => {
+    const result = await normalize(structuredClone(actual));
     assert.ok(result, "Backend eligible child must not become PREVIEW_FAILED");
     assert.equal(result.proposal.child_plan_id, actual.proposal.child_plan_id);
     assert.equal(result.proposal.repair.tradeoffs.weather_risk_delta, null, "Missing evidence is not zero improvement");
   });
-  test(`${kind}: historical false-zero summary is rejected`, async () => {
-    assert.equal(await normalize(structuredClone(actual)), null);
+  test(`${kind}: rejects an explicitly forged false-zero summary`, async () => {
+    const changed = structuredClone(actual);
+    assert.ok(make({}).diffChangedDays(changed.proposal.plan_diff).length > 0);
+    changed.proposal.repair.changed.affected_day_count = 0;
+    changed.session.proposal = structuredClone(changed.proposal);
+    assert.equal(await normalize(changed, true), null);
   });
   if (kind === "role") test("role: a signature for another session still fails", async () => {
-    assert.equal(await normalize(candidate(), false), null);
+    const changed = structuredClone(actual);
+    changed.proposal.role_proposal_integrity.digest = await make({token:"another-synthetic-session-key"})
+      .computedRoleProposalIntegrityDigest(changed.proposal);
+    changed.session.proposal = structuredClone(changed.proposal);
+    assert.equal(await normalize(changed, false), null);
   });
   for (const [name, mutation] of [
     ["invented zero weather delta", p => { p.repair.tradeoffs.weather_risk_delta = 0; }],
@@ -90,10 +90,10 @@ for (const kind of ["duration", "time_window", "role"]) {
     ["different certificate hash", p => { p.certificate_content_hash = "0".repeat(16); }],
   ]) {
     test(`${kind}: rejects ${name}`, async () => {
-      const changed = candidate();
+      const changed = structuredClone(actual);
       mutation(changed.proposal);
       changed.session.proposal = structuredClone(changed.proposal);
-      assert.equal(await normalize(changed), null);
+      assert.equal(await normalize(changed, true), null);
     });
   }
 }

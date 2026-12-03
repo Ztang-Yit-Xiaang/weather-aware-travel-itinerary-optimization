@@ -120,7 +120,7 @@ def canonical_readback(root, case, payload):
 
     require(normalize(semantic(fresh.certificate)) == semantic(certificate), "fresh_evaluation_mismatch")
     require(
-        certificate["evaluator_version"] == "verify-001-plan-evaluator-v2"
+        certificate["evaluator_version"] == "verify-001-plan-evaluator-v3"
         and diff["schema_version"] == ("plan-diff-v7" if fixture["family"] == "mixed" else "plan-diff-v5"),
         "owned_contract_version_invalid",
     )
@@ -337,8 +337,16 @@ def verify_scenarios(root, run_id, process, nodes):
         )
         if name.endswith("_accepted_child"):
             labels += ["accepted_setup_original", "accepted_setup_preview"]
+        labels += ["network_settled"]
         core._verify_journey_captures(case, labels, capture_plan_ids)
-        require(load(case / "console_errors.json") == load(case / "network_failures.json") == [], "browser_errors")
+        require(load(case / "console_errors.json") == [], "browser_errors")
+        from verify_e2e1_network_observations import verify_settled_map_network
+
+        network = verify_settled_map_network(case, BASE_URL, restored, name)
+        require(
+            stamp(receipt["installed_at"]) <= stamp(network["completed_at"]) <= stamp(receipt["finalized_at"]),
+            "network_lifecycle_unbound",
+        )
         witnesses.append(
             {
                 "scenario": name,

@@ -576,7 +576,12 @@ def merge_day_candidates(
     """
     parent = model.metadata["parent_plan"]
     parent_day_by_stop = model.metadata.get("parent_day_by_stop", {})
-    parent_days = sorted(set(int(day) for day in parent_day_by_stop.values()) | set(selected_by_day))
+    # Days left without stops still exist in the trip (lodging and route), so merge them too.
+    parent_days = sorted(
+        {int(row["day"]) for row in parent.ordered_days}
+        | set(int(day) for day in parent_day_by_stop.values())
+        | set(selected_by_day)
+    )
     day_sequences: dict[str, tuple[str, ...]] = {}
     selected_stop_ids: list[str] = []
     day_assignments: dict[str, int] = {}

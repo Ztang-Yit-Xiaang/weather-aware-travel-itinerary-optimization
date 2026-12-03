@@ -12,7 +12,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from control_action_fixture import OBSERVE_CONTROL_ACTIONS, after_action, before_action, fill_native_text
 from owned_product_fixture import build_owned_product_registry
 from test_copilot_conversation_journeys_live import _combined_chat_journey, journey
-from test_e2e1_live_copilot_chat import _capture_ready, _independent_geometry_hash, _map_ack, _write_json, expect
+from test_e2e1_live_copilot_chat import (
+    _capture_ready,
+    _http_record,
+    _independent_geometry_hash,
+    _map_ack,
+    _open_visit_details,
+    _write_json,
+    expect,
+)
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("PRODUCT_E2E_CONVERSATION_DISPOSABLE") != "1",
@@ -96,8 +104,24 @@ def test_owned_mixed_chat_renders_one_child_or_preserves_parent(tmp_path, protec
         else:
             page.locator("#close-copilot").click()
             page.evaluate(OBSERVE_CONTROL_ACTIONS)
-            page.locator(f'.day-card[data-day="{7 if family == "duration" else 1}"]').click()
+            target_day = 7 if family == "duration" else 1
+            target_stop = "griffith_observatory" if family == "duration" else "golden_gate_bridge"
+            target_name = "Griffith Observatory" if family == "duration" else "Golden Gate Bridge"
+            with page.expect_response(
+                lambda response: (
+                    response.request.method == "POST"
+                    and response.url.endswith("/selection")
+                    and response.request.post_data_json.get("selected_stop_id") == target_stop
+                )
+            ) as selection:
+                page.locator(f'.day-card[data-day="{target_day}"]').click()
+            assert selection.value.status == 200, selection.value.text()
+            selected = selection.value.json()["session"]
+            assert selected["selected_day"] == target_day and selected["selected_stop_id"] == target_stop
+            expect(page.locator("#map-context-title")).to_have_text(target_name)
+            _write_json(case.evidence / "editor_selection_http.json", _http_record(selection.value))
             page.locator("#map-edit-button").click()
+            _open_visit_details(page)
             page.locator("#inspect-edit-stop").click()
             _write_json(
                 case.evidence / "editor_policy_before.json",

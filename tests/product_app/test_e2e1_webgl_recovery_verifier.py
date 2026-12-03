@@ -127,6 +127,39 @@ def test_real_context_sequence_requires_withdrawal_then_new_canonical_ready():
 
 
 @pytest.mark.parametrize(
+    "fault", [None, "parent_instead_of_recovered_child", "pre_loss_map_timestamp", "foreign_asset", "omitted_abort"]
+)
+def test_real_graphics_restoration_does_not_excuse_unbound_network_proof(tmp_path, fault):
+    from test_e2e1_network_observations_verifier import BASE, cohort_inputs, write_cohort
+
+    observations, faults, geo = _fixture()
+    after = verifier.graphics_sequence(observations, faults, geo, "request")
+    ack = {
+        "active_plan_id": geo["plan_id"],
+        "rendered_map_plan_id": geo["plan_id"],
+        "active_plan_content_hash": geo["content_hash"],
+        "rendered_geometry_hash": after["map_dataset"]["renderedGeometryHash"],
+        "rendered_marker_ids": json.loads(after["map_dataset"]["renderedMarkerIds"]),
+        "preview_state": "PREVIEW_RENDERED",
+    }
+    data, expected, lifecycles = cohort_inputs(tmp_path, expected=ack)
+    if fault == "parent_instead_of_recovered_child":
+        data["network/main/map_asset_sources.json"]["map_dataset"]["renderedMapPlanId"] = "parent"
+    elif fault == "pre_loss_map_timestamp":
+        data["network/main/network_settled.readiness.json"]["map_ready_at"] = "2026-09-08T15:59:59+00:00"
+    elif fault == "foreign_asset":
+        data["network_observations.json"][0]["url"] = BASE + "/api/sessions/preview"
+    elif fault == "omitted_abort":
+        data["network_partitions.json"]["domains"][0]["observation_indexes"] = []
+    write_cohort(tmp_path, data)
+    if fault:
+        with pytest.raises(core.E2E1VerificationError):
+            core._verify_cohort_map_network(tmp_path, BASE, expected, lifecycles=lifecycles)
+    else:
+        core._verify_cohort_map_network(tmp_path, BASE, expected, lifecycles=lifecycles)
+
+
+@pytest.mark.parametrize(
     "fault",
     [
         "stale_map_id",

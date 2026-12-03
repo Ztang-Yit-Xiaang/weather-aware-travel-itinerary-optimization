@@ -268,10 +268,15 @@ def _verify(root, base_url):
     core._verify_journey_captures(base, labels, {proposal["parent_plan_id"], proposal["child_plan_id"]})
     require(
         {path.stem for path in base.glob("*.png")} == set(labels)
-        and json.loads((base / "console_errors.json").read_text(encoding="utf-8"))
-        == json.loads((base / "network_failures.json").read_text(encoding="utf-8"))
-        == [],
+        and json.loads((base / "console_errors.json").read_text(encoding="utf-8")) == [],
         "browser_errors_or_extra_capture",
+    )
+    core._verify_cohort_map_network(base, base_url, {"main": ack})
+    raw = json.loads((base / "network_observations.json").read_text(encoding="utf-8"))
+    require(
+        json.loads((base / "network_failures.json").read_text(encoding="utf-8"))
+        == [{key: row[key] for key in ("url", "failure")} for row in raw],
+        "network_projection_unbound",
     )
     return {
         "verified": True,

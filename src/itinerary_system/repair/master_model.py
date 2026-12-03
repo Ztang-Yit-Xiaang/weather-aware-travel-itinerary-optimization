@@ -183,7 +183,9 @@ class RepairModel:
         }
         selected_records: list[dict[str, Any]] = []
         day_assignments: dict[str, int] = {}
-        ordered_by_day: dict[int, list[str]] = {}
+        ordered_by_day: dict[int, list[str]] = {
+            int(row["day"]): [] for row in self.metadata["parent_plan"].ordered_days
+        }
         for stop_id in _ordered_solution_stop_ids(self, solution):
             if stop_id not in selected:
                 continue

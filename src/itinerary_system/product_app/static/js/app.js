@@ -3004,9 +3004,31 @@ async function normalizeCombinedAttributeOwnership(diff, proposal, child) {
   const families = {added_stops: ["added_stop", "existence"], deleted_stops: ["deleted_stop", "existence"],
     duration_changes: ["duration_change", "duration"], time_window_changes: ["time_window_change", "time_window"],
     role_changes: ["role_change", "role"], reorder_changes: ["order_change", "order"], road_changes: ["road_change", "road"]};
+  const weight = strength => strength ? (policy.constraint_strength_weights[strength] ?? 1) : 1;
+  const ownedCost = (id, attribute, kind, scale) => {
+    const rules = context.attribute_constraints.filter(rule => rule.target_stop_id === id && rule.attribute === attribute);
+    const top = rules.reduce((best, rule) => Math.max(best, weight(rule.strength)), rules.length ? 0 : 1);
+    return (policy.change_type_weights[kind] ?? 1) * (rules.length ? top : 1) * scale;
+  };
+  // Rule A, as in PlanDiff: on each day, as many added stops as stops deleted from that day are
+  // free (most expensive first, ties by stop id). A free add has cost 0 and no evidence row.
+  const waivedAdds = new Set();
+  const deletedByDay = new Map();
+  for (const row of diff.deleted_stops || []) deletedByDay.set(row.day, (deletedByDay.get(row.day) ?? 0) + 1);
+  for (const [day, count] of deletedByDay) {
+    if (day === null || day === undefined) continue;
+    (diff.added_stops || []).filter(row => row.day === day)
+      .map(row => ({id: row.stop_id, cost: ownedCost(row.stop_id, "existence", "added_stop", 1)}))
+      .sort((a, b) => b.cost - a.cost || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+      .slice(0, count).forEach(row => waivedAdds.add(row.id));
+  }
   for (const [group, [kind, attribute]] of Object.entries(families)) {
     for (const row of diff[group] || []) {
       const id = attribute === "road" ? `route:${row.day}` : row.stop_id;
+      if (kind === "added_stop" && waivedAdds.has(id)) {
+        if (row.cost !== 0 || parents.has(id) || !children.has(id)) return null;
+        continue;
+      }
       const parent = parents.get(id), stop = children.get(id);
       let before, after, scale = 1;
       if (attribute === "existence") {
@@ -3049,7 +3071,6 @@ async function normalizeCombinedAttributeOwnership(diff, proposal, child) {
           && (["locked", "booked", "hard"].includes(rule.strength)
             || !["auto_with_penalty", "always"].includes(rule.relaxation_policy)))) return null;
       for (const rule of rules) consumed.add(rule.constraint_id);
-      const weight = strength => strength ? (policy.constraint_strength_weights[strength] ?? 1) : 1;
       const ranked = [...rules].sort((a, b) => weight(b.strength) - weight(a.strength)
         || (a.strength < b.strength ? 1 : a.strength > b.strength ? -1 : 0));
       const owner = ranked[0]?.strength ?? "";

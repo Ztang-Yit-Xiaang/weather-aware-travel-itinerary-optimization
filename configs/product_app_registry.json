@@ -21,7 +21,7 @@
       "trip_id": "california_coast_demo",
       "label": "California Coast interactive demo · v2",
       "relative_path": "runs/california-coast-product-demo-v2",
-      "manifest_sha256": "57750ada13bbfb79a91eb9f5b4af8a022eb58e94b1565578720fda02c08cc9ba",
+      "manifest_sha256": "69fce39a56a2726aae5a678ca58a9ab4dd8f715de6a512854fd20e9f34af14b9",
       "capabilities": [
         "read_only_artifacts",
         "fixture_copilot",

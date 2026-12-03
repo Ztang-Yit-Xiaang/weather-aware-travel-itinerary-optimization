@@ -2,9 +2,9 @@
   "catalog_snapshot_id": "california_v1",
   "certificate_id": null,
   "change_components": {
-    "weighted_edit_cost": 6.0
+    "weighted_edit_cost": 5.0
   },
-  "content_hash": "c7c4d4d9dfb93bc2",
+  "content_hash": "9641e0dd64dea3fc",
   "context_exposure_components": {},
   "context_snapshot_id": "context_static_demo_2026_06",
   "created_at": "",

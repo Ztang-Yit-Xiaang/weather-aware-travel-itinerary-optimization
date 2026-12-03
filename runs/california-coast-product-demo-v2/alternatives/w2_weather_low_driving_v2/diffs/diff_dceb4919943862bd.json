@@ -1,14 +1,14 @@
 {
   "added_stops": [
     {
-      "cost": 1.0,
+      "cost": 0.0,
       "day": 7,
       "order": 1,
       "owner_strength": "",
-      "stop_id": "bixby_creek_bridge_viewpoint"
+      "stop_id": "santa_barbara_museum_of_natural_history_sea_center"
     }
   ],
-  "child_plan_id": "plan_f5ee52459659dcb5",
+  "child_plan_id": "plan_8aa919c8323dbac0",
   "day_moves": [],
   "deleted_stops": [
     {
@@ -19,7 +19,7 @@
       "stop_id": "golden_gate_bridge"
     }
   ],
-  "diff_id": "diff_2a83fcbe5d7e8c13",
+  "diff_id": "diff_dceb4919943862bd",
   "lodging_changes": [],
   "parent_plan_id": "plan_e1c4f803691e3188",
   "reorder_changes": [],
@@ -29,7 +29,7 @@
       "day": 7,
       "from_route_id": "route_plan_e1c4f803691e3188_day_7",
       "owner_strength": "",
-      "to_route_id": "route_matrix:route_matrix_68ab535465b06808:day:7:ce3aeed211b6da5f"
+      "to_route_id": "route_matrix:route_matrix_68ab535465b06808:day:7:39f52a34f8994522"
     }
   ],
   "schema_version": "plan-diff-v1",
@@ -42,5 +42,5 @@
     5,
     6
   ],
-  "weighted_edit_cost": 6.0
+  "weighted_edit_cost": 5.0
 }

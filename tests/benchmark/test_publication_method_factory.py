@@ -1,5 +1,8 @@
 import json
 
+import pytest
+
+from itinerary_system import pipeline_runner
 from itinerary_system.benchmark import (
     DisruptionFamily,
     DisruptionScenario,
@@ -7,6 +10,7 @@ from itinerary_system.benchmark import (
     generate_disruption_scenarios,
     run_benchmark_suite,
 )
+from itinerary_system.benchmark.publication import EXTENDED_PUBLICATION_METHOD_IDS, REQUIRED_PUBLICATION_METHOD_IDS
 from itinerary_system.repair import DayRouteSolverConfig
 from itinerary_system.repair_planner import RepairRequest
 from itinerary_system.research_artifacts import PlanArtifactV2
@@ -111,6 +115,8 @@ def test_four_concrete_adapters_run_together_and_retain_ineligible_baseline(tmp_
         strict=True,
     )
 
+    assert tuple(method.method_id for method in methods) == REQUIRED_PUBLICATION_METHOD_IDS
+
     result = run_benchmark_suite(
         scenarios=(scenario(),),
         methods=methods,
@@ -212,3 +218,81 @@ def test_non_exact_adapters_retain_expected_physical_infeasibility_evidence(tmp_
     assert "day_time_exceeded:1" in tolerance_evidence
     assert "no_feasible_day_route_candidates" in road_evidence
     assert "no_feasible_day_route_candidates" in tolerance_evidence
+
+
+def test_five_adapters_run_with_real_evaluator_no_good_loop(tmp_path, monkeypatch):
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        "data:\n  catalog_snapshot_id: catalog_publication_factory\n  context_snapshot_id: context_publication_factory\n",
+        encoding="utf-8",
+    )
+    evaluated = []
+    original = pipeline_runner._PipelineRepairEvaluator.evaluate
+
+    def reject_first_exact_candidate(self, child_plan):
+        certificate = original(self, child_plan)
+        if self.method_id == "exact_preservation_first_repair":
+            evaluated.append(child_plan.plan_id)
+            if len(evaluated) == 1:
+                return False
+        return certificate
+
+    monkeypatch.setattr(pipeline_runner._PipelineRepairEvaluator, "evaluate", reject_first_exact_candidate)
+    methods = build_publication_benchmark_method_adapters(
+        parent_plan=parent_plan(),
+        route_matrix=matrix(),
+        config_path=config_path,
+        output_root=tmp_path / "pipeline_runs",
+        day_route_config=route_config(),
+        include_exact_preservation_first_repair=True,
+        time_limit_s=30,
+        max_no_good_cuts=1,
+    )
+    assert tuple(method.method_id for method in methods) == EXTENDED_PUBLICATION_METHOD_IDS
+    assert methods[-1].method_family == "exact_reference"
+    assert methods[-1].baseline is True
+    result = run_benchmark_suite(
+        scenarios=(scenario(),),
+        methods=methods,
+        output_dir=tmp_path / "benchmark",
+        publication_mode=True,
+    )
+    rows = [json.loads(line) for line in result.metrics_path.read_text(encoding="utf-8").splitlines()]
+    fifth = rows[-1]
+    assert len(rows) == 5
+    assert len(evaluated) == 2
+    assert evaluated[0] != evaluated[1]
+    assert fifth["method_id"] == "exact_preservation_first_repair"
+    assert fifth["status"] == "completed"
+    assert fifth["benchmark_method_provenance_valid"] is True
+    assert fifth["benchmark_ranking_eligible"] is True
+    assert fifth["output_plan_id"] == evaluated[-1]
+    readiness = json.loads(result.manifest_path.read_text(encoding="utf-8"))["publication_readiness"]
+    assert readiness["method_set"] == "five"
+    assert readiness["publication_ready"] is True
+
+
+def test_fifth_adapter_passes_solver_limits(tmp_path, monkeypatch):
+    captured = {}
+
+    def build_executor(**kwargs):
+        captured.update(kwargs)
+        raise RuntimeError("captured executor arguments")
+
+    monkeypatch.setattr(
+        "itinerary_system.benchmark.methods.build_exact_preservation_first_repair_executor",
+        build_executor,
+    )
+    methods = build_publication_benchmark_method_adapters(
+        parent_plan=parent_plan(),
+        route_matrix=matrix(),
+        config_path=tmp_path / "config.yaml",
+        output_root=tmp_path / "pipeline_runs",
+        include_exact_preservation_first_repair=True,
+        time_limit_s=0.25,
+        max_no_good_cuts=3,
+    )
+    with pytest.raises(RuntimeError, match="captured executor arguments"):
+        methods[-1].runner(scenario())
+    assert captured["time_limit_s"] == 0.25
+    assert captured["max_no_good_cuts"] == 3

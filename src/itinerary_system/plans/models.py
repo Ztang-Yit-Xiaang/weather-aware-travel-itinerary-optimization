@@ -492,6 +492,8 @@ def _v5_expected_change_rows(diff: PlanDiff) -> list[dict[str, Any]]:
         )
 
     for change in diff.added_stops:
+        if change.cost == 0.0:
+            continue  # waived same-day replacement (plans.diff._waive_same_day_replacements)
         append(
             change_kind="added_stop",
             target_stop_id=change.stop_id,

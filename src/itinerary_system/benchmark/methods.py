@@ -14,6 +14,7 @@ from ..pipeline_runner import (
     RefreshPolicy,
     build_context_blind_solver_executor,
     build_deterministic_context_aware_heuristic_executor,
+    build_exact_preservation_first_repair_executor,
     build_full_reoptimization_executor,
     build_progressive_repair_executor,
     run_research_pipeline,
@@ -82,15 +83,18 @@ def build_publication_benchmark_method_adapters(
     publication_mode: bool = True,
     strict: bool = True,
     max_complete_candidates: int = 50_000,
+    include_exact_preservation_first_repair: bool = False,
+    time_limit_s: float | None = None,
+    max_no_good_cuts: int = 50,
 ) -> tuple[BenchmarkMethodAdapter, ...]:
-    """Build the four canonical, method-specific E3 pipeline adapters."""
+    """Build the canonical E3 adapters, optionally including exact preservation-first repair."""
 
     shared = {
         "config_path": config_path,
         "output_root": output_root,
         "strict": strict,
     }
-    return (
+    adapters = (
         build_pipeline_benchmark_method_adapter(
             method_id="context_blind_solver",
             method_family="solver_baseline",
@@ -146,6 +150,25 @@ def build_publication_benchmark_method_adapters(
             **shared,
         ),
     )
+    if include_exact_preservation_first_repair:
+        adapters += (
+            build_pipeline_benchmark_method_adapter(
+                method_id="exact_preservation_first_repair",
+                method_family="exact_reference",
+                baseline=True,
+                executor_factory=lambda scenario: build_exact_preservation_first_repair_executor(
+                    parent_plan=parent_plan,
+                    repair_request=scenario.request,
+                    route_matrix=route_matrix,
+                    day_route_config=day_route_config,
+                    publication_mode=publication_mode,
+                    time_limit_s=time_limit_s,
+                    max_no_good_cuts=max_no_good_cuts,
+                ),
+                **shared,
+            ),
+        )
+    return adapters
 
 
 def pipeline_run_to_benchmark_result(run: PipelineRun) -> dict[str, Any]:

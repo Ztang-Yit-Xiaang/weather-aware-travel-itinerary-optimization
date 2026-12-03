@@ -12,19 +12,28 @@ REQUIRED_PUBLICATION_METHOD_IDS = (
     "full_reoptimization",
 )
 
+EXTENDED_PUBLICATION_METHOD_IDS = (*REQUIRED_PUBLICATION_METHOD_IDS, "exact_preservation_first_repair")
+
 
 def publication_method_set_findings(method_ids: Iterable[str]) -> dict[str, Any]:
     ordered = tuple(str(method_id) for method_id in method_ids)
+    required = (
+        EXTENDED_PUBLICATION_METHOD_IDS
+        if "exact_preservation_first_repair" in ordered
+        else REQUIRED_PUBLICATION_METHOD_IDS
+    )
     duplicates = tuple(sorted({method_id for method_id in ordered if ordered.count(method_id) > 1}))
-    missing = tuple(method_id for method_id in REQUIRED_PUBLICATION_METHOD_IDS if method_id not in ordered)
-    unexpected = tuple(method_id for method_id in ordered if method_id not in REQUIRED_PUBLICATION_METHOD_IDS)
+    missing = tuple(method_id for method_id in required if method_id not in ordered)
+    unexpected = tuple(method_id for method_id in ordered if method_id not in required)
+    complete = not missing and not unexpected and not duplicates
     return {
-        "required_method_ids": list(REQUIRED_PUBLICATION_METHOD_IDS),
+        "required_method_ids": list(required),
+        "method_set": ("five" if required == EXTENDED_PUBLICATION_METHOD_IDS else "four") if complete else "invalid",
         "provided_method_ids": list(ordered),
         "missing_method_ids": list(missing),
         "unexpected_method_ids": list(unexpected),
         "duplicate_method_ids": list(duplicates),
-        "complete": not missing and not unexpected and not duplicates,
+        "complete": complete,
     }
 
 
@@ -51,7 +60,7 @@ def publication_readiness(
     )
     route_evidence_complete = bool(records) and all(_route_evidence_valid(record) for record in records)
     represented_method_ids = {str(record.get("method_id") or "") for record in records}
-    method_run_coverage_complete = set(REQUIRED_PUBLICATION_METHOD_IDS).issubset(represented_method_ids)
+    method_run_coverage_complete = set(method_findings["required_method_ids"]).issubset(represented_method_ids)
     run_keys = tuple((str(record.get("scenario_id") or ""), str(record.get("method_id") or "")) for record in records)
     duplicate_run_keys = tuple(sorted({key for key in run_keys if run_keys.count(key) > 1}))
     scenario_ids = {str(record.get("scenario_id") or "") for record in records}

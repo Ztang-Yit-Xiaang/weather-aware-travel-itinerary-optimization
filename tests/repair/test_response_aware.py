@@ -96,14 +96,15 @@ def test_attribute_specific_ownership_and_hotel_day_metrics():
 def test_counterfactual_weather_and_rerank_ablation(experiment):
     record = experiment["weather_choice"]
     b, c = (record["strategies"][key] for key in ("progressive_repair", "response_aware"))
-    assert b["disruption"]["weighted_edit_cost"] == c["disruption"]["weighted_edit_cost"] == 6
+    # 5 since 2026-11-29: the same-day replacement add is waived (was 6).
+    assert b["disruption"]["weighted_edit_cost"] == c["disruption"]["weighted_edit_cost"] == 5
     assert (b["travel_minutes"], c["travel_minutes"]) == (30, 28)
     assert c["disruption"] == record["rerank_existing_only"]["disruption"]
     assert c["travel_minutes"] == record["rerank_existing_only"]["travel_minutes"]
     responses = [action["response"] for action in record["downstream_actions"] if action["response"]]
     x_response = next(row for row in responses if "x" in row["plan"]["sequence"])
     assert x_response["travel_minutes"] == 26
-    assert x_response["disruption"]["weighted_edit_cost"] == 7
+    assert x_response["disruption"]["weighted_edit_cost"] == 6  # was 7 before replacement pricing
     assert c["disruption"]["secondary_cost"] == 0
 
 
@@ -113,7 +114,9 @@ def test_expanded_actions_fix_coverage_but_are_not_a_causal_advantage(experiment
     c = record["strategies"]["response_aware"]
     assert c is not None and c["evaluation"]["eligible"]
     assert not {"a", "o"}.intersection(c["plan"]["sequence"])
-    assert c["travel_minutes"] == 58  # Preservation can deliberately cost travel.
+    # 24 since 2026-11-29 (was 58): with replacements priced as one change and order changes
+    # priced, the preservation optimum no longer needs the long detour.
+    assert c["travel_minutes"] == 24
 
 
 def test_locked_booked_and_preferred_preserved_in_all_model_feasible_rows(experiment):

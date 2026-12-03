@@ -12,7 +12,8 @@ from ..plans import (
     OwnershipPolicy,
     active_owned_constraints,
 )
-from ..plans.diff import compute_plan_diff
+from ..plans.attribute_ownership import attribute_ownership_rows
+from ..plans.diff import _plan_stop_index, compute_plan_diff
 from ..research_artifacts import PlanArtifactV2, stable_content_hash
 from ..routing import RouteMatrix, RouteMatrixMissing
 from .change_variables import (
@@ -31,6 +32,7 @@ from .context import (
     PlannerContextMode,
     context_selection_requirements,
     contextualize_stop_records,
+    stop_utility,
 )
 from .neighborhood import RepairNeighborhood, _lookup_stop_id, build_parent_plan_index
 
@@ -130,8 +132,16 @@ class RepairModel:
             values[variable.name] = 1.0 if variable.target_id in selected else 0.0
         for variable in self.variables.relaxation_variables:
             values[variable.name] = 1.0 if variable.target_id in relaxed else 0.0
+        positions = _day_positions(self, solution)
+        waived = _waived_replacements(self, solution)
         for change in self.variables.change_variables:
-            values[change.name] = _change_indicator_value(change, solution)
+            if change.change_type == ChangeVariableType.ORDER_CHANGE:
+                position = positions.get(change.target_id)
+                values[change.name] = 1.0 if position is not None and position != change.parent_value else 0.0
+            elif change.change_type == ChangeVariableType.REPLACEMENT_WAIVER:
+                values[change.name] = 1.0 if change.target_id in waived else 0.0
+            else:
+                values[change.name] = _change_indicator_value(change, solution)
         return values
 
     def export_components(self, solution: RepairSolution) -> dict[str, float]:
@@ -329,6 +339,8 @@ def build_repair_master_model(
         relaxation_variables=relaxation_variables,
         owner_strengths=owner_strengths,
         policy=policy,
+        parent_orders={stop_id: stop.order for stop_id, stop in _plan_stop_index(parent).items()},
+        attribute_strengths=_attribute_strengths(parent, policy),
     )
     variable_set = RepairVariableSet(
         selection_variables=tuple(selection_variables),
@@ -338,7 +350,8 @@ def build_repair_master_model(
         change_variables=tuple(change_variables),
     )
     constraints = _constraints(variable_set, active_constraints, index, allow_booked)
-    objectives = _objective_components(change_variables)
+    utilities = {str(stop["stop_id"]): stop_utility(stop) for stop in (*parent_stops, *candidate_stops)}
+    objectives = _objective_components(change_variables, utilities)
     required_route_pairs = _required_route_pairs(index, neighborhood)
     if publication_mode and matrix is not None:
         for origin_id, destination_id in required_route_pairs:
@@ -612,12 +625,18 @@ def _change_variables(
     relaxation_variables: list[RepairDecisionVariable],
     owner_strengths: dict[str, str],
     policy: OwnershipPolicy,
+    parent_orders: dict[str, int | None] | None = None,
+    attribute_strengths: dict[tuple[str, str], str] | None = None,
 ) -> list[TypedChangeVariable]:
     changes: list[TypedChangeVariable] = []
+    parent_orders = parent_orders or {}
+    # Stop-attribute changes are priced by relation-specific ownership, exactly as PlanDiff
+    # prices them; lodging and road changes keep the target-level strengths PlanDiff uses.
+    attribute_strengths = attribute_strengths or {}
     selection_by_target = {variable.target_id: variable for variable in selection_variables}
     for stop_id in index.stop_ids:
         variable = selection_by_target[stop_id]
-        strength = owner_strengths.get(stop_id, "")
+        strength = attribute_strengths.get((stop_id, "existence"), "")
         changes.append(
             TypedChangeVariable(
                 name=f"delete_stop[{stop_id}]",
@@ -630,6 +649,21 @@ def _change_variables(
                 upper_bound=0.0 if variable.fixed_value == 1 else 1.0,
             )
         )
+        if parent_orders.get(stop_id) is not None:
+            order_strength = attribute_strengths.get((stop_id, "order"), "")
+            changes.append(
+                TypedChangeVariable(
+                    name=f"order_change[{stop_id}]",
+                    change_type=ChangeVariableType.ORDER_CHANGE,
+                    target_id=stop_id,
+                    source_variable=f"position[{stop_id}]",
+                    parent_value=parent_orders[stop_id],
+                    owner_strength=order_strength,
+                    coefficient=change_weight(
+                        ChangeVariableType.ORDER_CHANGE, owner_strength=order_strength, policy=policy
+                    ),
+                )
+            )
     for stop in candidate_stops:
         stop_id = stop["stop_id"]
         variable = selection_by_target[stop_id]
@@ -640,14 +674,34 @@ def _change_variables(
                 target_id=stop_id,
                 source_variable=variable.name,
                 parent_value=0,
-                coefficient=change_weight(ChangeVariableType.ADD_STOP, policy=policy),
+                owner_strength=attribute_strengths.get((stop_id, "existence"), ""),
+                coefficient=change_weight(
+                    ChangeVariableType.ADD_STOP,
+                    owner_strength=attribute_strengths.get((stop_id, "existence"), ""),
+                    policy=policy,
+                ),
+                upper_bound=0.0 if variable.fixed_value == 0 else 1.0,
+            )
+        )
+        changes.append(
+            TypedChangeVariable(
+                name=f"replacement_waiver[{stop_id}]",
+                change_type=ChangeVariableType.REPLACEMENT_WAIVER,
+                target_id=stop_id,
+                source_variable=variable.name,
+                parent_value=0,
+                coefficient=-change_weight(
+                    ChangeVariableType.ADD_STOP,
+                    owner_strength=attribute_strengths.get((stop_id, "existence"), ""),
+                    policy=policy,
+                ),
                 upper_bound=0.0 if variable.fixed_value == 0 else 1.0,
             )
         )
     for variable in day_variables:
         if variable.parent_value is None:
             continue
-        strength = owner_strengths.get(variable.target_id, "")
+        strength = attribute_strengths.get((variable.target_id, "day"), "")
         changes.append(
             TypedChangeVariable(
                 name=f"day_move[{variable.target_id}]",
@@ -793,7 +847,10 @@ def _constraints(
     return rows
 
 
-def _objective_components(change_variables: list[TypedChangeVariable]) -> list[ObjectiveComponent]:
+def _objective_components(
+    change_variables: list[TypedChangeVariable], utilities: dict[str, float] | None = None
+) -> list[ObjectiveComponent]:
+    utilities = utilities or {}
     hard_terms: list[ObjectiveTerm] = []
     edit_terms: list[ObjectiveTerm] = []
     context_terms: list[ObjectiveTerm] = []
@@ -817,8 +874,17 @@ def _objective_components(change_variables: list[TypedChangeVariable]) -> list[O
             edit_terms.append(term)
         else:
             edit_terms.append(term)
+        # Net utility loss: a deleted stop loses its utility, an added stop gains its own.
         if change.change_type in {ChangeVariableType.ADD_STOP, ChangeVariableType.DELETE_STOP}:
-            utility_terms.append(term)
+            sign = -1.0 if change.change_type == ChangeVariableType.ADD_STOP else 1.0
+            utility_terms.append(
+                ObjectiveTerm(
+                    variable_name=change.name,
+                    coefficient=sign * float(utilities.get(change.target_id, 0.0)),
+                    component="utility_loss",
+                    target_id=change.target_id,
+                )
+            )
     return [
         ObjectiveComponent(
             name="hard_and_booked_relaxation", stage="preserve_commitments", priority=0, terms=tuple(hard_terms)
@@ -831,6 +897,56 @@ def _objective_components(change_variables: list[TypedChangeVariable]) -> list[O
         ),
         ObjectiveComponent(name="utility_proxy_change", stage="retain_utility", priority=3, terms=tuple(utility_terms)),
     ]
+
+
+def _attribute_strengths(parent: PlanArtifactV2, policy: OwnershipPolicy) -> dict[tuple[str, str], str]:
+    """Strongest relation-specific owner of each (stop, attribute), as PlanDiff resolves it."""
+    rows = attribute_ownership_rows(tuple(dict(record) for record in parent.owned_constraints))
+    return {
+        key: max((str(row["strength"]) for row in group), key=lambda value: (policy.weight_for_strength(value), value))
+        for key, group in rows.items()
+        if group
+    }
+
+
+def _day_positions(model: RepairModel, solution: RepairSolution) -> dict[str, int]:
+    """1-based position of each selected stop within its day, as extract_plan writes stop_order."""
+    try:
+        ordered = _ordered_solution_stop_ids(model, solution)
+    except ValueError:
+        ordered = tuple(solution.selected_stop_ids)
+    counts: dict[Any, int] = {}
+    positions: dict[str, int] = {}
+    for stop_id in ordered:
+        day = solution.day_assignments.get(stop_id)
+        counts[day] = counts.get(day, 0) + 1
+        positions[stop_id] = counts[day]
+    return positions
+
+
+def _waived_replacements(model: RepairModel, solution: RepairSolution) -> set[str]:
+    """Adds waived as same-day replacements, mirroring plans.diff._waive_same_day_replacements."""
+    selected = set(solution.selected_stop_ids)
+    parent_day = model.metadata["parent_day_by_stop"]
+    deleted_by_day: dict[int, int] = {}
+    for change in model.variables.change_variables:
+        if change.change_type == ChangeVariableType.DELETE_STOP and change.target_id not in selected:
+            day = parent_day.get(change.target_id)
+            if day is not None:
+                deleted_by_day[int(day)] = deleted_by_day.get(int(day), 0) + 1
+    adds = sorted(
+        (
+            change
+            for change in model.variables.change_variables
+            if change.change_type == ChangeVariableType.ADD_STOP and change.target_id in selected
+        ),
+        key=lambda change: (-change.coefficient, change.target_id),
+    )
+    waived: set[str] = set()
+    for day, count in deleted_by_day.items():
+        same_day = [change.target_id for change in adds if solution.day_assignments.get(change.target_id) == day]
+        waived.update(same_day[:count])
+    return waived
 
 
 def _change_indicator_value(change: TypedChangeVariable, solution: RepairSolution) -> float:

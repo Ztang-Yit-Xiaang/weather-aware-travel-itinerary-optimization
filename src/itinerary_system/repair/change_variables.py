@@ -34,6 +34,8 @@ class ChangeVariableType(StrEnum):
     LODGING_CHANGE = "lodging_change"
     ROAD_CHANGE = "road_change"
     CONSTRAINT_RELAXATION = "constraint_relaxation"
+    # Negative-cost credit: an add that replaces a same-day deletion is free (plans.diff).
+    REPLACEMENT_WAIVER = "replacement_waiver"
 
 
 @dataclass(frozen=True)

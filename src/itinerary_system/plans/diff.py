@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Any
 
 from ..research_artifacts import PlanArtifactV2, stable_content_hash
@@ -197,6 +197,8 @@ def compute_plan_diff(
             StopChange(stop_id=stop.stop_id, day=stop.day, order=stop.order, owner_strength=owner_strength, cost=cost)
         )
         _add_day(affected_days, stop.day)
+
+    added_stops = _waive_same_day_replacements(added_stops, deleted_stops)
 
     for stop_id in sorted(set(parent_stops) & set(child_stops)):
         parent_stop = parent_stops[stop_id]
@@ -436,6 +438,8 @@ def compute_plan_diff(
     )
     attribute_cost_changes: list[dict[str, Any]] = []
     for change in added_stops:
+        if change.cost == 0.0:
+            continue  # a waived same-day replacement carries no cost row
         attribute_cost_changes.append(
             ownership_change_evidence(
                 change_kind="added_stop",
@@ -621,7 +625,7 @@ def compute_plan_diff(
             for row in attribute_cost_changes
         }
         actual_costs = {
-            **{("added_stop", row.stop_id): row.cost for row in added_stops},
+            **{("added_stop", row.stop_id): row.cost for row in added_stops if row.cost != 0.0},
             **{("deleted_stop", row.stop_id): row.cost for row in deleted_stops},
             **{("day_move", row.stop_id): row.cost for row in day_moves},
             **{("time_shift", row.stop_id): row.cost for row in time_shifts},
@@ -688,6 +692,25 @@ def compute_plan_diff(
             else "plan-diff-v1"
         ),
     )
+
+
+def _waive_same_day_replacements(added_stops: list[StopChange], deleted_stops: list[StopChange]) -> list[StopChange]:
+    """Price a same-day replacement as one change: the deletion keeps its cost, the add is free.
+
+    On each day, as many added stops as there are stops deleted from that (parent) day are
+    waived, the most expensive first (ties by stop id), so the result does not depend on
+    which deleted stop an add is said to replace.
+    """
+    deleted_by_day: dict[int | None, int] = {}
+    for change in deleted_stops:
+        deleted_by_day[change.day] = deleted_by_day.get(change.day, 0) + 1
+    waived: set[str] = set()
+    for day, count in deleted_by_day.items():
+        same_day = sorted(
+            (c for c in added_stops if c.day == day and day is not None), key=lambda c: (-c.cost, c.stop_id)
+        )
+        waived.update(change.stop_id for change in same_day[:count])
+    return [replace(change, cost=0.0) if change.stop_id in waived else change for change in added_stops]
 
 
 def _validate_compatible(parent: PlanArtifactV2, child: PlanArtifactV2) -> None:

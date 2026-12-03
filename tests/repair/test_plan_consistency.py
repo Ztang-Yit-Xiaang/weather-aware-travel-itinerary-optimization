@@ -154,7 +154,8 @@ def test_same_pool_full_diff_selector_removes_proxy_blind_spot():
     )
     proxy = solve_lexicographically(model, candidate_solutions=pool)
     corrected = solve_lexicographically(model, candidate_solutions=pool, use_plan_diff=True)
-    assert proxy.selected_solution == bad
+    # Order changes are now priced by the master model itself (2026-11-29), so the proxy sees them too.
+    assert proxy.selected_solution == good
     assert corrected.selected_solution == good
     assert corrected.selected_components["weighted_edit_cost"] == 0
     assert corrected.stage_results[1].objective_value == 0
@@ -199,7 +200,9 @@ def test_matched_pool_cost_gain_is_not_extra_candidate_coverage():
     for name, record in experiment["cases"].items():
         proxy, full = (record["outcomes"][key] for key in ("change_variable_proxy", "plan_diff_plus_relaxation"))
         costs = (proxy["diff"]["weighted_edit_cost"], full["diff"]["weighted_edit_cost"])
-        assert costs == {"disruptive_first": (7, 6), "preserving_first": (6, 6), "restricted_pool": (7, 7)}[name]
+        # Same-day replacements are priced as one change (2026-11-29); the replacement add is free,
+        # and order changes are in the proxy, so proxy and full-diff selection now agree.
+        assert costs == {"disruptive_first": (5, 5), "preserving_first": (5, 5), "restricted_pool": (6, 6)}[name]
         assert (
             proxy["solver"]["stage_results"][0]["objective_value"]
             == full["solver"]["stage_results"][0]["objective_value"]

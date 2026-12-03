@@ -18,6 +18,7 @@ import urllib.error
 import urllib.request
 from contextlib import contextmanager
 from dataclasses import replace
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
@@ -802,3 +803,50 @@ def test_hosted_session_survives_real_postgres_restart(hosted_factory, tmp_path)
     finally:
         with connect(dsn) as connection:
             connection.execute("DELETE FROM itinerary_private.state_namespaces WHERE namespace = %s", (namespace,))
+
+
+def test_public_trial_serves_visitors_without_sign_in_and_still_checks_origin(hosted_factory, settings):
+    with hosted_factory(chosen_settings=replace(settings, public_trial=True)) as bundle:
+        headers = {"Origin": FRONTEND, "X-Product-Build-Id": bundle.app.state.product_runtime.build_id}
+        created = bundle.client.post("/api/sessions", headers=headers, json={})
+        assert created.status_code == 200, created.text
+        assert not bundle.auth.calls, "a public trial never asks Supabase"
+        assert f"sessions/{created.json()['session']['session_id']}.json" in bundle.store.durable
+        foreign = bundle.client.post("/api/sessions", headers={**headers, "Origin": "https://foreign.example"}, json={})
+        assert foreign.status_code == 403
+        script = bundle.client.get("/static/js/deployment.js").text
+        payload = json.loads(script[len("window.PRODUCT_DEPLOYMENT = ") : -2])
+        assert payload["public_trial"] is True
+        for secret in (DATABASE_URL, ORS_KEY, OPENAI_KEY, OWNER):
+            assert secret not in script
+
+
+def test_public_trial_allows_paid_calls_under_a_weekly_budget(monkeypatch):
+    values = {
+        "HOSTED_API_ORIGIN": API,
+        "HOSTED_FRONTEND_ORIGIN": FRONTEND,
+        "SUPABASE_URL": SUPABASE,
+        "HOSTED_OWNER_ID": OWNER,
+        "DATABASE_URL": DATABASE_URL,
+        "SUPABASE_PUBLISHABLE_KEY": PUBLIC_KEY,
+        "ORS_API_KEY": ORS_KEY,
+        "OPENAI_API_KEY": OPENAI_KEY,
+        "PRODUCT_COPILOT_ADAPTER": "openai",
+        "HOSTED_ENABLE_PAID_OPENAI": "true",
+        "HOSTED_PUBLIC_TRIAL": "true",
+    }
+    for name, value in values.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.delenv("HOSTED_OPENAI_WEEKLY_BUDGET_USD", raising=False)
+    checked = hosted.HostedSettings.from_environment()
+    assert checked.public_trial is True and checked.copilot_adapter == "openai"
+    assert checked.openai_weekly_budget_usd == Decimal("50")
+    monkeypatch.setenv("HOSTED_OPENAI_WEEKLY_BUDGET_USD", "20.5")
+    assert hosted.HostedSettings.from_environment().openai_weekly_budget_usd == Decimal("20.5")
+    for bad in ("0", "-1", "abc", "NaN", "5000"):
+        monkeypatch.setenv("HOSTED_OPENAI_WEEKLY_BUDGET_USD", bad)
+        with pytest.raises(ProductConfigError, match="hosted_openai_weekly_budget_invalid"):
+            hosted.HostedSettings.from_environment()
+    monkeypatch.delenv("HOSTED_OPENAI_WEEKLY_BUDGET_USD")
+    monkeypatch.delenv("HOSTED_PUBLIC_TRIAL")
+    assert hosted.HostedSettings.from_environment().public_trial is False

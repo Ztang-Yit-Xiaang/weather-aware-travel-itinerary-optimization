@@ -115,6 +115,7 @@ const copilot = createCopilotController({
   selectContext,
   addDraft: addCopilotDraft,
   clearCopilotDraft,
+  undoLastChange: undoLastChangeFromChat,
   settleSelection: () => pendingSelection || Promise.resolve(true),
   previewDraft,
   getPreviewState: copilotPreviewState,
@@ -3289,6 +3290,67 @@ async function normalizeCombinedRuntimeExecution(value, proposal, draft) {
   return value;
 }
 
+// An ineligible preview may offer one registered replacement per unsafe stop.
+// Each offer must name a parent stop the draft leaves alone and a registered
+// candidate for exactly that stop.
+function validUnsafeStopFixes(fixes, draft) {
+  const parentTargets = new Set(state.workspace?.draft_capabilities?.parent_targets || []);
+  const replacements = new Map((state.workspace?.draft_capabilities?.candidate_choices || [])
+    .map(choice => [choice.candidate_id, choice.replaces_stop_id]));
+  const touched = new Set((draft || []).map(operation => operation.target));
+  if (!Array.isArray(fixes) || !fixes.length) return false;
+  const stops = new Set();
+  const candidates = new Set();
+  for (const fix of fixes) {
+    if (!exactKeys(fix, ["stop_id", "stop_name", "day", "candidate_id", "candidate_name"])
+        || typeof fix.stop_id !== "string" || typeof fix.candidate_id !== "string"
+        || typeof fix.stop_name !== "string" || !fix.stop_name
+        || typeof fix.candidate_name !== "string" || !fix.candidate_name
+        || !Number.isInteger(fix.day) || fix.day < 1
+        || !parentTargets.has(fix.stop_id) || touched.has(fix.stop_id)
+        || replacements.get(fix.candidate_id) !== fix.stop_id
+        || stops.has(fix.stop_id) || candidates.has(fix.candidate_id)) return false;
+    stops.add(fix.stop_id);
+    candidates.add(fix.candidate_id);
+  }
+  return true;
+}
+
+function currentUnsafeStopFixes() {
+  const proposal = state.session?.proposal;
+  if (proposal?.schema_version !== "draft-preview-v1" || proposal.state !== "ineligible") return [];
+  return validUnsafeStopFixes(proposal.unsafe_stop_fixes, state.session.draft) ? proposal.unsafe_stop_fixes : [];
+}
+
+function unsafeStopFixLabel(fixes) {
+  return fixes.map(fix => `Also replace ${fix.stop_name} with ${fix.candidate_name}`).join(" and ");
+}
+
+// The traveler's edit stays in the draft; the replacement joins it and the
+// whole draft is previewed once, so both changes are checked together.
+let unsafeStopFixActive = false;
+async function applyUnsafeStopFixes() {
+  const fixes = currentUnsafeStopFixes();
+  if (unsafeStopFixActive || !fixes.length || state.undoPending
+      || state.previewRuntime.status === "PREVIEW_RUNNING") return false;
+  unsafeStopFixActive = true;
+  document.querySelectorAll("[data-unsafe-stop-fix]").forEach(button => { button.disabled = true; });
+  try {
+    const draft = state.session.draft || [];
+    const source = draft.length && draft.every(operation => operation.source === "copilot") ? "copilot" : "map";
+    const added = await addDraft(fixes.map(fix => ({
+      type: "replace_nearby",
+      target: fix.stop_id,
+      parameters: { candidate_id: fix.candidate_id },
+    })), null, null, source);
+    if (!added) return false;
+    return await previewDraft();
+  } finally {
+    unsafeStopFixActive = false;
+    document.querySelectorAll("[data-unsafe-stop-fix]").forEach(button => { button.disabled = false; });
+  }
+}
+
 async function normalizeEvaluatedPreviewResponse(value, expected) {
   if (!exactKeys(value, ["proposal", "session"])) return null;
   const { proposal, session } = value;
@@ -3334,6 +3396,7 @@ async function normalizeEvaluatedPreviewResponse(value, expected) {
     ...(proposal?.child_plan_id === null ? ["blocking_findings"] : []),
     ...(["deterministic_repair_pipeline", "atomic_combined_independent_evaluation", "trip_replan_independent_evaluation"].includes(proposal?.execution_mode) ? ["runtime_execution"] : []),
     "decision_eligible", "ranking_eligible", "acceptance_eligible", "acceptance_blocking_code",
+    ...(proposal?.state === "ineligible" && proposal && Object.hasOwn(proposal, "unsafe_stop_fixes") ? ["unsafe_stop_fixes"] : []),
     ...(orderOnly ? ["evaluation_certificate", "plan_diff"] : []),
     ...((durationOnly || timeWindowOnly) ? [
       "plan_diff", "schedule_impact", "schedule_impact_identity", "certificate_schedule_evidence",
@@ -3374,6 +3437,9 @@ async function normalizeEvaluatedPreviewResponse(value, expected) {
       || proposal.acceptance_blocking_code !== (proposal.state === "eligible" ? null : "proposal_not_eligible")) return null;
   if (!exactKeys(session.proposal, proposalKeys)
       || !sameJson(previewProposalBinding(session.proposal), previewProposalBinding(proposal))) return null;
+  if (Object.hasOwn(proposal, "unsafe_stop_fixes")
+      && (!validUnsafeStopFixes(proposal.unsafe_stop_fixes, expected.draft)
+        || !sameJson(session.proposal.unsafe_stop_fixes, proposal.unsafe_stop_fixes))) return null;
   if (proposal.execution_mode === "deterministic_repair_pipeline"
       && !normalizeRuntimeExecution(proposal.runtime_execution, proposal)) return null;
   if (proposal.execution_mode === "atomic_combined_independent_evaluation"
@@ -4014,7 +4080,7 @@ function applyRuntimeAvailability() {
 
 function bindEvents() {
   const signOut = $("#hosted-sign-out");
-  signOut.hidden = window.PRODUCT_DEPLOYMENT?.static_frontend !== true;
+  signOut.hidden = window.PRODUCT_DEPLOYMENT?.static_frontend !== true || window.PRODUCT_DEPLOYMENT?.public_trial === true;
   if (!signOut.hidden) signOut.addEventListener("click", () => {
     signOutHosted();
     location.reload();
@@ -4061,6 +4127,12 @@ function bindEvents() {
   });
   $("#destination-day").addEventListener("change", refreshCandidateAdditionAvailability);
   $("#draft-replace").addEventListener("click", () => addDraft("replace_nearby", { candidate_id: $("#registered-candidate").value }));
+  // The fix offer appears in the chat card and the repair card; both re-render often.
+  document.addEventListener("click", (event) => {
+    if (!event.target.closest?.("[data-unsafe-stop-fix]")) return;
+    event.preventDefault();
+    applyUnsafeStopFixes();
+  });
   $("#draft-add").addEventListener("click", () => addDraft("add_candidate", { day: Number($("#destination-day").value) }, $("#registered-candidate").value));
   $("#draft-undo").addEventListener("click", undoDraft);
   $("#draft-preview").addEventListener("click", previewDraft);
@@ -4181,6 +4253,8 @@ function copilotPreviewState() {
     contentHash: plan?.content_hash || state.session?.proposal?.child_plan_content_hash || null,
     mapPlanId: state.acknowledgedPreviewPlanId,
     message: mapFailureMessage || state.previewRuntime.message || state.session?.proposal?.message || null,
+    fixLabel: state.previewRuntime.status === "PREVIEW_INELIGIBLE" && currentUnsafeStopFixes().length
+      ? unsafeStopFixLabel(currentUnsafeStopFixes()) : null,
   };
 }
 
@@ -4279,7 +4353,7 @@ function renderTrip() {
     const dayLegs = (renderedPlan?.validated_legs?.features || []).filter((leg) => leg.properties?.day === day.day);
     const driveMinutes = Math.round(dayLegs.reduce((total, leg) => total + (Number(leg.properties?.duration_s) || 0) / 60, 0));
     const driveLabel = dayLegs.length
-      ? ` · ${driveMinutes >= 60 ? `${Math.floor(driveMinutes / 60)} h ${String(driveMinutes % 60).padStart(2, "0")} min` : `${driveMinutes} min`} driving`
+      ? ` · ${driveMinutes >= 60 ? `${Math.floor(driveMinutes / 60)} h ${String(driveMinutes % 60).padStart(2, "0")} min` : `${driveMinutes} min`} driving${day.stops.length ? "" : " between hotels"}`
       : "";
     return `<button type="button" class="day-card ${selected ? "is-selected" : ""} ${affected ? "is-affected" : ""}" data-day="${day.day}" data-stop="${escapeHtml(day.stops[0]?.id || "")}" aria-pressed="${selected}">
       <span class="day-number">Day ${day.day}</span>
@@ -5035,7 +5109,7 @@ function mapInspectorHtml(geography, displayedPlan) {
       <header class="destination-heading"><div>
       <span class="status-pill">${selectedPlanId === displayedPlan?.plan_id ? "Selected stop" : "Original plan stop"}</span>
       <h3 id="map-context-title">${escapeHtml(stop.name)}</h3></div>
-      <div class="destination-heading-actions"><button type="button" id="expand-destination-details" aria-expanded="${state.destinationDetails.expanded}" aria-controls="destination-content">${state.destinationDetails.expanded ? "Compact view" : "Expand details"}</button>
+      <div class="destination-heading-actions">${acceptedTarget ? '<button type="button" id="edit-stop-quick" class="primary">Edit this stop</button>' : ""}<button type="button" id="expand-destination-details" aria-expanded="${state.destinationDetails.expanded}" aria-controls="destination-content">${state.destinationDetails.expanded ? "Compact view" : "Expand details"}</button>
       <button type="button" id="collapse-destination-details" aria-expanded="${!collapsed}" aria-controls="destination-content" title="${collapsed ? "Show the stop details" : "Hide the details to see more of the map"}">${collapsed ? "Show" : "Hide"}</button></div></header>
       <div class="destination-tabs" role="tablist" aria-label="Destination details">${Object.keys(panels).map(key => `<button type="button" role="tab" id="destination-tab-${key}" data-destination-tab="${key}" aria-controls="destination-panel-${key}" aria-selected="${state.destinationDetails.tab === key}" tabindex="${state.destinationDetails.tab === key ? "0" : "-1"}">${labels[key]}</button>`).join("")}</div>
       <div class="destination-content" id="destination-content">${Object.entries(panels).map(([key, html]) => `<section role="tabpanel" id="destination-panel-${key}" aria-labelledby="destination-tab-${key}" tabindex="0" ${state.destinationDetails.tab === key ? "" : "hidden"}>${html}</section>`).join("")}</div>
@@ -5314,6 +5388,7 @@ function renderMap() {
     beginCustomWaypointRelocation(button.dataset.relocateWaypoint);
   }));
   $("#inspect-edit-stop")?.addEventListener("click", openMapEdit);
+  $("#edit-stop-quick")?.addEventListener("click", openMapEdit);
   const destinationTabs = $$("[data-destination-tab]");
   const selectDestinationTab = key => {
     state.destinationDetails.tab = key;
@@ -5772,9 +5847,13 @@ function previewCanBeAccepted() {
     && state.acknowledgedPreviewPlanId === proposal.child_plan_id;
 }
 
-async function submitAcceptance(decisionType) {
-  if (pendingSelection && !(await pendingSelection)) return toast("Selection could not be updated. No acceptance was sent.", true);
+async function submitAcceptance(decisionType, { targetDecisionId = null, undo = false } = {}) {
+  // "undo" marks a keep_original or rollback that the user asked for as an undo
+  // of their last accepted change; it only changes the wording of the dialog.
+  if (pendingSelection && !(await pendingSelection)) { toast("Selection could not be updated. No acceptance was sent.", true); return false; }
   const acceptRepair = decisionType === "accept_repair";
+  const rollback = decisionType === "rollback_to_eligible_plan";
+  if (rollback && !/^decision_[0-9a-f]{32}$/.test(String(targetDecisionId))) return false;
   if (acceptRepair && !previewCanBeAccepted()) {
     toast("Wait for the eligible preview to finish rendering before accepting it.", true);
     return;
@@ -5789,8 +5868,10 @@ async function submitAcceptance(decisionType) {
   const childContentHash = state.session.proposal?.child_plan_content_hash;
   $("#acceptance-message").textContent = acceptRepair
     ? "Accept this independently evaluated repair as the durable trip plan?"
+    : rollback ? "Undo your last accepted change and go back to the trip you had before it?"
+    : undo ? "Undo your last accepted change and go back to the original trip?"
     : "Keep the immutable original plan as the durable trip plan?";
-  $("#acceptance-confirm").textContent = acceptRepair ? "Accept repair" : "Keep original";
+  $("#acceptance-confirm").textContent = acceptRepair ? "Accept repair" : undo || rollback ? "Undo change" : "Keep original";
   dialog.returnValue = "cancel";
   dialog.dataset.submitting = "true";
   try {
@@ -5807,9 +5888,11 @@ async function submitAcceptance(decisionType) {
       toast("The trip or preview changed while confirmation was open. Review it and confirm again.", true);
       return;
     }
-    const confirmation = acceptRepair ? "accept_evaluated_repair" : "keep_original_plan";
-    const endpoint = acceptRepair ? "accept" : "keep-original";
-    const payload = await api(`/api/sessions/${encodeURIComponent(sessionId)}/${endpoint}`, {
+    const confirmation = acceptRepair ? "accept_evaluated_repair" : rollback ? "rollback_to_prior_decision" : "keep_original_plan";
+    const endpoint = acceptRepair ? "accept" : rollback ? "rollback" : "keep-original";
+    const path = rollback
+      ? `acceptance-decisions/${encodeURIComponent(targetDecisionId)}/rollback` : endpoint;
+    const payload = await api(`/api/sessions/${encodeURIComponent(sessionId)}/${path}`, {
       method: "POST",
       body: {
         expected_revision: revision,
@@ -5831,12 +5914,73 @@ async function submitAcceptance(decisionType) {
     renderAll();
     toast(acceptRepair
       ? "Evaluated repair accepted. The immutable plan pointer and decision ledger were updated."
+      : undo || rollback ? "Your last accepted change was undone. The decision was recorded."
       : "Original plan kept. The durable decision was recorded.");
+    return true;
   } catch (error) {
     if (!(error.status === 409 && error.code === "stale_session_revision" && await refreshStaleWorkspace(error))) toast(error.message, true);
+    return false;
   } finally {
     delete dialog.dataset.submitting;
   }
+}
+
+// The plan in force before the current accepted decision. Undoing goes back to
+// it: the original plan through keep_original, a later plan through a rollback
+// to the decision that selected it. Returns null when there is nothing to undo.
+function undoAcceptanceTarget(history) {
+  const pointer = history?.pointer;
+  const decisions = Array.isArray(history?.decisions) ? history.decisions : [];
+  if (!pointer?.decision_id || pointer.accepted_plan_id === pointer.original_plan_id) return null;
+  const current = decisions.find((decision) => decision.decision_id === pointer.decision_id);
+  if (!current?.previous_plan_id) return null;
+  if (current.previous_plan_id === pointer.original_plan_id) return { decisionType: "keep_original", targetDecisionId: null };
+  const target = decisions.filter((decision) => decision.decision_id !== current.decision_id
+    && decision.selected_plan_id === current.previous_plan_id).at(-1);
+  return target ? { decisionType: "rollback_to_eligible_plan", targetDecisionId: target.decision_id } : null;
+}
+
+// True while the accepted trip came from a decision and is not the original
+// plan. (The workspace pointer does not carry original_plan_id; the map does.)
+function acceptedChangeCanBeUndone() {
+  const pointer = state.workspace.accepted_plan_pointer;
+  const original = state.workspace.geography?.plans?.find((plan) => plan.role === "original");
+  return Boolean(pointer?.decision_id && original?.plan_id && pointer.accepted_plan_id !== original.plan_id);
+}
+
+// Returns "done", "cancelled" or "nothing".
+async function undoLastAcceptedChange() {
+  if (!acceptedChangeCanBeUndone()) return "nothing";
+  let history;
+  try {
+    history = await api(`/api/sessions/${encodeURIComponent(state.session.session_id)}/acceptance-decisions`);
+  } catch (error) {
+    toast(error.message, true);
+    return "cancelled";
+  }
+  const target = undoAcceptanceTarget(history);
+  if (!target) return "nothing";
+  const done = await submitAcceptance(target.decisionType, { targetDecisionId: target.targetDecisionId, undo: true });
+  return done ? "done" : "cancelled";
+}
+
+// Chat "undo that": first the change that is not accepted yet, then the last
+// accepted change (which asks the user to confirm). Returns the reply to show.
+async function undoLastChangeFromChat() {
+  const draft = Array.isArray(state.session.draft) ? state.session.draft : [];
+  if (draft.length) {
+    const before = draft.length;
+    if (draft.every((operation) => operation?.source === "copilot")) await clearCopilotDraft();
+    else await undoDraft();
+    const after = Array.isArray(state.session.draft) ? state.session.draft.length : before;
+    const removed = before - after;
+    if (removed <= 0) return "Nothing was undone. The change you have not accepted yet is still staged. Use Undo on the trip page.";
+    return `Undone. I removed ${removed === 1 ? "the change" : `${removed} changes`} you had not accepted yet. Your accepted trip is unchanged.`;
+  }
+  const result = await undoLastAcceptedChange();
+  if (result === "done") return "Undone. Your trip is back to how it was before your last accepted change.";
+  if (result === "nothing") return "There is nothing to undo. No change is staged, and your trip is the original plan.";
+  return "Nothing was undone. Your accepted trip stays as it is.";
 }
 function renderRepair() {
   const issue = state.workspace.issue;
@@ -5850,6 +5994,10 @@ function renderRepair() {
     && acceptedBaseline?.content_hash === state.workspace.accepted_plan_pointer.accepted_plan_content_hash
     && planPresentationEvidence(acceptedBaseline).certificateId;
   const acceptedChild = !proposal && hasAcceptedRepair && activeRenderPlan()?.plan_id === acceptedBaseline.plan_id;
+  // The issue is resolved once none of its target stops is in the accepted trip.
+  const acceptedStopNames = new Set((acceptedBaseline?.stops?.features || []).map((feature) => feature.properties?.name));
+  const issueResolved = Boolean(hasAcceptedRepair) && Array.isArray(issue?.targets) && issue.targets.length > 0
+    && issue.targets.every((name) => typeof name === "string" && !acceptedStopNames.has(name));
   const displayed = activeRenderPlan();
   const hasRenderedRepair = hasAcceptedRepair || (eligible && displayed?.plan_id === proposal.child_plan_id
     && displayed?.content_hash === proposal.child_plan_content_hash);
@@ -5865,22 +6013,24 @@ function renderRepair() {
     : repair ? `
       <p>${escapeHtml(repair.result)}</p>
       <ul class="change-list">
-        <li>${repair.changed.affected_day_count} affected day</li>
-        <li>${repair.permissions.booked_change_count} booked changes</li>
-        <li>${repair.permissions.locked_change_count} locked changes</li>
-        <li>Contextual risk delta: ${formatMetric(repair.tradeoffs.weather_risk_delta)}</li>
+        <li>${repair.changed.affected_day_count} day${repair.changed.affected_day_count === 1 ? "" : "s"} changed</li>
+        ${repair.permissions.booked_change_count || repair.permissions.locked_change_count
+          ? `<li>${repair.permissions.booked_change_count} booked and ${repair.permissions.locked_change_count} locked stop${repair.permissions.booked_change_count + repair.permissions.locked_change_count === 1 ? "" : "s"} changed</li>`
+          : "<li>No booked or locked stop changed</li>"}
+        <li>Weather risk change: ${formatMetric(repair.tradeoffs.weather_risk_delta)}</li>
       </ul>` : `<p>The evaluated draft produced no eligible child. Reason: ${escapeHtml(proposal?.reason || "Unavailable")}</p>`;
   $("#repair-panel").innerHTML = `
     <span class="eyebrow">Trip changes</span>
     <h2 id="repair-heading">Review the change</h2>
     <span class="status-pill ${eligible || registered ? "success" : "warning"}">${escapeHtml(statusLabel)}</span>
     <article class="issue-card">
-      <h3>${hasRenderedRepair ? "Original repair context" : "Issue detected"}</h3>
-      <p>${escapeHtml(issue.summary)}</p>
+      <h3>${issueResolved ? "Original issue · resolved" : hasRenderedRepair ? "Original repair context" : "Issue detected"}</h3>
+      ${issueResolved ? `<p>Resolved in your accepted trip: ${escapeHtml(issue.targets.join(", "))} ${issue.targets.length === 1 ? "is" : "are"} no longer on it.</p><p class="truth-note">Original issue: ${escapeHtml(issue.summary)}</p>` : `<p>${escapeHtml(issue.summary)}</p>`}
     </article>
     <article class="repair-card">
       <h3>${repairTitle}</h3>
       ${proposal?.message && !eligible ? `<p class="truth-note">${escapeHtml(proposal.message)}</p>` : ""}
+      ${!eligible && currentUnsafeStopFixes().length ? `<button type="button" class="primary" data-unsafe-stop-fix>${escapeHtml(unsafeStopFixLabel(currentUnsafeStopFixes()))}</button>` : ""}
       ${eligible ? "<p>The proposed trip passed the road, weather and schedule checks. The map shows it now.</p>" : ""}
       ${repairBody}
       ${evaluatedEditEvidenceHtml(proposal)}
@@ -5890,6 +6040,8 @@ function renderRepair() {
       <button id="compare-repair">Compare alternatives</button>
       <button id="review-evidence">Review evidence</button>
       <button id="keep-original">Keep original</button>
+      ${!proposal && acceptedChangeCanBeUndone()
+        ? '<button id="undo-accepted">Undo last accepted change</button>' : ""}
     </div>
     <p class="truth-note">Accepting a change or keeping the original always asks you to confirm first, and you can roll a decision back later.</p>
     <details class="decision-detail"><summary>How decisions are saved</summary><p>Decisions append to the durable ledger and atomically update the accepted-plan pointer; immutable plan artifacts are never overwritten. Rollback remains a separate audited action.</p></details>`;
@@ -5897,6 +6049,7 @@ function renderRepair() {
   $("#review-evidence").addEventListener("click", () => navigate("/app/evidence"));
   $("#accept-repair").addEventListener("click", () => submitAcceptance("accept_repair"));
   $("#keep-original").addEventListener("click", () => submitAcceptance("keep_original"));
+  $("#undo-accepted")?.addEventListener("click", () => { void undoLastAcceptedChange(); });
 }
 
 // The draft-bar Accept follows the same readiness as the panel's Accept: it
@@ -6281,6 +6434,14 @@ function roleCapabilityNote(role) {
   return `<p class="typed-capability-note is-draft-only" data-role-capability-note>This structural role remains draft only; evaluated repair is unavailable (${escapeHtml(humanLabel(semantics.blocking_code))}).</p>`;
 }
 
+// The typed day form stages the evaluated cross-day move when the server keeps
+// set_stop_day draft-only, so the visible "Move to day" control is never a dead end.
+function dayEditType() {
+  return typedEditCapability("set_stop_day")?.enabled !== true && operationEnabled("move_day")
+    ? "move_day"
+    : "set_stop_day";
+}
+
 function typedCapabilityNote(type) {
   const capability = typedEditCapability(type);
   if (!capability) return '<p class="typed-capability-note is-blocked">Capability contract unavailable. Restart the local product.</p>';
@@ -6337,9 +6498,12 @@ function stopTypedEditorHtml(stop, properties) {
   const currentOrder = Number.isInteger(properties?.sequence_index)
     ? Math.max(0, properties.sequence_index - 1)
     : 0;
-  const currentDayStopCount = state.workspace.timeline.find(
-    (day) => day.day === currentDay,
-  )?.stops?.length || 0;
+  // Count the accepted plan's stops: the order form edits the accepted day, and
+  // the workspace timeline still describes the original trip after an accept.
+  const acceptedStops = acceptedPlan(activeGeography())?.stops?.features;
+  const currentDayStopCount = Array.isArray(acceptedStops)
+    ? acceptedStops.filter((feature) => Number(feature.properties?.day) === currentDay).length
+    : state.workspace.timeline.find((day) => day.day === currentDay)?.stops?.length || 0;
   const commitmentCapability = typedEditCapability("set_stop_commitment");
   const attributeCapability = typedEditCapability("set_attribute_constraint");
   return `<div class="typed-editor" data-editor-kind="stop">
@@ -6352,9 +6516,9 @@ function stopTypedEditorHtml(stop, properties) {
         <p class="field-help">This role records the stop's trip-specific user-declared use. It does not change the PlaceEntity identity or categories, infer semantic fit, create a recommendation, or affect the route and schedule for supported visit roles.</p>
         ${roleCapabilityNote(properties?.itinerary_role ?? "")}<button type="submit">Save role draft</button>
       </form>
-      <form class="typed-operation-form" data-typed-operation="set_stop_day" data-current-day="${currentDay}">
+      <form class="typed-operation-form" data-typed-operation="${dayEditType()}" data-current-day="${currentDay}">
         <label>Move to day<select name="day">${state.workspace.timeline.map((day) => `<option value="${day.day}" ${day.day === currentDay ? "selected" : ""}>Day ${day.day}</option>`).join("")}</select></label>
-        ${typedCapabilityNote("set_stop_day")}<button type="submit">Save day draft</button>
+        ${dayEditType() === "move_day" ? '<p class="typed-capability-note is-evaluated">Evaluated-preview capable: the repair moves this stop and re-checks the route.</p>' : typedCapabilityNote("set_stop_day")}<button type="submit">Save day draft</button>
       </form>
       <form class="typed-operation-form" data-typed-operation="set_stop_order">
         <input name="day" type="hidden" value="${currentDay}">
@@ -6526,7 +6690,7 @@ function typedOperationParameters(form, type) {
     const role = form.elements.role.value;
     return TYPED_EDIT_VOCABULARIES.stop_roles.includes(role) ? { role } : null;
   }
-  if (type === "set_stop_day") return { day: Number(form.elements.day.value) };
+  if (type === "set_stop_day" || type === "move_day") return { day: Number(form.elements.day.value) };
   if (type === "set_stop_order") return {
     day: Number(form.elements.day.value),
     sequence_index: Number(form.elements.sequence_position.value) - 1,
@@ -6579,7 +6743,7 @@ async function submitTypedOperation(event) {
   event.preventDefault();
   const form = event.currentTarget;
   const type = form.dataset.typedOperation;
-  const capability = typedEditCapability(type);
+  const capability = type === "move_day" ? { enabled: operationEnabled("move_day") } : typedEditCapability(type);
   if (!capability?.enabled) {
     toast(`This edit is unavailable: ${humanLabel(capability?.blocking_code)}.`, true);
     return;
@@ -6598,7 +6762,7 @@ async function submitTypedOperation(event) {
     toast("Review the typed values. No draft was added.", true);
     return;
   }
-  if (type === "set_stop_day" && parameters.day === Number(form.dataset.currentDay)) {
+  if ((type === "set_stop_day" || type === "move_day") && parameters.day === Number(form.dataset.currentDay)) {
     toast("Choose a different day. No draft was added.", true);
     return;
   }
@@ -6627,7 +6791,8 @@ function bindTypedEditSurface() {
     const type = form.dataset.typedOperation;
     const submit = form.querySelector('button[type="submit"]');
     if (!submit) return;
-    const intrinsicDisabled = submit.disabled || !typedEditCapability(type)?.enabled;
+    const intrinsicDisabled = submit.disabled
+      || !(type === "move_day" ? operationEnabled("move_day") : typedEditCapability(type)?.enabled);
     const originalTitle = submit.title;
     const updateCombination = () => {
       const parameters = type === "set_stop_duration" ? { duration: { mode: form.elements.duration_mode?.value } } : {};

@@ -53,6 +53,9 @@ def coherent_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     source.write_text("version = 1\n", encoding="utf-8")
     fingerprint = runtime_module.product_build_id
     monkeypatch.setattr(runtime_module, "product_build_id", lambda _: fingerprint(tmp_path / "source"))
+    # The per-request check reads stats first; bind it to the same isolated tree (by content, so
+    # two writes within one timestamp tick still count as a change).
+    monkeypatch.setattr(runtime_module, "_build_stat_signature", lambda _: fingerprint(tmp_path / "source"))
 
     def new_app():
         return create_product_app(
@@ -178,3 +181,37 @@ def test_build_change_during_dispatch_does_not_hide_a_completed_mutation(coheren
     assert completed.status_code == 200
     assert completed.json()["session"]["session_id"]
     assert client.get("/api/health").status_code == 503
+
+
+def test_build_check_rehashes_only_when_a_file_stat_changes(tmp_path, monkeypatch):
+    """The per-request check reads file stats; it hashes bytes again only after a stat change.
+
+    An edit that keeps the size still changes the modification time, so it is still detected.
+    """
+    import os
+
+    from itinerary_system.product_app import runtime as runtime_module
+
+    root = tmp_path / "repo"
+    source = root / "src" / "itinerary_system" / "product_app" / "static" / "js" / "app.js"
+    source.parent.mkdir(parents=True)
+    source.write_text("const a = 1;\n", encoding="utf-8")
+    calls = []
+    original = runtime_module.product_build_id
+    monkeypatch.setattr(runtime_module, "product_build_id", lambda repo: calls.append(repo) or original(repo))
+    config = type("Config", (), {"repository_root": root, "state_root": tmp_path / "state"})()
+    runtime = runtime_module.ProductRuntime(config)
+    assert len(calls) == 1
+    for _ in range(3):
+        runtime.require_current_build()
+    assert len(calls) == 1, "unchanged files are not read again"
+    before = source.stat().st_mtime_ns
+    source.write_text("const b = 2;\n", encoding="utf-8")  # Same size, new bytes.
+    os.utime(source, ns=(before + 1_000_000_000, before + 1_000_000_000))
+    try:
+        runtime.require_current_build()
+    except Exception as error:
+        assert getattr(error, "detail", None) == "product_server_build_changed"
+    else:
+        raise AssertionError("a same-size edit was not detected")
+    assert len(calls) == 2

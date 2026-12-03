@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from contextvars import ContextVar
 from dataclasses import replace
 from typing import Protocol
 
@@ -813,13 +814,51 @@ def request_semantic_guard(
     )
 
 
+# (clause number, the traveler's short answer, the asking turn) while a combined
+# request is re-read to apply the answer to the one clause that asked.
+_COMPOUND_RESUME: ContextVar[tuple[int, str, str] | None] = ContextVar("_COMPOUND_RESUME", default=None)
+_COMPOUND_QUESTION = re.compile(r"^Change (\d+): .*No part of the combined request was staged or changed\.", re.S)
+
+
+def resume_compound_clarification(
+    context: CopilotContextV1, history: tuple[CopilotTurnV1, ...], message: str
+) -> CopilotInterpretationV1 | None:
+    """A short answer to one clause's question resumes the whole combined request.
+
+    "Move Stearns Wharf to day 7 and swap Bixby" asks which replacement; "you
+    choose" must then stage the move and the replacement together, not the
+    replacement alone. Only a slot answer (no edit verb of its own) resumes.
+    """
+    if not isinstance(context, CopilotContextV2) or not history:
+        return None
+    last = history[-1]
+    asked = _COMPOUND_QUESTION.match(last.assistant_message or "")
+    if asked is None or last.interpretation is None or last.interpretation.state != "clarification_required":
+        return None
+    from .copilot_memory import is_slot_answer
+
+    if not is_slot_answer(context, message):
+        return None
+    token = _COMPOUND_RESUME.set((int(asked[1]), message, last.turn_id))
+    try:
+        resumed = request_semantic_guard(context, last.user_message)
+    finally:
+        _COMPOUND_RESUME.reset(token)
+    if resumed is None or resumed.state != "proposal_ready" or len(resumed.intents) < 2:
+        return None
+    return resumed
+
+
 def _compound_proposal(context: CopilotContextV2, clauses: tuple[str, ...]) -> CopilotInterpretationV1 | None:
     """Compose only complete, individually resolved clauses; never guess a subset."""
-    from .copilot_memory import guard_contextual_output, interpret_context_request
+    from .copilot_memory import answer_clause, guard_contextual_output, interpret_context_request
 
+    resume = _COMPOUND_RESUME.get()
     parts = []
     for index, clause in enumerate(clauses, start=1):
         part = request_semantic_guard(context, clause) or interpret_context_request(context, clause)
+        if part is not None and part.state != "proposal_ready" and resume is not None and resume[0] == index:
+            part = answer_clause(context, clause, resume[1], resume[2]) or part
         if part is None:
             return None
         if part.state != "proposal_ready":
@@ -969,7 +1008,7 @@ class DeterministicCopilotAdapter:
                 context,
                 "Tell me which day, stop, or trade-off to review.",
             )
-        guarded = request_semantic_guard(context, message)
+        guarded = resume_compound_clarification(context, history, message) or request_semantic_guard(context, message)
         if guarded is not None:
             return self._validated(context, guarded)
         from .copilot_memory import interpret_context_request

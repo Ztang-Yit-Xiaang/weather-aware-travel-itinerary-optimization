@@ -101,13 +101,89 @@ def _over_time_limit_message(findings: Any) -> str | None:
     )
 
 
-def _ineligible_message(certificate: dict[str, Any], parent_plan: dict[str, Any]) -> str:
+def _parent_stops_by_id(parent_plan: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Plan stop records carry their id as stop_id or poi_id."""
+
+    return {
+        str(stop.get("stop_id") or stop.get("poi_id")): stop
+        for stop in parent_plan.get("selected_stops") or ()
+        if isinstance(stop, dict) and (stop.get("stop_id") or stop.get("poi_id"))
+    }
+
+
+def _unsafe_stop_fixes(
+    certificate: dict[str, Any],
+    parent_plan: dict[str, Any],
+    candidates: dict[str, Any],
+    operations: Any,
+) -> list[dict[str, Any]]:
+    """Offer one registered replacement for each stop that failed the weather check.
+
+    The offer names the same first registered candidate that "you choose" picks
+    in chat. Stops the draft already edits, and candidates it already uses, are
+    left out, so applying every offer never conflicts with the draft.
+    """
+
+    stops = _parent_stops_by_id(parent_plan)
+    day_by_stop = {
+        stop_id: stop["day"]
+        for stop_id, stop in stops.items()
+        if isinstance(stop.get("day"), int) and not isinstance(stop.get("day"), bool)
+    }
+    touched = {str(row.get("target")) for row in operations or () if isinstance(row, dict)}
+    used = {
+        str(value)
+        for row in operations or ()
+        if isinstance(row, dict)
+        for value in (row.get("target"), (row.get("parameters") or {}).get("candidate_id"))
+        if value
+    }
+    fixes: list[dict[str, Any]] = []
+    for failure in certificate.get("failures") or ():
+        if not isinstance(failure, dict) or failure.get("code") != "weather_infeasible":
+            continue
+        for ref in failure.get("evidence_refs") or ():
+            stop_id = str(ref)
+            if stop_id not in stops or stop_id not in day_by_stop or stop_id in touched:
+                continue
+            if any(fix["stop_id"] == stop_id for fix in fixes):
+                continue
+            candidate = next(
+                (
+                    item
+                    for item in sorted(candidates.values(), key=lambda value: value.candidate_id)
+                    if item.replaced_stop_id == stop_id
+                    and item.candidate_id not in stops
+                    and item.candidate_id not in used
+                    and all(fix["candidate_id"] != item.candidate_id for fix in fixes)
+                ),
+                None,
+            )
+            if candidate is None:
+                continue
+            stop = stops[stop_id]
+            fixes.append(
+                {
+                    "stop_id": stop_id,
+                    "stop_name": str(stop.get("attraction_name") or stop.get("name") or stop_id),
+                    "day": day_by_stop[stop_id],
+                    "candidate_id": candidate.candidate_id,
+                    "candidate_name": str(candidate.label or candidate.candidate_id),
+                }
+            )
+    return fixes
+
+
+def _ineligible_message(
+    certificate: dict[str, Any],
+    parent_plan: dict[str, Any],
+    fixes: list[dict[str, Any]] | None = None,
+) -> str:
     """Say which check failed, so the user knows what to change next."""
 
     names = {
-        str(stop.get("stop_id")): str(stop.get("attraction_name") or stop.get("name") or stop.get("stop_id"))
-        for stop in parent_plan.get("selected_stops") or ()
-        if isinstance(stop, dict) and stop.get("stop_id")
+        stop_id: str(stop.get("attraction_name") or stop.get("name") or stop_id)
+        for stop_id, stop in _parent_stops_by_id(parent_plan).items()
     }
     reasons = []
     for failure in (certificate.get("failures") or ())[:3]:
@@ -122,7 +198,11 @@ def _ineligible_message(certificate: dict[str, Any], parent_plan: dict[str, Any]
     if not reasons:
         return base
     hint = (
-        " Replace that stop as well (for example, ask to replace it with a registered alternative), then preview again."
+        " Your change is kept in the draft. Choose "
+        + " or ".join(f'"Also replace {fix["stop_name"]} with {fix["candidate_name"]}"' for fix in fixes)
+        + " to preview both changes together."
+        if fixes
+        else " Replace that stop as well (for example, ask to replace it with a registered alternative), then preview again."
         if any(f.get("code") == "weather_infeasible" for f in certificate.get("failures") or () if isinstance(f, dict))
         else ""
     )
@@ -153,6 +233,16 @@ class _StoredSnapPreview:
     target_waypoint_id: str | None
     expires_at: datetime
     consumed: bool = False
+
+
+def _weekly_spend_budget(runtime_config: ProductRuntimeConfig) -> Any:
+    """The shared weekly cap on paid model spend, or None when the configuration sets no cap."""
+    limit = getattr(runtime_config, "openai_weekly_budget_usd", None)
+    if limit is None:
+        return None
+    from .provider_spend import WeeklySpendBudget
+
+    return WeeklySpendBudget(runtime_config.state_root / "provider_budget" / "openai-spend.json", limit_usd=limit)
 
 
 class ProductService:
@@ -1402,6 +1492,7 @@ class ProductService:
                 timeout_seconds=runtime_config.openai_timeout_seconds,
                 history_messages=runtime_config.openai_history_messages,
                 history_characters=runtime_config.openai_history_characters,
+                spend_budget=_weekly_spend_budget(runtime_config),
             )
         except Exception:  # noqa: BLE001 - construction details remain server-only
             self.copilot_unavailable_code = "openai_transport_unavailable"
@@ -1577,6 +1668,7 @@ class ProductService:
             "openai_timeout",
             "openai_rate_limited",
             "openai_quota_exhausted",
+            "copilot_weekly_budget_reached",
             "openai_provider_unavailable",
             "openai_invalid_structured_output",
             "copilot_interpretation_invalid",
@@ -1590,6 +1682,7 @@ class ProductService:
             "openai_timeout": 504,
             "openai_rate_limited": 429,
             "openai_quota_exhausted": 429,
+            "copilot_weekly_budget_reached": 429,
             "openai_invalid_structured_output": 502,
             "copilot_interpretation_invalid": 422,
         }.get(code, 503)
@@ -1604,6 +1697,7 @@ class ProductService:
             "openai_timeout": "OpenAI Copilot did not respond before the local timeout.",
             "openai_rate_limited": "OpenAI Copilot is temporarily rate limited. Try again later.",
             "openai_quota_exhausted": "OpenAI API quota or credits are unavailable for this project.",
+            "copilot_weekly_budget_reached": "This week's Copilot budget is used up. Try again later; nothing was changed.",
             "openai_invalid_structured_output": "OpenAI returned a response that could not be safely interpreted.",
             "copilot_interpretation_invalid": "The Copilot result referenced unsupported itinerary data.",
         }.get(code, "Copilot is temporarily unavailable. No itinerary state was changed.")
@@ -2617,6 +2711,11 @@ class ProductService:
                 for collection_name in ("stops", "route_path", "validated_legs", "gaps"):
                     for feature in geography_plan[collection_name]["features"]:
                         feature["properties"]["role"] = "draft_preview"
+        unsafe_stop_fixes = (
+            _unsafe_stop_fixes(certificate, compiler.parent_plan, compiler._candidates, compiled.operations)
+            if compiled.state == "ineligible"
+            else []
+        )
         proposal = {
             "schema_version": "draft-preview-v1",
             "state": compiled.state,
@@ -2639,7 +2738,7 @@ class ProductService:
             "message": (
                 "The typed draft produced an immutable in-memory child that passed independent evaluation."
                 if eligible
-                else _ineligible_message(certificate, compiler.parent_plan)
+                else _ineligible_message(certificate, compiler.parent_plan, unsafe_stop_fixes)
                 if compiled.state == "ineligible"
                 else "Preview blocked: required road evidence is unavailable. No child was evaluated; the accepted itinerary remains active."
                 if compiled.state == "blocked"
@@ -2710,6 +2809,8 @@ class ProductService:
         proposal["ranking_eligible"] = False
         proposal["acceptance_eligible"] = decision_eligible
         proposal["acceptance_blocking_code"] = None if decision_eligible else "proposal_not_eligible"
+        if unsafe_stop_fixes:
+            proposal["unsafe_stop_fixes"] = unsafe_stop_fixes
         if (
             compiled.schedule_impact is not None
             and compiled.schedule_impact.get("schema_version") == "evaluated-role-impact-v1"

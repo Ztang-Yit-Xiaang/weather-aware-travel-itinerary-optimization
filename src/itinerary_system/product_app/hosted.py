@@ -14,6 +14,7 @@ import urllib.parse
 import urllib.request
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -74,6 +75,10 @@ class HostedSettings:
     copilot_adapter: str = "deterministic"
     openai_api_key: str | None = field(default=None, repr=False)
     openai_model: str = "gpt-5.6-terra"
+    # A public trial skips the owner sign-in so anyone with the link can use the app.
+    public_trial: bool = False
+    # Paid model spend over any 7 days, shared by the owner and every visitor.
+    openai_weekly_budget_usd: Decimal = Decimal("50")
 
     @classmethod
     def from_environment(cls) -> HostedSettings:
@@ -97,6 +102,12 @@ class HostedSettings:
             raise ProductConfigError("invalid_copilot_adapter")
         if adapter == "openai" and os.environ.get("HOSTED_ENABLE_PAID_OPENAI") != "true":
             raise ProductConfigError("paid_openai_not_enabled")
+        try:
+            weekly_budget = Decimal(os.environ.get("HOSTED_OPENAI_WEEKLY_BUDGET_USD", "50").strip())
+        except ArithmeticError:
+            raise ProductConfigError("hosted_openai_weekly_budget_invalid") from None
+        if not weekly_budget.is_finite() or not Decimal(0) < weekly_budget <= Decimal(1000):
+            raise ProductConfigError("hosted_openai_weekly_budget_invalid")
         return cls(
             api_origin=api,
             frontend_origin=frontend,
@@ -108,6 +119,8 @@ class HostedSettings:
             copilot_adapter=adapter,
             openai_api_key=required("OPENAI_API_KEY") if adapter == "openai" else None,
             openai_model=os.environ.get("OPENAI_COPILOT_MODEL", "gpt-5.6-terra"),
+            public_trial=os.environ.get("HOSTED_PUBLIC_TRIAL") == "true",
+            openai_weekly_budget_usd=weekly_budget,
         )
 
 
@@ -226,7 +239,9 @@ class HostedBoundary:
             await JSONResponse({"detail": "origin_not_allowed"}, 403)(scope, receive, send)
             return
         try:
-            authorized = await asyncio.to_thread(self.auth.verify, headers.get(b"authorization", ""))
+            authorized = self.settings.public_trial or await asyncio.to_thread(
+                self.auth.verify, headers.get(b"authorization", "")
+            )
         except Exception:
             await JSONResponse({"detail": "hosted_auth_unavailable"}, 503)(scope, receive, send)
             return
@@ -280,6 +295,8 @@ def create_hosted_app(
         "supabase_publishable_key": public_supabase_key(settings.supabase_publishable_key),
         "static_frontend": True,
     }
+    if settings.public_trial:
+        public_settings["public_trial"] = True
     if store is None:
         from .postgres_state import PostgresStateStore
 
@@ -299,6 +316,7 @@ def create_hosted_app(
         copilot_adapter=settings.copilot_adapter,
         openai_api_key=settings.openai_api_key,
         openai_model=settings.openai_model,
+        openai_weekly_budget_usd=settings.openai_weekly_budget_usd,
     )
     runtime = HostedProductRuntime(config, router)
     from .api import create_product_app

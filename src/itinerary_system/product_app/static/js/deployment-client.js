@@ -18,9 +18,10 @@ function loopback(url) {
 
 function deploymentConfig(config, page) {
   const invalid = () => { throw new TypeError("This workspace's sign-in configuration is invalid."); };
-  const fields = ["api_origin", "supabase_url", "supabase_publishable_key", "static_frontend"];
+  const fields = ["api_origin", "supabase_url", "supabase_publishable_key", "static_frontend", "public_trial"];
   if (!config || typeof config !== "object" || Array.isArray(config)
-      || Object.keys(config).some(key => !fields.includes(key)) || config.static_frontend !== true) invalid();
+      || Object.keys(config).some(key => !fields.includes(key)) || config.static_frontend !== true
+      || ("public_trial" in config && config.public_trial !== true)) invalid();
   if (page.protocol !== "https:" && !(page.protocol === "http:" && loopback(page))) invalid();
   const origin = (value, auth = false) => {
     let url;
@@ -37,7 +38,7 @@ function deploymentConfig(config, page) {
   const key = config.supabase_publishable_key;
   if (typeof key !== "string" || /sb_secret|service_role/i.test(key)
       || (!/^sb_publishable_[\w-]+$/.test(key) && claims(key)?.role !== "anon")) invalid();
-  return {apiOrigin, authOrigin, key};
+  return {apiOrigin, authOrigin, key, publicTrial: config.public_trial === true};
 }
 
 /** Dependencies are injected so hosted behavior can be tested without a browser or network. */
@@ -53,7 +54,7 @@ export function createDeploymentClient({config = null, location, fetch, storage,
   }
 
   const page = new URL(location.href);
-  const {apiOrigin, authOrigin, key} = deploymentConfig(config, page);
+  const {apiOrigin, authOrigin, key, publicTrial} = deploymentConfig(config, page);
   const storageKey = `product:hosted-auth:v1:${JSON.stringify([page.origin, page.pathname, apiOrigin, authOrigin, key])}`;
   let session = null;
   let authEpoch = 0;
@@ -196,6 +197,8 @@ export function createDeploymentClient({config = null, location, fetch, storage,
   }
 
   async function ensureHostedLogin() {
+    // A public trial has no sign-in: anyone with the link uses the app.
+    if (publicTrial) return;
     if (session) {
       const epoch = authEpoch;
       try {
@@ -223,6 +226,11 @@ export function createDeploymentClient({config = null, location, fetch, storage,
       throw new TypeError("This request address is not allowed.");
     }
     if (!api) return fetch(input, options);
+    if (publicTrial) {
+      const target = `${apiOrigin}${url.pathname}${url.search}`;
+      const request = typeof Request !== "undefined" && input instanceof Request ? new Request(target, input) : target;
+      return fetch(request, {...options, credentials: "omit", redirect: "error", mode: "cors"});
+    }
     const epoch = authEpoch;
     let token;
     try {

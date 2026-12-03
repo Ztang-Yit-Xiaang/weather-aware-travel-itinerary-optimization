@@ -699,13 +699,18 @@ class FrozenDraftCompiler:
         if groups["set_stop_order"]:
             # A selection solver may already produce the requested order. It is
             # not an error unless the original draft itself had no effect.
-            # Ascending positions: placing a stop never displaces one already placed before it.
-            for row in sorted(groups["set_stop_order"], key=lambda row: row["parameters"]["sequence_index"]):
-                day = next(day for day in current["ordered_days"] if day["day"] == row["parameters"]["day"])
-                if row["target"] not in day["stop_ids"]:
+            # Rows are final positions, placed together as in a standalone reorder. Placing them
+            # one at a time can push an earlier row out of its position and refuse a valid order.
+            order_rows = tuple(groups["set_stop_order"])
+            for row in order_rows:
+                day = next((day for day in current["ordered_days"] if day["day"] == row["parameters"]["day"]), None)
+                if day is None or row["target"] not in day["stop_ids"]:
                     raise WorkspaceError("draft_conflicting_stop_order", 409)
-                if day["stop_ids"].index(row["target"]) != row["parameters"]["sequence_index"]:
-                    current = self.for_parent(current)._compile_stop_order((row,)).child_plan
+            try:
+                current = self.for_parent(current)._compile_stop_order(order_rows).child_plan
+            except WorkspaceError as error:
+                if error.code != "draft_no_effect":
+                    raise
             by_day = {day["day"]: day["stop_ids"] for day in current["ordered_days"]}
             if any(
                 by_day[row["parameters"]["day"]].index(row["target"]) != row["parameters"]["sequence_index"]

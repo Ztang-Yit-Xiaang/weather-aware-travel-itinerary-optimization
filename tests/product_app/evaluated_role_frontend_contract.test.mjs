@@ -55,11 +55,13 @@ const proposalKeys = [
   "certificate_role_evidence", "role_proposal_integrity", "decision_eligible", "ranking_eligible",
   "acceptance_eligible", "acceptance_blocking_code",
 ];
+// A refused preview may also offer one replacement per weather-unsafe stop.
+const keysFor = (value, keys) => [...keys, ...(value?.state === "ineligible" && Object.hasOwn(value, "unsafe_stop_fixes") ? ["unsafe_stop_fixes"] : [])];
 
 const row = actual.eligible;
 const proposal = row.preview.proposal;
-assert.ok(normalizers.exactKeys(proposal, proposalKeys));
-assert.ok(normalizers.exactKeys(row.preview.session.proposal, proposalKeys));
+assert.ok(normalizers.exactKeys(proposal, keysFor(proposal, proposalKeys)));
+assert.ok(normalizers.exactKeys(row.preview.session.proposal, keysFor(row.preview.session.proposal, proposalKeys)));
 assert.ok(await normalizers.normalizeRoleProposalIntegrity(
   proposal.role_proposal_integrity, proposal,
 ));

@@ -66,3 +66,30 @@ def test_the_adapter_stops_paid_calls_once_the_week_is_spent(tmp_path) -> None:
         asyncio.run(client.responses.parse(model="fake-model"))
     assert raised.value.code == "copilot_weekly_budget_reached" and raised.value.http_status == 429
     assert responses.calls == 1, "no call is sent once the cap is reached"
+
+
+def test_concurrent_calls_cannot_all_pass_the_same_check(tmp_path) -> None:
+    import asyncio
+
+    started = []
+
+    class SlowResponses:
+        async def parse(self, **kwargs):
+            started.append(kwargs)
+            await asyncio.sleep(0.05)
+            return SimpleNamespace(output=[], output_parsed=None, usage=_usage(0, 10_000))  # USD 0.045
+
+    budget = WeeklySpendBudget(tmp_path / "spend.json", limit_usd=Decimal("0.25"))
+    adapter = OpenAICopilotAdapter(
+        model="fake-model", api_key="unused", client=SimpleNamespace(responses=SlowResponses()), spend_budget=budget
+    )
+    client = adapter._require_client()
+
+    async def burst():
+        return await asyncio.gather(*(client.responses.parse(model="m") for _ in range(10)), return_exceptions=True)
+
+    results = asyncio.run(burst())
+    refused = [r for r in results if isinstance(r, OpenAICopilotError)]
+    # Each in-flight call holds USD 0.10, so at most three start against a USD 0.25 cap.
+    assert len(started) <= 3 and len(refused) == 10 - len(started)
+    assert budget.spent_usd() <= Decimal("0.25")

@@ -264,12 +264,14 @@ class ConversationRepository:
         except (OSError, UnicodeError, json.JSONDecodeError, TypeError, ValueError):
             raise ConversationError("conversation_delete_failed") from None
 
-    def delete_all(self) -> int:
+    def delete_all(self, trip_id: str | None = None) -> int:
+        """Delete every conversation, or only those of one trip (a public-trial visitor's own)."""
         try:
             with self._files.locked():
                 paths = self._conversation_paths_locked()
-                for path in paths:
-                    self._load(path, expected_id=path.stem)
+                loaded = [self._load(path, expected_id=path.stem) for path in paths]
+                if trip_id is not None:
+                    paths = [path for path, row in zip(paths, loaded, strict=True) if row.trip_id == trip_id]
                 for path in paths:
                     self._files.delete(path, fsync=False)
                     self._files.delete(self._dispatch_path(path.stem), fsync=False)

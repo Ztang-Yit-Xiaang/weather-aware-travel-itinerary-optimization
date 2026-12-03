@@ -2,8 +2,9 @@
 
 The hosted service persists the state root in PostgreSQL, so the ledger survives
 restarts. Each model call is checked before it is sent and charged afterwards from
-the token usage the provider reports. A call that is already in flight when the cap
-is reached still completes, so spend can pass the cap by at most one call.
+the token usage the provider reports. Each call reserves a conservative amount
+while it is in flight, so concurrent calls cannot all pass the same check; the
+reservation is released once the actual cost is recorded.
 """
 
 from __future__ import annotations
@@ -24,6 +25,8 @@ WEEK_SECONDS = 7 * 24 * 3600
 INPUT_USD_PER_MILLION = Decimal("0.75")
 CACHED_INPUT_USD_PER_MILLION = Decimal("0.075")
 OUTPUT_USD_PER_MILLION = Decimal("4.50")
+# Held per in-flight call: well above one Copilot call (the recorded live call cost USD 0.0066).
+RESERVATION_USD = Decimal("0.10")
 
 
 class SpendLimitReached(RuntimeError):
@@ -71,6 +74,7 @@ class WeeklySpendBudget:
         self.window_seconds = window_seconds
         self.clock = clock
         self._lock = threading.Lock()
+        self._reserved = Decimal(0)
 
     def _entries(self, now: float) -> list[list[Any]]:
         if not self.path.exists():
@@ -88,6 +92,19 @@ class WeeklySpendBudget:
     def ensure_available(self) -> None:
         if self.spent_usd() >= self.limit_usd:
             raise SpendLimitReached("weekly_spend_limit_reached")
+
+    def reserve(self) -> Decimal:
+        """Hold room for one call, or refuse when spent plus held amounts reach the cap."""
+        with self._lock:
+            spent = sum((Decimal(entry[1]) for entry in self._entries(self.clock())), Decimal(0))
+            if spent + self._reserved >= self.limit_usd:
+                raise SpendLimitReached("weekly_spend_limit_reached")
+            self._reserved += RESERVATION_USD
+            return RESERVATION_USD
+
+    def release(self, amount: Decimal) -> None:
+        with self._lock:
+            self._reserved = max(Decimal(0), self._reserved - amount)
 
     def record(self, usage: Any) -> Decimal:
         cost = usage_cost(usage)
@@ -112,11 +129,14 @@ class BudgetedClient:
 
     async def parse(self, **kwargs: Any) -> Any:
         try:
-            self._budget.ensure_available()
+            held = self._budget.reserve()
         except SpendLimitReached:
             raise self._on_limit() from None
-        response = await self._client.responses.parse(**kwargs)
-        usage = getattr(response, "usage", None)
-        if usage is not None:
-            self._budget.record(usage)
-        return response
+        try:
+            response = await self._client.responses.parse(**kwargs)
+            usage = getattr(response, "usage", None)
+            if usage is not None:
+                self._budget.record(usage)
+            return response
+        finally:
+            self._budget.release(held)

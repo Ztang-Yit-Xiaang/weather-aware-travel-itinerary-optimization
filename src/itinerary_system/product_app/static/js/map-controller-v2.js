@@ -1433,7 +1433,7 @@ export function createGeographicMapController({
         nextMap.addLayer({id:"v2-offshore-stops",type:"circle",source:"v2-offshore-stops",
           paint:{"circle-radius":8,"circle-color":"#ffffff","circle-stroke-color":"#7445b0","circle-stroke-width":3}});
         nextMap.addLayer({id:"v2-offshore-labels",type:"symbol",source:"v2-offshore-stops",
-          layout:{"text-field":"Scorpion Anchorage · Channel Islands","text-font":["Noto Sans Regular"],"text-size":12,"text-anchor":"top","text-offset":[0,1],"text-max-width":18},
+          layout:{"text-field":["coalesce",["get","name"],"Island stop"],"text-font":["Noto Sans Regular"],"text-size":12,"text-anchor":"top","text-offset":[0,1],"text-max-width":18},
           paint:{"text-color":"#553078","text-halo-color":"#ffffff","text-halo-width":2}});
         addPoiCandidateLayers(nextMap, candidatePoints, selectedCandidateId);
         addInterestPointLayers(nextMap, currentInterest, selectedInterestId, onInterestSelect);

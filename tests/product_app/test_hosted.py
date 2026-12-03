@@ -853,3 +853,19 @@ def test_public_trial_allows_paid_calls_under_a_weekly_budget(monkeypatch):
     monkeypatch.delenv("HOSTED_OPENAI_WEEKLY_BUDGET_USD")
     monkeypatch.delenv("HOSTED_PUBLIC_TRIAL")
     assert hosted.HostedSettings.from_environment().public_trial is False
+
+
+def test_a_copilot_timeout_does_not_take_the_hosted_service_down(hosted_factory):
+    """A 504 outside preview (a non-streaming chat timeout) leaves no background writer."""
+
+    def configure(bundle):
+        @bundle.core.post("/api/hosted-test-copilot-timeout")
+        async def timeout():
+            raise HTTPException(status_code=504, detail="openai_timeout")
+
+    with hosted_factory(configure=configure) as bundle:
+        response = bundle.client.post("/api/hosted-test-copilot-timeout", headers=owner_headers(bundle))
+        assert response.status_code == 504
+        assert response.json() == {"detail": "openai_timeout"}
+        assert not bundle.store.poisoned
+        assert bundle.client.get("/api/runs", headers=owner_headers(bundle)).status_code == 200

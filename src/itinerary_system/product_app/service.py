@@ -1500,7 +1500,8 @@ class ProductService:
 
     def delete_all_conversations(self, session: ProductSession, expected_revision: int) -> int:
         self.workspace.expect_revision(session, expected_revision)
-        return self.conversations.delete_all()
+        # A trial visitor may clear only their own conversations, never other visitors'.
+        return self.conversations.delete_all(session.trip_id if self.isolate_session_trips else None)
 
     def _configured_copilot(
         self,

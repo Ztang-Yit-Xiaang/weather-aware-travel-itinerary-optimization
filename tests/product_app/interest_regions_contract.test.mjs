@@ -291,12 +291,14 @@ test("place source shows live, cached and offline freshness without pretending a
 test("interest layer UI is limited to the Map view, where its refresh can run",()=>{
   const app=readFileSync(new URL("../../src/itinerary_system/product_app/static/js/app.js",import.meta.url),"utf8");
   const body=app.slice(app.indexOf("function interestLayerVisible("),app.indexOf("function interestExplorerHtml("));
-  const state={route:"/app/itinerary",interestRegions:{enabled:true,status:"idle",error:null,selectedId:null}};
+  const state={route:"/app/itinerary",mapInteraction:{selectionKind:null},interestRegions:{enabled:true,status:"idle",error:null,selectedId:null}};
   const render=new Function("state","escapeHtml",body+";return interestMapSummaryHtml;")(state,s=>String(s));
   // The Itinerary view shares the map but never requests estimates; an enabled
   // layer there must not show a loading card that can never finish.
   assert.equal(render(null),"");
   state.route="/app/map";
+  assert.match(render(null),/Interest region not loaded/);
+  state.interestRegions.status="loading";
   assert.match(render(null),/Loading interest region/);
   const refresh=app.slice(app.indexOf("function scheduleInterestRefresh("),app.indexOf("const $ ="));
   assert.match(refresh,/state\.route !== "\/app\/map"/);

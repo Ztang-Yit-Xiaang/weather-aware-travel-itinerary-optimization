@@ -47,6 +47,8 @@ function harness(api) {
   const element = selector => { if (!elements.has(selector)) elements.set(selector, new Element()); return elements.get(selector); };
   globalThis.document = { querySelector: element, querySelectorAll: () => [], createElement: () => new Element() };
   globalThis.window = { addEventListener() {}, confirm: () => true };
+  // Copilot auto-preview stays on (the product default) unless a harness opts out.
+  globalThis.localStorage = { getItem: () => null };
   const h = { state: { session: session(), workspace: {
     interaction: { enabled: true, provider: "deterministic" }, timeline: [],
     draft_capabilities: { operations: { replace_nearby: { enabled: true } }, parent_targets: ["bixby"],
@@ -470,6 +472,8 @@ function queuedOwnershipHarness(combined) {
     const owner = {...structuredClone(h.state.session),conversation_id:h.state.session.conversation_id || "conversation_new_owner"};
     return reply(owner, turns);
   });
+  // These cases drive the Preview button by hand, so chat replies must not auto-preview.
+  globalThis.localStorage = { getItem: key => key === "copilot.autoPreview" ? "off" : null };
   h.state.workspace.draft_capabilities.parent_targets.push("griffith");
   h.state.workspace.draft_capabilities.executable_combinations=[{operations:["replace_nearby","set_stop_duration"],cardinality:2}];
   h.state.workspace.typed_edit_capabilities={operations:{set_stop_duration:{enabled:true,preview_executable:true,supported_evaluated_modes:["exact","preferred","minimum","maximum","range"]}}};

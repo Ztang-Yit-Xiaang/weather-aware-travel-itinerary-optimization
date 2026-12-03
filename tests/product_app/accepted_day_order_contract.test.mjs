@@ -13,10 +13,12 @@ function order(count, change=()=>{}) {
   }};
   return new Function("state",code+"\nreturn acceptedStopOrderByDay();")(state);
 }
+// Declared timeline days stay editable even when empty, so a stop can move to them.
 for(const count of [5,7,10,14]) test(`accepted ${count}-day geography defines the editable days`,()=>{
-  const result=order(count);
-  assert.equal(result.size,count);
-  assert.deepEqual([...result.keys()],Array.from({length:count},(_,i)=>i+1));
+  const result=order(count),days=Math.max(count,7);
+  assert.equal(result.size,days);
+  assert.deepEqual([...result.keys()],Array.from({length:days},(_,i)=>i+1));
+  if(count<7)assert.deepEqual(result.get(7),[]);
   assert.deepEqual(result.get(count),[`stop-${count}`]);
 });
 test("duplicate stop identities remain rejected",()=>{

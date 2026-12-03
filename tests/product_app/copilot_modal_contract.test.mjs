@@ -78,7 +78,8 @@ function harness(mobile = true) {
     const element = new Element(tag, values);
     stack.at(-1).append(element);
     if (values.id) ids.set(values.id, element);
-    if (!voidTags.has(tag)) stack.push(element);
+    // Self-closing tags (such as the inline SVG brand mark) have no closing tag.
+    if (!voidTags.has(tag) && !attributes.trimEnd().endsWith("/")) stack.push(element);
   }
   const element = id => { assert.ok(ids.has(id), `Missing fixture element ${id}`); return ids.get(id); };
   root.querySelector = selector => selector === "dialog[open]"

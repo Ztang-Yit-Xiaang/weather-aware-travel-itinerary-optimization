@@ -34,7 +34,7 @@ async function harness(shape, uncertain=false) {
     conversation_id:"conversation_fixture",accepted_plan_id:"accepted_parent",revision:0,selected_day:6,selected_stop_id:"wharf",draft:[]},
     registry:{label:"Synthetic trip"},workspace:{interaction:{enabled:true,provider:"deterministic"},timeline:[],
       draft_capabilities:{parent_targets:["wharf","kings","sequoia"],operations:{},executable_combinations:[{operations:["set_stop_order"],cardinality:2}]},
-      typed_edit_capabilities:{operations:{set_stop_role:{enabled:true,preview_executable:true},set_stop_order:{enabled:true,preview_executable:true}}}}};
+      typed_edit_capabilities:{operations:{set_stop_role:{enabled:true,preview_executable:true,supported_evaluated_roles:["scenic_stop"]},set_stop_order:{enabled:true,preview_executable:true}}}}};
   const conversation={schema_version:"product-conversation-v1",session_id:"session_fixture",trip_id:"trip_fixture",run_id:"run_fixture",
     conversation_id:"conversation_fixture",revision:1,turns:[{client_message_id:"initial",context_revision:0,state:"completed",
       user_message:"Prepare the edit.",assistant_message:"Review the proposed edit.",interpretation:{state:"proposal_ready",
@@ -176,7 +176,7 @@ for (const shape of ["single", "batch"]) {
       assert.equal(h.controller.isBusy(), true, "The clear transition must preserve previewActionActive");
       assert.equal(h.element("#copilot-submit").disabled, true);
       assert.equal(find("Compare").disabled, true);
-      assert.equal(find("Review evidence").disabled, true);
+      assert.equal(find("Review evidence").disabled, false, "Read-only Evidence stays usable during Preview");
       const guarded = find(shape === "single" ? "Preview this repair" : "Preview combined repair");
       assert.equal(guarded.disabled, true);
       await guarded.listeners.click({currentTarget:guarded});

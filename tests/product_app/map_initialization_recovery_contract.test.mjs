@@ -108,6 +108,9 @@ function harness({ configs = [readyConfig()], mapHealth = "ready" } = {}) {
     activeProposalPlan: () => null,
     renderContextPanel() {},
     updateAcceptanceControl() {},
+    copilotPreviewState: () => ({
+      status: state.previewRuntime.status, planId: null, mapPlanId: state.acknowledgedPreviewPlanId, message: null,
+    }),
     renderAll: () => {
       renders.push({ config: structuredClone(state.mapConfig), sessionId: state.session.session_id });
       functions.updateGeographicMapStatus(state.mapConfig?.status === "ready"

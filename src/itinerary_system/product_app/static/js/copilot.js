@@ -886,8 +886,9 @@ export function createCopilotController({
 
     const evidence = button("evidence", "Review evidence", openEvidence);
     evidence.dataset.copilotAction = "evidence";
-    // Evidence is read-only, including while a draft save or evaluation is pending.
-    evidence.disabled = false;
+    // Evidence is read-only, so it stays usable while a draft save or evaluation is
+    // pending; like every other control it still follows the mutation-recovery block
+    // that button() applies (app.js and update() disable it there too).
     actions.append(button("compare", "Compare", () => navigate("/app/compare"), previewActionActive), evidence);
     const unrelatedTrip = editIntents.some(({intent}) => intent.type === "replan_trip" && !intentAlreadyDrafted(intent));
     const previewCard = unrelatedTrip ? null : buildPreviewResult();

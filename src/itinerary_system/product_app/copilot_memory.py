@@ -214,7 +214,9 @@ def _request_spec(context: CopilotContextV2, message: str) -> dict[str, Any] | N
     pending = context.conversation_memory["pending_clarification"]
     delegated = _DELEGATION.search(message) is not None
     weather_target = None
-    if not kinds and not stop and _WEATHER_CHANGE.search(message):
+    named_day_replacement = kinds == ["replace_nearby"] and re.search(r"\bday\s+\d+\b", message, re.IGNORECASE)
+    if not stop and ((not kinds and _WEATHER_CHANGE.search(message)) or named_day_replacement):
+        # "Replace it with something safer on day 5" also means that day's one replaceable stop.
         # "The coast looks stormy on day 5, can we do something safer?" The stops
         # with registered replacements are the weather-repair targets.
         named = re.search(r"\bday\s+(\d+)\b", message, re.IGNORECASE)

@@ -176,13 +176,42 @@ def request_edit_text(message: str) -> str:
         message,
         flags=re.I,
     )
-    return re.sub(
+    text = re.sub(
         r"(?:^|(?<=[.!?]))\s*(?:the\s+)?(?:coast|weather|forecast)\s+"
         r"(?:looks|is|seems)\s+(?:stormy|rainy|wet|windy)[.!?]",
         "",
         text,
         flags=re.I,
     )
+    # A leading weather statement ("Day 5 has heavy rain, replace ...") is background, not a
+    # second edit. Drop it, but keep its day for an edit that names no day ("replace it").
+    match = _WEATHER_STATEMENT.match(text)
+    if match is None or not text[match.end() :].strip():
+        return text
+    rest = text[match.end() :].strip()
+    day = match.group("day") or match.group("day2")
+    if day and not re.search(r"\bday\s*\d+\b", rest, re.I):
+        rest = re.sub(r"\s*([.!?])?\s*$", lambda end: f" on day {day}{end.group(1) or ''}", rest, count=1)
+    return rest
+
+
+_WEATHER_WORD = (
+    r"(?:a\s+|an\s+|some\s+)?(?:heavy\s+|light\s+|strong\s+|bad\s+|severe\s+)?"
+    r"(?:rain|rainy|raining|storms?|stormy|thunderstorms?|wind|windy|snow|snowy|fog|foggy|wet|bad\s+weather)"
+    r"(?:\s+(?:forecast|expected|warning|coming))?"
+)
+_WEATHER_STATEMENT = re.compile(
+    r"\s*(?:"
+    # "Day 5 has heavy rain", "on day 5 it is rainy", "day 5 looks stormy"
+    r"(?:on\s+|for\s+)?day\s*(?P<day>\d+)\s+(?:it\s+)?(?:has|have|will\s+have|gets?|is\s+getting|is|looks|"
+    r"will\s+be|is\s+forecast\s+to\s+(?:be|have)|is\s+going\s+to\s+(?:be|have))\s+" + _WEATHER_WORD + r"|"
+    # "It will rain on day 5", "heavy rain on day 5", "there is a storm on day 5"
+    r"(?:(?:it\s+will|it'?s\s+going\s+to|it'?ll)\s+(?:rain|storm|snow)(?:\s+heavily)?|"
+    r"(?:there\s+(?:is|will\s+be)\s+)?" + _WEATHER_WORD + r")"
+    r"(?:\s+(?:is\s+)?(?:expected\s+|forecast\s+)?(?:on|for)\s+day\s*(?P<day2>\d+))"
+    r")\s*[,.;!?]\s*(?:so\s+)?",
+    re.I,
+)
 
 
 def is_stop_removal_request(message: str) -> bool:

@@ -105,9 +105,10 @@ def test_source_inventory_names_all_three_authoritative_operation_groups():
         name: {row["operation"] for row in registry["rows"] if row["capability_group"] == name}
         for name in ("draft_capabilities", "typed_edit_capabilities", "map_edit_capabilities")
     }
-    # remove_stop is a draft capability the compiler publishes on its own (a single
-    # skipped stop), outside the legacy repair combination.
-    assert groups["draft_capabilities"] - {"replan_trip"} == LEGACY_CAPABILITY_OPERATIONS | {"remove_stop"}
+    # remove_stop is one of the legacy repair operations again: it may combine with other edits,
+    # except on a dated whole-trip plan, where the compiler keeps it in its own draft.
+    assert "remove_stop" in LEGACY_CAPABILITY_OPERATIONS
+    assert groups["draft_capabilities"] - {"replan_trip"} == LEGACY_CAPABILITY_OPERATIONS
     replans = [row for row in registry["rows"] if row["operation"] == "replan_trip"]
     assert len(replans) == 1
     fields = (
@@ -138,7 +139,7 @@ def test_source_inventory_names_all_three_authoritative_operation_groups():
         len(LEGACY_CAPABILITY_OPERATIONS)
         + len(TYPED_EDIT_OPERATION_NAMES)
         + len(WorkspaceStore.CONFIRMED_MAP_OPERATIONS)
-        + 2
+        + 1
     )
     assert len({row["action_id"] for row in registry["rows"]}) == len(registry["rows"]) == expected_count
     assert all(all(row.get(field) for field in coverage.MAPPING_FIELDS) for row in registry["rows"])

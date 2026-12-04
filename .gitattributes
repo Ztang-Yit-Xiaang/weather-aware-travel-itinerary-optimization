@@ -26,6 +26,8 @@ runs/e3ux-weather-repair-demo-v6/**/*.jsonl text eol=crlf
 
 # Captured exceptions retain their original byte representation.
 configs/interest_regions/exploration_catalog.json text eol=lf
+# The exploration manifest pins this file's LF bytes (sha256 45d255e5...).
+configs/interest_regions/coastal_access_places.json text eol=lf
 results/route_deltas/product_pfeiffer_point_lobos_20260908_v1/packaging_recovery.json text eol=lf
 results/route_deltas/product_pfeiffer_point_lobos_20260908_v1/raw_response.json text eol=lf
 results/route_deltas/product_pfeiffer_point_lobos_20260908_v1/source-provenance.json text eol=lf

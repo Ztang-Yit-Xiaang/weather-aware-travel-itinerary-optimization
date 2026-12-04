@@ -435,8 +435,6 @@ class WorkspaceStore:
 
         if any(row.type == "replan_trip" for row in operations) and len(operations) != 1:
             raise WorkspaceError("trip_planning_requires_separate_draft", 409)
-        if any(row.type == "remove_stop" for row in operations) and len(operations) != 1:
-            raise WorkspaceError("stop_removal_requires_separate_draft", 409)
         cls.reduce_confirmed_map_draft(operations)
         # An order row in the same draft as a cross-day move refers to the days after the move:
         # the moved stop belongs to its destination day there, and no longer to its old day.

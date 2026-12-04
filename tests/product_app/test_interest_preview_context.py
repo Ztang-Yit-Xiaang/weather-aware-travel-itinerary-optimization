@@ -145,7 +145,7 @@ def test_runtime_interest_routes_require_full_geometry_and_exact_provenance(eval
 def test_selection_consults_current_accepted_snapshot_routes(evaluated_preview, monkeypatch):
     client, service, _, _, _ = evaluated_preview
     created = client.post("/api/sessions", json={}).json()
-    monkeypatch.setattr(service, "valid_segments_for_plan", lambda run_id, plan_id: {"snapshot_only_leg"})
+    monkeypatch.setattr(service, "valid_segments_for_plan", lambda run_id, plan_id, trip_id=None: {"snapshot_only_leg"})
     response = client.post(
         "/api/sessions/" + created["session"]["session_id"] + "/selection",
         json={

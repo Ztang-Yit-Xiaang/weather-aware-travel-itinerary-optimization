@@ -84,13 +84,13 @@ def test_a_certificate_for_another_plan_or_version_is_not_accepted() -> None:
 
 def test_combined_reorder_rows_are_placed_together(monkeypatch, tmp_path: Path) -> None:
     calls: list[tuple[str, ...]] = []
-    original = FrozenDraftCompiler._compile_stop_order
+    original = FrozenDraftCompiler._compile_stop_sequence
 
     def recording(self, operations):
         calls.append(tuple(row["target"] for row in operations))
         return original(self, operations)
 
-    monkeypatch.setattr(FrozenDraftCompiler, "_compile_stop_order", recording)
+    monkeypatch.setattr(FrozenDraftCompiler, "_compile_stop_sequence", recording)
     with _client(tmp_path / "combined_order") as client:
         created = client.post("/api/sessions", json={}).json()
         session_id = created["session"]["session_id"]

@@ -34,7 +34,9 @@ def test_selection_uses_current_accepted_days_without_preview(tmp_path: Path, mo
         owner = service.workspace.get(data["session"]["session_id"])
         pointer, parent, snapshot = service._current_baseline(owner.run_id)
         accepted_domain = {**parent, "ordered_days": [{"day": day, "stop_ids": []} for day in range(1, 11)]}
-        monkeypatch.setattr(service, "_current_baseline", lambda run_id: (pointer, accepted_domain, snapshot))
+        monkeypatch.setattr(
+            service, "_current_baseline", lambda run_id, trip_id=None: (pointer, accepted_domain, snapshot)
+        )
         assert service.load(owner.run_id)[1]["trip"]["day_count"] == 7
         assert owner.proposal is None and not owner.draft
         headers = {"X-Session-Token": data["mutation_token"]}

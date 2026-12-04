@@ -548,7 +548,13 @@ def test_registered_preview_and_accepted_chain_keep_numeric_and_evidence_ownersh
     assert assessment_b["preservation"]["preserved_stop_count"] == 7
     assert assessment_b["preservation"]["reference_stop_count"] == 8
     assert assessment_b["preservation"]["rate"] == 7 / 8
-    assert assessment_b["edit_cost"] == replacement_cost
+    # Rule A: a same-day delete plus add is one change, so the live preview waives the added stop's cost.
+    same_day_replacement_cost = {
+        **replacement_cost,
+        "weighted": 5.0,
+        "components": [{**replacement_cost["components"][0], "cost": 0.0}, *replacement_cost["components"][1:]],
+    }
+    assert assessment_b["edit_cost"] == same_day_replacement_cost
     snapshot_b = accept(proposal_b, "assessment_accept_baseline_b")
 
     current = service()

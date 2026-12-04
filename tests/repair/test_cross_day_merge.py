@@ -13,6 +13,8 @@ def _candidate(day, sequence, route_ids):
 def test_merged_move_keeps_each_changed_day_route_id():
     parent = SimpleNamespace(
         sequence=("a", "b"),
+        # The merge also keeps days the parent lists with no stops, so the parent carries its day rows.
+        ordered_days=({"day": 1, "stop_ids": ("a",)}, {"day": 2, "stop_ids": ("b",)}),
         route_ids_by_day={1: "parent1", 2: "parent2"},
         lodging_assignments={"1": "hotel", "2": "hotel"},
     )

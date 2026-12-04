@@ -200,10 +200,9 @@ def test_actual_api_outcome_passes_strict_website_contract(tmp_path, monkeypatch
             service._draft_compilers[RUN] = FrozenDraftCompiler(compiler.parent_plan, bundles, repository_root=ROOT)
         operations = []
         if removal:
-            for message in (
-                "Skip Kings Canyon if the roads are closed",
-                "Skip Kings Canyon and move Yosemite to Day 2",
-            ):
+            # A conditional skip is never staged as an unconditional removal. (A skip combined with
+            # another edit is one evaluated draft in the merged product, so it is not guarded here.)
+            for message in ("Skip Kings Canyon if the roads are closed",):
                 guarded = client.post(
                     f"{url}/copilot/messages",
                     headers=headers,

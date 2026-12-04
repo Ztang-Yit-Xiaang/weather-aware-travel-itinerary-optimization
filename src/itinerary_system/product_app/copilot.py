@@ -153,6 +153,9 @@ _NEGATED_REMOVAL_THEN_EDIT = re.compile(
     r"(?P<rest>[^.!?;]+?)\s*[.!]?\s*",
     re.IGNORECASE,
 )
+_REMOVAL_CONDITION = re.compile(
+    r"\b(?:if|unless|when|whenever|provided|as long as|in case|assuming|once)\b", re.IGNORECASE
+)
 # "Visit B instead of A" names two places but asks for one swap.
 _INSTEAD_OF = re.compile(r"\b(?:instead\s+of|rather\s+than)\b", re.IGNORECASE)
 _COURTESY_EDIT_PREFIX = re.compile(
@@ -227,6 +230,9 @@ def _stop_removal_proposal(
     if not isinstance(context, CopilotContextV2) or is_stop_replacement_request(instruction_text):
         return None
     if _INSTEAD_OF.search(instruction_text) or _NEGATED_REMOVAL.search(instruction_text):
+        return None
+    # "Skip X if the roads are closed" is conditional; the condition guard asks about it.
+    if _REMOVAL_CONDITION.search(re.sub(r"\bif (?:possible|you can)\b", " ", instruction_text, flags=re.I)):
         return None
     match = _REMOVE_PLACE.search(instruction_text) or _DO_NOT_VISIT_PLACE.search(instruction_text)
     if match is None or len(set(re.findall(r"copilotplace\d+", instruction_text, re.I))) != 1:
@@ -424,6 +430,7 @@ _APPROXIMATE_QUANTITY = re.compile(
     r"at most|up to)\s*\d|[~≈≤≥<>]=?\s*\d|\d+\s*(?:min(?:ute)?s?|hours?|hrs?|h)?\s*(?:\+|tops\b|or so\b|max\b)",
     re.IGNORECASE,
 )
+
 
 def is_parser_gap(
     interpretation: CopilotInterpretationV1 | None, message: str, context: CopilotContextV1 | None = None

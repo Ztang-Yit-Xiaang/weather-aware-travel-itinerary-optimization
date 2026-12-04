@@ -191,7 +191,8 @@ def test_changed_set_stop_day_runs_pipeline_and_moves_the_stop() -> None:
     assert compiled.reason is None
     days = {row["day"]: row["stop_ids"] for row in compiled.child_plan["ordered_days"]}
     assert "griffith_observatory" in days[4]
-    assert 3 not in days
+    # The emptied source day stays in the trip (with its lodging and route), now without stops.
+    assert days.get(3, []) == []
     assert compiled.certificate["plan_id"] == compiled.child_plan["plan_id"]
 
 

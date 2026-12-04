@@ -1202,6 +1202,7 @@ def test_global_trip_endpoints_change_actual_routes_days_and_survive_restart(tmp
         assert path[-1]["properties"]["node_id"] == "griffith_observatory"
 
 
+@pytest.mark.usefixtures("without_frozen_move_legs")
 def test_endpoint_anchor_projection_does_not_reject_order_that_becomes_valid_after_addition(tmp_path):
     from itinerary_system.product_app.draft_compiler import _operation_record
 

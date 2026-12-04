@@ -25,6 +25,7 @@ def export_pages(
     opener=None,
     allow_signup: bool = False,
     allow_password_recovery: bool = False,
+    public_trial: bool = False,
 ) -> dict:
     api = _https_origin(api_origin, "hosted_api_origin_invalid")
     auth = _https_origin(supabase_url, "supabase_url_invalid")
@@ -62,6 +63,9 @@ def export_pages(
         config["allow_signup"] = True
     if allow_password_recovery:
         config["allow_password_recovery"] = True
+    if public_trial:
+        # Must match a backend started with HOSTED_PUBLIC_TRIAL=true: visitors skip sign-in.
+        config["public_trial"] = True
     (output / "static/js/deployment.js").write_text(
         "window.PRODUCT_DEPLOYMENT = " + json.dumps(config) + ";\n", encoding="utf-8"
     )
@@ -102,6 +106,7 @@ def main() -> int:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--allow-signup", action="store_true")
     parser.add_argument("--allow-password-recovery", action="store_true")
+    parser.add_argument("--public-trial", action="store_true")
     args = parser.parse_args()
     try:
         receipt = export_pages(
@@ -112,6 +117,7 @@ def main() -> int:
             publishable_key=args.publishable_key,
             allow_signup=args.allow_signup,
             allow_password_recovery=args.allow_password_recovery,
+            public_trial=args.public_trial,
         )
     except Exception:
         print(

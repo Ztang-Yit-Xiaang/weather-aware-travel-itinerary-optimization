@@ -565,7 +565,9 @@ def test_reduced_height_mobile_copilot_traps_focus_and_closes_with_escape(
         send = page.locator("#copilot-form button[type='submit']")
         send.focus()
         send.press("Tab")
-        expect(page.locator("#transcript-settings-button")).to_be_focused()
+        # Tab from the last control wraps to the first visible control in the dock header
+        # (the Evidence button since the merged header; the settings button before it).
+        expect(page.locator("#copilot-open-evidence")).to_be_focused()
 
         page.keyboard.press("Escape")
         expect(dock).to_be_hidden()

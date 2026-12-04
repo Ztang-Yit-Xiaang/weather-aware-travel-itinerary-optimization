@@ -302,7 +302,9 @@ def _repair_summary(bundle: ProductDashboardSourceBundle) -> dict[str, Any]:
     return {
         "status": "Eligible repair" if eligible else "Repair not independently eligible",
         "status_state": "eligible_repair" if eligible else "ineligible_repair",
-        "result": _change_summary_text(diff, bundle.parent_plan, bundle.child_plan),
+        "result": _change_summary_text(
+            diff, getattr(bundle, "parent_plan", None) or {}, getattr(bundle, "child_plan", None)
+        ),
         "changed": {
             "added": added,
             "removed": removed,

@@ -417,6 +417,14 @@ def _ambiguous_numbers(message: str) -> bool:
     return bool(re.search(r"\bday\s*\d", message, re.IGNORECASE)) and not _MOVE_WORD.search(message)
 
 
+# "about 90 minutes", "<=90", "90 minutes tops": an approximate amount is not a wording gap, so the
+# provider is never asked to turn it into an exact value the traveler did not give.
+_APPROXIMATE_QUANTITY = re.compile(
+    r"\b(?:about|around|approx(?:imately)?|roughly|nearly|almost|over|under|more than|less than|at least|"
+    r"at most|up to)\s*\d|[~≈≤≥<>]=?\s*\d|\d+\s*(?:min(?:ute)?s?|hours?|hrs?|h)?\s*(?:\+|tops\b|or so\b|max\b)",
+    re.IGNORECASE,
+)
+
 def is_parser_gap(
     interpretation: CopilotInterpretationV1 | None, message: str, context: CopilotContextV1 | None = None
 ) -> bool:
@@ -469,7 +477,7 @@ def is_parser_gap(
 
         if len(_durations(_numbers_as_digits(message))) > named or windows.count("WINDOW") > named:
             return False
-    if any(pattern.search(message) for pattern in (_SIGNED_QUANTITY, _OFF_PRODUCT_ACTION)) or (
+    if any(pattern.search(message) for pattern in (_SIGNED_QUANTITY, _OFF_PRODUCT_ACTION, _APPROXIMATE_QUANTITY)) or (
         _NEGATION_OR_CONDITION.search(_LEAVE_THE_REST.sub(" ", message))
     ):
         return False

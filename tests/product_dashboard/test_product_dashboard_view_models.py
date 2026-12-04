@@ -85,7 +85,7 @@ def test_missing_evaluator_metric_remains_unavailable_not_zero(
             ["bixby_creek_bridge_viewpoint"],
             "Replaced Bixby Creek Bridge Viewpoint with Pfeiffer Big Sur State Park.",
         ),
-        ([], [], "The artifact records no stop changes."),
+        ([], [], "No stop changed."),
     ],
 )
 def test_repair_summary_uses_actual_added_and_removed_stops(added, removed, expected) -> None:

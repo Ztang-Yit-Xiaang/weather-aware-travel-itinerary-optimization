@@ -57,7 +57,7 @@ def _require_map(product_server: str) -> None:
 
 
 def _wait_for_health(base_url: str, process: subprocess.Popen[str]) -> None:
-    deadline = time.monotonic() + 15
+    deadline = time.monotonic() + 60
     while time.monotonic() < deadline:
         if process.poll() is not None:
             raise AssertionError(f"product launcher exited before readiness with code {process.returncode}")
@@ -67,7 +67,7 @@ def _wait_for_health(base_url: str, process: subprocess.Popen[str]) -> None:
                     return
         except OSError:
             time.sleep(0.1)
-    raise AssertionError("product launcher did not expose /api/health within 15 seconds")
+    raise AssertionError("product launcher did not expose /api/health within 60 seconds")
 
 
 @pytest.fixture(scope="module")

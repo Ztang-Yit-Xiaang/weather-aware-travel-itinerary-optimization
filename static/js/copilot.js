@@ -127,7 +127,7 @@ export function copilotOperationForIntent(intent, selectedStopId = null, selecte
       parameters: { day: intent.destination_day || selectedDay },
     };
   }
-  if (["keep_stop", "lock_stop", "mark_flexible"].includes(intent?.type)) {
+  if (["keep_stop", "lock_stop", "mark_flexible", "remove_stop"].includes(intent?.type)) {
     return { type: intent.type, target, parameters: {} };
   }
   return null;
@@ -227,6 +227,24 @@ export function copilotCombinedEligibility(intents, workspace, session) {
     : blocked("Review the existing draft first. A combined suggestion must not silently include unrelated or partial changes.");
 }
 
+// "Undo that" acts on what the page shows now (the staged draft, then the last
+// accepted change), so the page handles it and never sends it to the model.
+// Only a message that is nothing but an undo request matches.
+const UNDO_REQUEST = new RegExp(
+  String.raw`^\s*(?:please\s+)?(?:undo|revert|reverse|take\s+back|roll\s*back|cancel)`
+  + String.raw`(?:\s+(?:that|it|this|(?:the|my)\s+(?:last|latest|previous)(?:\s+(?:change|edit|one|step))?`
+  + String.raw`|(?:the|my)\s+(?:change|edit|move)|(?:last|latest)\s+(?:change|edit|step)))?`
+  + String.raw`(?:\s+please)?\s*[.!]*\s*$`
+  + String.raw`|^\s*(?:请)?(?:撤销|撤回|撤消|复原|還原|还原|取消)(?:一下)?(?:刚才|剛才|上一步|那个|那個|最后一个|最後一個)`
+  + String.raw`(?:的)?(?:修改|改动|改動|更改|操作)?\s*[。！!]*\s*$`
+  + String.raw`|^\s*(?:请)?(?:撤销|撤回|撤消)(?:一下)?\s*[。！!]*\s*$`,
+  "i",
+);
+
+export function isUndoRequest(message) {
+  return UNDO_REQUEST.test(String(message || ""));
+}
+
 const LIFECYCLE_COPY = {
   sending: "Sending",
   interpreting: "Interpreting",
@@ -241,6 +259,7 @@ const LIFECYCLE_COPY = {
   clarification_required: "Clarification required",
   permission_required: "Permission required",
   proposal_ready: "Proposal ready",
+  answered: "Answered",
   awaiting_confirmation: "Awaiting confirmation",
   refused: "Refused",
   failed: "Failed",
@@ -252,6 +271,9 @@ export function createCopilotController({
   streamMessage,
   selectContext,
   addDraft,
+  clearCopilotDraft = null,
+  undoLastChange = null,
+  settleSelection = null,
   previewDraft,
   getPreviewState,
   getSelectedStop,
@@ -268,6 +290,8 @@ export function createCopilotController({
   let lastInterpretation = null;
   let lastConversation = null;
   let ephemeralTurn = null;
+  const localNotes = [];
+  let renderedTurnCount = 0;
   let activeRequest = null;
   let requestEpoch = 0;
   let restoreEpoch = 0;
@@ -276,6 +300,7 @@ export function createCopilotController({
   let conversationId = null;
   let pendingConversationReset = null;
   let previewActionActive = false;
+  let pendingAutoPreview = null;
   let lastMutationBlocked = Boolean(getState().mutationRecovery?.blocked);
   let lastRenderedRevision = getState().session?.revision;
   let stagedLifecycle = null;
@@ -455,6 +480,11 @@ export function createCopilotController({
       copy.append(buildProposalSummary(turn.interpretation));
       copy.append(buildProposalActions(turn));
     }
+    if (role === "assistant" && turn?.interpretation?.state === "answered") {
+      article.classList.add("message-answer");
+      const answerActions = buildAnswerActions(turn.interpretation);
+      if (answerActions) copy.append(answerActions);
+    }
     if (interactive && ["failed", "cancelled"].includes(turn?.state)) {
       copy.append(buildRecoveryActions(turn));
     }
@@ -475,8 +505,8 @@ export function createCopilotController({
   function renderEmptyConversation() {
     const provider = providerName();
     const message = interaction().provider === "openai"
-      ? "I can interpret this itinerary and return typed, reviewable suggestions. I cannot change the trip without your explicit action."
-      : "I can demonstrate typed itinerary requests locally. No message is sent to an external provider, and I cannot change the trip without your explicit action.";
+      ? "Ask me about your trip, or tell me what to change, for example \"Move Griffith Observatory to day 6\". I check every change on the map first; nothing is saved until you accept it."
+      : "Demo mode: try a request such as \"Move Griffith Observatory to day 6\". Nothing leaves this computer, and nothing is saved until you accept it.";
     appendMessage("assistant", message, provider);
   }
 
@@ -496,7 +526,18 @@ export function createCopilotController({
         break;
       }
     }
+    // Page-handled turns (chat "undo") stay after the turns that preceded them.
+    const conversationId = conversation?.conversation_id ?? null;
+    const notes = localNotes.filter(note => note.conversationId === conversationId);
+    // The last call also takes notes made before turns that are no longer listed.
+    const appendNotes = (afterTurns) => notes.filter(note => (afterTurns === turns.length
+      ? note.afterTurns >= afterTurns : note.afterTurns === afterTurns)).forEach((note) => {
+      appendMessage("user", note.user_message, "You", null);
+      appendMessage("assistant", note.assistant_message, "This page", null, { pending: note.pending });
+    });
+    appendNotes(0);
     turns.forEach((turn, index) => {
+      if (index > 0) appendNotes(index);
       appendMessage("user", turn.user_message, "You", turn);
       appendMessage(
         "assistant",
@@ -507,6 +548,7 @@ export function createCopilotController({
       );
       if (turn.interpretation) lastInterpretation = turn.interpretation;
     });
+    if (turns.length) appendNotes(turns.length);
     if (ephemeralTurn) {
       appendMessage("user", ephemeralTurn.user_message, "You", ephemeralTurn, { pending: true });
       appendMessage(
@@ -517,8 +559,12 @@ export function createCopilotController({
         { interactive: true, pending: true },
       );
     }
-    if (!turns.length && !ephemeralTurn) renderEmptyConversation();
-    container.scrollTop = wasNearBottom ? container.scrollHeight : previousScrollTop;
+    if (!turns.length && !ephemeralTurn && !notes.length) renderEmptyConversation();
+    // A new turn, or a dock that was hidden, always shows the newest message.
+    const turnCount = turns.length + (ephemeralTurn ? 1 : 0) + notes.length;
+    const grew = turnCount > renderedTurnCount;
+    renderedTurnCount = turnCount;
+    container.scrollTop = wasNearBottom || grew || !container.clientHeight ? container.scrollHeight : previousScrollTop;
     lastRenderedRevision = getState().session?.revision;
   }
 
@@ -580,6 +626,7 @@ export function createCopilotController({
       return `Move ${stopName(intent.target_stop_id)} to Day ${intent.destination_day}.`;
     }
     if (intent.type === "keep_stop") return `Keep ${stopName(intent.target_stop_id)} in the itinerary.`;
+    if (intent.type === "remove_stop") return `Remove ${stopName(intent.target_stop_id)} from the trip, with no replacement.`;
     if (intent.type === "lock_stop") return `Preserve ${stopName(intent.target_stop_id)} as a locked commitment.`;
     if (intent.type === "mark_flexible") return `Mark ${stopName(intent.target_stop_id)} as flexible.`;
     if (intent.type === "set_stop_duration") {
@@ -665,6 +712,77 @@ export function createCopilotController({
     return Boolean(operation) && state.session.draft.some(
       (candidate) => sameCopilotDraftOperation(candidate, operation),
     );
+  }
+
+  function buildAnswerActions(interpretation) {
+    const highlights = interpretation.highlights || {};
+    const hasTarget = ["day_ids", "stop_ids"].some(field => Array.isArray(highlights[field]) && highlights[field].length);
+    if (!hasTarget) return null;
+    const actions = document.createElement("div");
+    actions.className = "copilot-answer-actions";
+    actions.append(button("Show on map", () => showOnMap(highlights), previewActionActive));
+    return actions;
+  }
+
+  // A fresh, fully executable proposal runs straight through stage -> optimizer ->
+  // independent evaluation, so a request in chat ends with the evaluated route on
+  // the map. Anything not one-click eligible keeps its manual buttons and reason.
+  function autoPreviewTarget(turn, session = getState().session) {
+    const interpretation = turn?.interpretation;
+    if (interpretation?.state !== "proposal_ready" || !copilotTurnIsCurrent(turn, session)) return null;
+    const edits = (interpretation.intents || []).filter(intent => EDIT_INTENT_TYPES.has(intent.type));
+    if (!edits.length) return null;
+    if (edits.length > 1) {
+      const intents = interpretation.intents;
+      const combined = copilotCombinedEligibility(intents, getState().workspace, session);
+      return combined.allowed ? intents : null;
+    }
+    const [intent] = edits;
+    if (!copilotDraftability(intent, getState().workspace).allowed) return null;
+    return copilotOneClickEligibility(intent, getState().workspace, session).allowed ? intent : null;
+  }
+
+  async function autoPreview(turn) {
+    if (previewActionActive || requestActive || !autoPreviewEnabled()) return;
+    const origin = conversationOrigin();
+    let target = autoPreviewTarget(turn);
+    const session = getState().session;
+    if (!target && session?.draft?.length && clearCopilotDraft) {
+      // Only an earlier chat-staged draft may be replaced, and only when this
+      // request would be executable on an empty draft.
+      target = autoPreviewTarget(turn, { ...session, draft: [] });
+      if (!target) return;
+      setLifecycle("preview_running", "Replacing the earlier chat suggestion with this request");
+      // Hold the composer and proposal buttons while the old draft is undone,
+      // so no message or click is sent at the pre-undo revision.
+      previewActionActive = true;
+      setSubmitting(requestActive);
+      let cleared = false;
+      try {
+        cleared = await clearCopilotDraft();
+      } finally {
+        previewActionActive = false;
+        setSubmitting(requestActive);
+      }
+      if (!originIsCurrent(origin)) return;
+      if (!cleared) {
+        setLifecycle("proposal_ready", "The existing draft was kept. Review it before previewing this suggestion.");
+        return;
+      }
+    }
+    if (!target) return;
+    await previewIntentFromCopilot(target);
+    if (!originIsCurrent(origin)) return;
+    const preview = getPreviewState();
+    if (preview?.status === "PREVIEW_RENDERED" || preview?.status === "PREVIEW_DATA_READY") {
+      const route = getState().route;
+      if (route !== "/app/map" && route !== "/app/itinerary") navigate("/app/map");
+      if (window.matchMedia("(max-width: 820px)").matches) close();
+    }
+  }
+
+  function autoPreviewEnabled() {
+    try { return localStorage.getItem("copilot.autoPreview") !== "off"; } catch { return true; }
   }
 
   function buildProposalActions(turn) {
@@ -768,8 +886,9 @@ export function createCopilotController({
 
     const evidence = button("evidence", "Review evidence", openEvidence);
     evidence.dataset.copilotAction = "evidence";
-    // Evidence is read-only, including while a draft save or evaluation is pending.
-    evidence.disabled = false;
+    // Evidence is read-only, so it stays usable while a draft save or evaluation is
+    // pending; like every other control it still follows the mutation-recovery block
+    // that button() applies (app.js and update() disable it there too).
     actions.append(button("compare", "Compare", () => navigate("/app/compare"), previewActionActive), evidence);
     const unrelatedTrip = editIntents.some(({intent}) => intent.type === "replan_trip" && !intentAlreadyDrafted(intent));
     const previewCard = unrelatedTrip ? null : buildPreviewResult();
@@ -856,6 +975,16 @@ export function createCopilotController({
       card.classList.add("is-error");
     }
     card.append(title, description);
+    if (preview.status === "PREVIEW_INELIGIBLE" && preview.fixLabel) {
+      // app.js owns the click: it stages the replacement and re-runs the preview.
+      const fix = document.createElement("button");
+      fix.type = "button";
+      fix.className = "primary";
+      fix.dataset.unsafeStopFix = "";
+      fix.textContent = preview.fixLabel;
+      fix.disabled = requestActive || previewActionActive;
+      card.append(fix);
+    }
     return card;
   }
 
@@ -943,6 +1072,7 @@ export function createCopilotController({
         }
       } else {
         if (getState().mutationRecovery?.blocked) syncPreviewLifecycle();
+        else if (getState().lastDraftErrorCode === "draft_no_effect") setLifecycle("answered", "The trip already matches this suggestion, so there was nothing to change");
         else setLifecycle("failed", "The suggestion was not staged");
       }
     } finally {
@@ -978,7 +1108,11 @@ export function createCopilotController({
         const added = await addDraft(intent);
         if (!originIsCurrent(origin)) return;
         if (!added) {
-          setLifecycle("failed", "The suggestion was not staged, so preview did not run");
+          if (getState().lastDraftErrorCode === "draft_no_effect") {
+            setLifecycle("answered", "The trip already matches this suggestion, so there was nothing to change");
+          } else {
+            setLifecycle("failed", "The suggestion was not staged, so preview did not run");
+          }
           return;
         }
       }
@@ -1064,16 +1198,17 @@ export function createCopilotController({
       .find((candidate) => (candidate.candidate_id || candidate.stop_id || candidate.id) === state.session.selected_candidate_id);
     const selectedAlternative = (state.workspace.alternatives || [])
       .find((alternative) => (alternative.plan_id || alternative.id) === state.session.selected_alternative_id);
+    // Chips say what the Copilot will look at. The run and revision are
+    // debugging details; keep them in the tooltip instead of the chip row.
     const values = [
-      `Run: ${state.registry.label}`,
       state.session.selected_day ? `Day ${state.session.selected_day}` : "No day selected",
       selected?.name || "No stop selected",
       ...(state.session.selected_segment_id ? [`Segment: ${state.session.selected_segment_id}`] : []),
       ...(state.session.selected_candidate_id ? [`Candidate: ${selectedCandidate?.label || selectedCandidate?.name || state.session.selected_candidate_id}`] : []),
       ...(state.session.selected_alternative_id ? [`Alternative: ${selectedAlternative?.method_label || selectedAlternative?.label || selectedAlternative?.name || "Selected repair"}`] : []),
-      `Revision ${state.session.revision}`,
     ];
     const chips = $("#context-chips");
+    chips.title = `Run: ${state.registry.label} · Revision ${state.session.revision}`;
     chips.replaceChildren(...values.map((value) => {
       const chip = document.createElement("span");
       chip.textContent = value;
@@ -1167,6 +1302,35 @@ export function createCopilotController({
     renderConversation(lastConversation);
   }
 
+  // Chat "undo that" runs on this page and is kept only in this tab.
+  async function runLocalUndo(message) {
+    const input = $("#copilot-input");
+    input.value = "";
+    resizeInput();
+    const note = {
+      conversationId: lastConversation?.conversation_id ?? null,
+      afterTurns: (lastConversation?.turns || []).length,
+      user_message: message,
+      assistant_message: "Undoing your last change…",
+      pending: true,
+    };
+    localNotes.push(note);
+    previewActionActive = true;
+    update();
+    renderConversation(lastConversation);
+    try {
+      note.assistant_message = await undoLastChange();
+    } catch (error) {
+      note.assistant_message = `Nothing was undone (${error?.message || "error"}). Your accepted trip stays as it is.`;
+    } finally {
+      note.pending = false;
+      previewActionActive = false;
+      setLifecycle("answered", note.assistant_message);
+      renderConversation(lastConversation);
+      update();
+    }
+  }
+
   async function startMessage(rawMessage, { clientMessageId = null } = {}) {
     const origin = conversationOrigin();
     if (previewActionActive || (getState().undoPending || getState().mutationRecovery?.blocked || getState().workspaceConflict || getState().workspaceSyncPending)) return toast("Wait for the draft action to finish. Your message has not been sent.", true);
@@ -1174,6 +1338,13 @@ export function createCopilotController({
     if (requestActive || !available()) return;
     const message = rawMessage.trim();
     if (!message) return;
+    if (!clientMessageId && undoLastChange && isUndoRequest(message)) return runLocalUndo(message);
+    // A map/day click may still be saving; its revision must land first, or the
+    // message is sent at a stale revision and rejected.
+    if (settleSelection) {
+      if (!(await settleSelection())) return toast("The map selection could not be saved. Your message has not been sent.", true);
+      if (requestActive || previewActionActive || !originIsCurrent(origin)) return;
+    }
     const state = getState();
     const envelope = {
       expected_revision: state.session.revision,
@@ -1229,8 +1400,10 @@ export function createCopilotController({
         toast("The response completed, but the transcript could not be refreshed. No retry was sent.", true);
       }
       const lifecycle = payload.turn.interpretation?.state || payload.turn.state;
-      setLifecycle(lifecycle, payload.turn.assistant_message);
+      setLifecycle(lifecycle, lifecycle === "answered" ? "From your current plan; nothing was changed" : payload.turn.assistant_message);
       renderAll();
+      // Only a turn confirmed by a fresh transcript may start an evaluated preview.
+      if (refreshed.status === "restored" && payload.turn.interpretation?.state === "proposal_ready") pendingAutoPreview = payload.turn;
     } catch (error) {
       if (!requestIsCurrent(epoch)) return;
       const capacityBlock = copilotCapacityBlock(error);
@@ -1275,6 +1448,11 @@ export function createCopilotController({
         setSubmitting(false);
         resizeInput();
         input.focus();
+        if (pendingAutoPreview) {
+          const turn = pendingAutoPreview;
+          pendingAutoPreview = null;
+          queueMicrotask(() => { autoPreview(turn); });
+        }
       }
     }
   }
@@ -1295,6 +1473,8 @@ export function createCopilotController({
     const dock = $("#copilot-dock");
     dock.hidden = false;
     updateDockSemantics();
+    const conversation = $("#conversation");
+    conversation.scrollTop = conversation.scrollHeight;
     if (window.matchMedia("(max-width: 820px)").matches) $("#close-copilot").focus({ preventScroll: true });
     else $("#copilot-input").focus();
   }

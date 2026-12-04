@@ -19,9 +19,10 @@ function loopback(url) {
 function deploymentConfig(config, page) {
   const invalid = () => { throw new TypeError("This workspace's sign-in configuration is invalid."); };
   const fields = ["api_origin", "supabase_url", "supabase_publishable_key", "static_frontend",
-    "allow_signup", "allow_password_recovery"];
+    "allow_signup", "allow_password_recovery", "public_trial"];
   if (!config || typeof config !== "object" || Array.isArray(config)
-      || Object.keys(config).some(key => !fields.includes(key)) || config.static_frontend !== true) invalid();
+      || Object.keys(config).some(key => !fields.includes(key)) || config.static_frontend !== true
+      || ("public_trial" in config && config.public_trial !== true)) invalid();
   if (["allow_signup", "allow_password_recovery"].some(
     key => Object.hasOwn(config, key) && typeof config[key] !== "boolean",
   )) invalid();
@@ -41,7 +42,7 @@ function deploymentConfig(config, page) {
   const key = config.supabase_publishable_key;
   if (typeof key !== "string" || /sb_secret|service_role/i.test(key)
       || (!/^sb_publishable_[\w-]+$/.test(key) && claims(key)?.role !== "anon")) invalid();
-  return {apiOrigin, authOrigin, key};
+  return {apiOrigin, authOrigin, key, publicTrial: config.public_trial === true};
 }
 
 /** Dependencies are injected so hosted behavior can be tested without a browser or network. */
@@ -60,7 +61,7 @@ export function createDeploymentClient({
   }
 
   const page = new URL(location.href);
-  const {apiOrigin, authOrigin, key} = deploymentConfig(config, page);
+  const {apiOrigin, authOrigin, key, publicTrial} = deploymentConfig(config, page);
   const storageKey = `product:hosted-auth:v1:${JSON.stringify([page.origin, page.pathname, apiOrigin, authOrigin, key])}`;
   const emailFlows = {signup: config.allow_signup === true, recovery: config.allow_password_recovery === true};
   const authReturn = new URL(page.href);
@@ -184,7 +185,7 @@ export function createDeploymentClient({
     return {mode, token: recovered.access_token};
   }
 
-  function mountLogin(message = "", recoveryToken = null) {
+  function mountLogin(message = "", recoveryToken = null, successful = false) {
     if (loginPromise) return loginPromise;
     const screen = document?.getElementById("loading-screen");
     if (!screen) throw new Error(message || SESSION_ERROR);
@@ -299,6 +300,7 @@ export function createDeploymentClient({
           loginPromise = null;
           resolveLogin();
         } catch {
+          error.setAttribute("role", "alert");
           error.textContent = mode === "signin" ? SIGN_IN_ERROR : mode === "reset"
             ? "Could not update your password. Check the password requirements or request a new link."
             : "Could not send the email. Please try again later.";
@@ -312,16 +314,18 @@ export function createDeploymentClient({
       });
       (email ?? password).focus();
     }
-    render(recoveryToken ? "reset" : "signin", message);
+    render(recoveryToken ? "reset" : "signin", message, successful);
     return loginPromise;
   }
 
   async function ensureHostedLogin() {
+    // A public trial has no sign-in: anyone with the link uses the app.
+    if (publicTrial) return;
     if (callbackLogin) return callbackLogin;
     if (callbackPending) {
       callbackLogin = consumeEmailLink().then(
         callback => callback.mode === "recovery" ? mountLogin("", callback.token)
-          : mountLogin("Email confirmed. Sign in to continue."),
+          : mountLogin("Email confirmed. Sign in to continue.", null, true),
         () => mountLogin("This link is invalid or expired. Request a new link in this browser."),
       );
       return callbackLogin;
@@ -353,6 +357,11 @@ export function createDeploymentClient({
       throw new TypeError("This request address is not allowed.");
     }
     if (!api) return fetch(input, options);
+    if (publicTrial) {
+      const target = `${apiOrigin}${url.pathname}${url.search}`;
+      const request = typeof Request !== "undefined" && input instanceof Request ? new Request(target, input) : target;
+      return fetch(request, {...options, credentials: "omit", redirect: "error", mode: "cors"});
+    }
     const epoch = authEpoch;
     let token;
     try {

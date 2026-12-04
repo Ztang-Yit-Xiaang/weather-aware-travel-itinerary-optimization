@@ -88,8 +88,11 @@ const SESSION_STORAGE_KEY = "itinerary-repair-copilot.session.v1";
 const PENDING_MUTATION_KEY = "itinerary-repair-copilot.pending-mutation.v1";
 const PENDING_INPUT_KEY = "itinerary-repair-copilot.pending-input.v1";
 
+// Reading window.localStorage throws when a browser blocks site data; without this guard the
+// module stops before startup can show anything. The storage wrapper treats null as unavailable.
+const browserStorage = name => { try { return window[name]; } catch { return null; } };
 const workspaceStorage = createWorkspaceStorage({
-  persistent: localStorage, tab: sessionStorage, sessionKey: SESSION_STORAGE_KEY,
+  persistent: browserStorage("localStorage"), tab: browserStorage("sessionStorage"), sessionKey: SESSION_STORAGE_KEY,
   scopedKeys: [PENDING_MUTATION_KEY, PENDING_INPUT_KEY],
   accountScope: workspaceAccountScope,
 });
@@ -117,6 +120,9 @@ const copilot = createCopilotController({
   streamMessage: streamCopilotMessage,
   selectContext,
   addDraft: addCopilotDraft,
+  clearCopilotDraft,
+  undoLastChange: undoLastChangeFromChat,
+  settleSelection: () => pendingSelection || Promise.resolve(true),
   previewDraft,
   getPreviewState: copilotPreviewState,
   getSelectedStop: findSelectedStop,
@@ -201,8 +207,11 @@ function renderMutationRecovery() {
       <button type="button" class="secondary" data-repair-pending-mutation ${checking ? "disabled" : ""}>Refresh protected workspace</button>`;
     banner.querySelector("[data-repair-pending-mutation]").addEventListener("click", () => recoverPendingMutation(false, false, true));
   } else {
-    banner.innerHTML = `<strong>${checking ? "Confirming saved action" : "Action awaiting confirmation"}</strong>
-      <span>${escapeHtml(recovery.message || "Check the saved action before making another edit. Your message has not been sent.")} Cancellation leaves any already saved changes in place.</span>
+    // While the app checks a just-sent action on its own, say so calmly; the
+    // recovery buttons only matter once that check needs the traveler.
+    banner.classList.toggle("is-checking", checking);
+    banner.innerHTML = `<strong>${checking ? "Saving your change…" : "Action awaiting confirmation"}</strong>
+      <span>${checking ? "This usually takes a few seconds. Please wait before making another edit." : `${escapeHtml(recovery.message || "Check the saved action before making another edit. Your message has not been sent.")} Cancellation leaves any already saved changes in place.`}</span>
       <button type="button" class="secondary" data-check-pending-mutation ${checking ? "disabled" : ""}>Check saved action</button>
       <button type="button" class="secondary" data-retry-pending-mutation ${checking ? "disabled" : ""}>Retry saved action</button>
       <button type="button" class="secondary" data-cancel-pending-mutation ${checking ? "disabled" : ""}>Cancel pending action</button>`;
@@ -3012,6 +3021,7 @@ function normalizePreviewGeography(value, proposal, routeValidation, draft) {
     : new Set(draft.filter(operation => operation.type === "set_stop_order").map(operation => operation.parameters.day));
   for (const day of reorderedDays) {
     const expectedOrder = acceptedByDay.get(day);
+    // The day phase appends a moved stop to its new day unless an order row places it.
     const actualOrder = value.stops.features
       .filter((feature) => feature.properties.day === day)
       .sort((left, right) => left.properties.sequence_index - right.properties.sequence_index)
@@ -3141,17 +3151,26 @@ function normalizeRuntimeExecution(value, proposal) {
   const constraints = value.repair_request.confirmed_constraints;
   if (!constraints || !Array.isArray(constraints.must_include)
       || !Array.isArray(constraints.must_delete)) return null;
+  // A removal-only draft deletes exactly its stops and adds none; a removal next to other
+  // edits keeps the per-operation checks below and the backend's independent evaluation.
+  const removals = proposal.compiled_request.operations.filter(row => row.type === "remove_stop")
+    .map(row => row.target).sort();
+  const removalOnly = removals.length === proposal.compiled_request.operations.length;
   for (const operation of proposal.compiled_request.operations) {
-    if (operation.type === "remove_stop" && (constraints.remove_only !== true
-        || !exactStringArray(constraints.must_delete, [operation.target])
-        || (value.child_plan !== null && (value.child_plan.sequence?.includes(operation.target)
-          || !exactStringArray(value.plan_diff?.deleted_stops?.map(row => row.stop_id), [operation.target])
+    if (operation.type === "remove_stop" && value.child_plan?.sequence?.includes(operation.target)) return null;
+    if (operation.type === "remove_stop" && removalOnly && (constraints.remove_only !== true
+        || !exactStringArray(constraints.must_delete, removals)
+        || (value.child_plan !== null && (
+          !exactStringArray(value.plan_diff?.deleted_stops?.map(row => row.stop_id)?.sort(), removals)
           || value.plan_diff?.added_stops?.length !== 0 || value.plan_diff?.lodging_changes?.length !== 0)))) return null;
     if (operation.type === "replace_nearby"
         && (!constraints.must_delete.includes(operation.target)
           || !constraints.must_include.includes(operation.parameters.candidate_id))) return null;
     if (operation.type === "add_candidate"
         && !constraints.must_include.includes(operation.target)) return null;
+    if (operation.type === "remove_stop"
+        && (!constraints.must_delete.includes(operation.target)
+          || constraints.must_include.includes(operation.target))) return null;
     if (operation.type === "keep_stop" && !constraints.must_include.includes(operation.target)
         && !constraints.preserved_stop_ids?.includes(operation.target)) return null;
   }
@@ -3238,9 +3257,31 @@ async function normalizeCombinedAttributeOwnership(diff, proposal, child) {
     day_moves: ["day_move", "day"],
     duration_changes: ["duration_change", "duration"], time_window_changes: ["time_window_change", "time_window"],
     role_changes: ["role_change", "role"], reorder_changes: ["order_change", "order"], road_changes: ["road_change", "road"]};
+  const weight = strength => strength ? (policy.constraint_strength_weights[strength] ?? 1) : 1;
+  const ownedCost = (id, attribute, kind, scale) => {
+    const rules = context.attribute_constraints.filter(rule => rule.target_stop_id === id && rule.attribute === attribute);
+    const top = rules.reduce((best, rule) => Math.max(best, weight(rule.strength)), rules.length ? 0 : 1);
+    return (policy.change_type_weights[kind] ?? 1) * (rules.length ? top : 1) * scale;
+  };
+  // Rule A, as in PlanDiff: on each day, as many added stops as stops deleted from that day are
+  // free (most expensive first, ties by stop id). A free add has cost 0 and no evidence row.
+  const waivedAdds = new Set();
+  const deletedByDay = new Map();
+  for (const row of diff.deleted_stops || []) deletedByDay.set(row.day, (deletedByDay.get(row.day) ?? 0) + 1);
+  for (const [day, count] of deletedByDay) {
+    if (day === null || day === undefined) continue;
+    (diff.added_stops || []).filter(row => row.day === day)
+      .map(row => ({id: row.stop_id, cost: ownedCost(row.stop_id, "existence", "added_stop", 1)}))
+      .sort((a, b) => b.cost - a.cost || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+      .slice(0, count).forEach(row => waivedAdds.add(row.id));
+  }
   for (const [group, [kind, attribute]] of Object.entries(families)) {
     for (const row of diff[group] || []) {
       const id = attribute === "road" ? `route:${row.day}` : row.stop_id;
+      if (kind === "added_stop" && waivedAdds.has(id)) {
+        if (row.cost !== 0 || parents.has(id) || !children.has(id)) return null;
+        continue;
+      }
       const parent = parents.get(id), stop = children.get(id);
       let before, after, scale = 1;
       if (attribute === "existence") {
@@ -3288,7 +3329,6 @@ async function normalizeCombinedAttributeOwnership(diff, proposal, child) {
           && (["locked", "booked", "hard"].includes(rule.strength)
             || !["auto_with_penalty", "always"].includes(rule.relaxation_policy)))) return null;
       for (const rule of rules) consumed.add(rule.constraint_id);
-      const weight = strength => strength ? (policy.constraint_strength_weights[strength] ?? 1) : 1;
       const ranked = [...rules].sort((a, b) => weight(b.strength) - weight(a.strength)
         || (a.strength < b.strength ? 1 : a.strength > b.strength ? -1 : 0));
       const owner = ranked[0]?.strength ?? "";
@@ -3342,7 +3382,11 @@ async function normalizeCombinedRuntimeExecution(value, proposal, draft) {
       || request.user_intent !== "Review the complete staged draft as one independently evaluated child."
       || !sameJson(request.operations, value.operations) || !exactKeys(request.confirmed_constraints, [])
       || await computedStableContentHash(request) !== value.request_content_hash) return null;
-  const selection = draft.filter(operation => ["keep_stop", "replace_nearby", "add_candidate"].includes(operation.type));
+  // Every edit that is not a day move or a direct attribute or order edit runs through the selection
+  // optimizer; day moves are placed by the evaluated day phase first, as the backend does.
+  const selection = draft.filter(operation => ![
+    "move_day", "set_stop_day", "set_stop_order", "set_stop_duration", "set_stop_time_window", "set_stop_role",
+  ].includes(operation.type));
   const optimizer = value.optimizer_execution;
   if (selection.length) {
     const certificate = optimizer?.evaluation_certificate;
@@ -3480,14 +3524,75 @@ async function normalizeCombinedRuntimeExecution(value, proposal, draft) {
           || change.to_role !== stop.itinerary_role || change.to_source !== stop.itinerary_role_source) return null;
     }
   }
-  const added = selection.filter(row => row.type !== "keep_stop").map(row => row.type === "replace_nearby" ? row.parameters.candidate_id : row.target).sort();
-  const deleted = selection.filter(row => row.type === "replace_nearby").map(row => row.target).sort();
+  const added = selection.filter(row => ["replace_nearby", "add_candidate"].includes(row.type)).map(row => row.type === "replace_nearby" ? row.parameters.candidate_id : row.target).sort();
+  const deleted = selection.filter(row => ["replace_nearby", "remove_stop"].includes(row.type)).map(row => row.target).sort();
   const changedDays = diffChangedDays(diff);
   if (!sameJson(diff.added_stops.map(row => row.stop_id).sort(), added)
       || !sameJson(diff.deleted_stops.map(row => row.stop_id).sort(), deleted)
       || selection.some(row => row.type === "keep_stop" && !stops.has(row.target))
       || !changedDays || !sameJson(diff.unchanged_days, [...expectedDays.keys()].filter(day => !changedDays.includes(day)))) return null;
   return value;
+}
+
+// An ineligible preview may offer one registered replacement per unsafe stop.
+// Each offer must name a parent stop the draft leaves alone and a registered
+// candidate for exactly that stop.
+function validUnsafeStopFixes(fixes, draft) {
+  const parentTargets = new Set(state.workspace?.draft_capabilities?.parent_targets || []);
+  const replacements = new Map((state.workspace?.draft_capabilities?.candidate_choices || [])
+    .map(choice => [choice.candidate_id, choice.replaces_stop_id]));
+  const touched = new Set((draft || []).map(operation => operation.target));
+  if (!Array.isArray(fixes) || !fixes.length) return false;
+  const stops = new Set();
+  const candidates = new Set();
+  for (const fix of fixes) {
+    if (!exactKeys(fix, ["stop_id", "stop_name", "day", "candidate_id", "candidate_name"])
+        || typeof fix.stop_id !== "string" || typeof fix.candidate_id !== "string"
+        || typeof fix.stop_name !== "string" || !fix.stop_name
+        || typeof fix.candidate_name !== "string" || !fix.candidate_name
+        || !Number.isInteger(fix.day) || fix.day < 1
+        || !parentTargets.has(fix.stop_id) || touched.has(fix.stop_id)
+        || replacements.get(fix.candidate_id) !== fix.stop_id
+        || stops.has(fix.stop_id) || candidates.has(fix.candidate_id)) return false;
+    stops.add(fix.stop_id);
+    candidates.add(fix.candidate_id);
+  }
+  return true;
+}
+
+function currentUnsafeStopFixes() {
+  const proposal = state.session?.proposal;
+  if (proposal?.schema_version !== "draft-preview-v1" || proposal.state !== "ineligible") return [];
+  return validUnsafeStopFixes(proposal.unsafe_stop_fixes, state.session.draft) ? proposal.unsafe_stop_fixes : [];
+}
+
+function unsafeStopFixLabel(fixes) {
+  return fixes.map(fix => `Also replace ${fix.stop_name} with ${fix.candidate_name}`).join(" and ");
+}
+
+// The traveler's edit stays in the draft; the replacement joins it and the
+// whole draft is previewed once, so both changes are checked together.
+let unsafeStopFixActive = false;
+async function applyUnsafeStopFixes() {
+  const fixes = currentUnsafeStopFixes();
+  if (unsafeStopFixActive || !fixes.length || state.undoPending
+      || state.previewRuntime.status === "PREVIEW_RUNNING") return false;
+  unsafeStopFixActive = true;
+  document.querySelectorAll("[data-unsafe-stop-fix]").forEach(button => { button.disabled = true; });
+  try {
+    const draft = state.session.draft || [];
+    const source = draft.length && draft.every(operation => operation.source === "copilot") ? "copilot" : "map";
+    const added = await addDraft(fixes.map(fix => ({
+      type: "replace_nearby",
+      target: fix.stop_id,
+      parameters: { candidate_id: fix.candidate_id },
+    })), null, null, source);
+    if (!added) return false;
+    return await previewDraft();
+  } finally {
+    unsafeStopFixActive = false;
+    document.querySelectorAll("[data-unsafe-stop-fix]").forEach(button => { button.disabled = false; });
+  }
 }
 
 async function normalizeEvaluatedPreviewResponse(value, expected) {
@@ -3542,6 +3647,7 @@ async function normalizeEvaluatedPreviewResponse(value, expected) {
     ...(proposal?.child_plan_id === null ? ["blocking_findings"] : []),
     ...(["deterministic_repair_pipeline", "atomic_combined_independent_evaluation", "trip_replan_independent_evaluation"].includes(proposal?.execution_mode) ? ["runtime_execution"] : []),
     "decision_eligible", "ranking_eligible", "acceptance_eligible", "acceptance_blocking_code",
+    ...(proposal?.state === "ineligible" && proposal && Object.hasOwn(proposal, "unsafe_stop_fixes") ? ["unsafe_stop_fixes"] : []),
     ...((orderOnly || dayOnly) ? ["evaluation_certificate", "plan_diff"] : []),
     ...((durationOnly || timeWindowOnly) ? [
       "plan_diff", "schedule_impact", "schedule_impact_identity", "certificate_schedule_evidence",
@@ -3582,6 +3688,9 @@ async function normalizeEvaluatedPreviewResponse(value, expected) {
       || proposal.acceptance_blocking_code !== (proposal.state === "eligible" ? null : "proposal_not_eligible")) return null;
   if (!exactKeys(session.proposal, proposalKeys)
       || !sameJson(previewProposalBinding(session.proposal), previewProposalBinding(proposal))) return null;
+  if (Object.hasOwn(proposal, "unsafe_stop_fixes")
+      && (!validUnsafeStopFixes(proposal.unsafe_stop_fixes, expected.draft)
+        || !sameJson(session.proposal.unsafe_stop_fixes, proposal.unsafe_stop_fixes))) return null;
   if (proposal.execution_mode === "deterministic_repair_pipeline"
       && !normalizeRuntimeExecution(proposal.runtime_execution, proposal)) return null;
   if (proposal.execution_mode === "atomic_combined_independent_evaluation"
@@ -3878,7 +3987,7 @@ const API_ERROR_COPY = {
   snap_warning_acknowledgement_required: "Review and acknowledge the long snap before confirming this waypoint.",
   waypoint_insertion_context_mismatch: "This waypoint's route insertion context changed. Restore its selected route and try again.",
   commitment_permission_required: "This protected commitment needs an explicit permission flow that is not enabled yet. No draft was added.",
-  draft_no_effect: "Choose a value that differs from the accepted stop. No draft was added.",
+  draft_no_effect: "The trip already matches this edit, so nothing was added.",
   draft_conflicting_day_moves: "This stop already has a conflicting day change in the draft. Undo or revise that change first.",
   draft_conflicting_day_order: "The selected order conflicts with this stop's drafted day. Use the same day or revise the day change first.",
   draft_contains_non_executable_operation: "This draft contains route- or schedule-impact edits that are not enabled for full evaluation. Undo or revise those edits before running evaluated repair.",
@@ -3887,7 +3996,7 @@ const API_ERROR_COPY = {
   invalid_evaluated_preview: "The evaluated repair response did not match this exact draft, parent, route evidence, or certificate. Nothing was shown as evaluated.",
   unsupported_optimizer_mapping: "This action does not yet have an implemented optimizer mapping. No evaluated repair was run.",
   draft_optimizer_mapping_unsupported: "This draft contains an action without an implemented optimizer mapping. Remove or revise that action before previewing.",
-  draft_evaluated_operation_combination_unsupported: "An evaluated direct edit must run alone. Keep only same-day reorder, exact-duration, time-window, or itinerary-role operations before previewing.",
+  draft_evaluated_operation_combination_unsupported: "These edits cannot be previewed together. Exact durations, time windows, roles and reorders combine with keep, lock, move, remove, replacement and addition edits; remove any other edit, or any non-exact duration, before previewing.",
   draft_order_index_invalid: "Choose a valid position within the stop's accepted day.",
   duration_mode_evaluation_not_supported: "Preferred, minimum, maximum, and range duration rules remain draft only. Choose Exact to run an evaluated preview.",
   invalid_stop_duration: "Enter an exact whole-minute duration from 15 through 480. No draft was added.",
@@ -4202,15 +4311,19 @@ function renderCoreRecovery(health) {
 function renderStartupFailure(error) {
   if ($("#loading-screen")?.querySelector?.(".hosted-login")) return;
   if (isBuildMismatch(error?.code)) return renderBuildRecovery(error.code);
-  const code = error?.message === "invalid_product_health" ? "invalid_product_health" : "health_unavailable";
+  const full = error?.code === "session_capacity_reached";
+  const code = full ? error.code : error?.message === "invalid_product_health" ? "invalid_product_health" : "health_unavailable";
+  const copy = full
+    ? ["Too many trips are open right now", "Every trip workspace on this server was used within the last hour, so a new one could not be started. Return to a tab that is already open, or try again later.", "Try again"]
+    : ["Copilot could not start", "The product health endpoint did not return a valid, matching readiness contract.", "Retry readiness check"];
   $("#loading-screen").classList.add("recovery-screen");
   $("#loading-screen").innerHTML = `<section class="recovery-card" aria-labelledby="recovery-title">
     <span class="recovery-mark" aria-hidden="true">!</span>
     <p class="eyebrow">Local product recovery</p>
-    <h1 id="recovery-title">Copilot could not start</h1>
-    <p>The product health endpoint did not return a valid, matching readiness contract.</p>
+    <h1 id="recovery-title">${copy[0]}</h1>
+    <p>${copy[1]}</p>
     <code>${code}</code>
-    <button class="primary" type="button" id="retry-runtime">Retry readiness check</button>
+    <button class="primary" type="button" id="retry-runtime">${copy[2]}</button>
   </section>`;
   $("#retry-runtime").addEventListener("click", () => location.reload());
 }
@@ -4250,7 +4363,7 @@ function applyRuntimeAvailability() {
 
 function bindEvents() {
   const signOut = $("#hosted-sign-out");
-  signOut.hidden = window.PRODUCT_DEPLOYMENT?.static_frontend !== true;
+  signOut.hidden = window.PRODUCT_DEPLOYMENT?.static_frontend !== true || window.PRODUCT_DEPLOYMENT?.public_trial === true;
   if (!signOut.hidden) signOut.addEventListener("click", () => {
     signOutHosted();
     location.reload();
@@ -4295,6 +4408,7 @@ function bindEvents() {
   $("#draft-move").addEventListener("click", () => addDraft("move_day", { day: Number($("#destination-day").value) }));
   $("#draft-keep").addEventListener("click", () => addDraft("keep_stop", {}));
   $("#draft-lock").addEventListener("click", () => addDraft("lock_stop", {}));
+  $("#draft-remove").addEventListener("click", () => addDraft("remove_stop", {}));
   $("#draft-flexible").addEventListener("click", () => addDraft("mark_flexible", {}));
   $("#draft-feedback").addEventListener("click", () => addDraft(
     "route_feedback",
@@ -4306,6 +4420,12 @@ function bindEvents() {
   });
   $("#destination-day").addEventListener("change", refreshCandidateAdditionAvailability);
   $("#draft-replace").addEventListener("click", () => addDraft("replace_nearby", { candidate_id: $("#registered-candidate").value }));
+  // The fix offer appears in the chat card and the repair card; both re-render often.
+  document.addEventListener("click", (event) => {
+    if (!event.target.closest?.("[data-unsafe-stop-fix]")) return;
+    event.preventDefault();
+    applyUnsafeStopFixes();
+  });
   $("#draft-add").addEventListener("click", () => addDraft("add_candidate", { day: Number($("#destination-day").value) }, $("#registered-candidate").value));
   $("#draft-undo").addEventListener("click", undoDraft);
   $("#draft-preview").addEventListener("click", previewDraft);
@@ -4443,6 +4563,8 @@ function copilotPreviewState() {
     contentHash: plan?.content_hash || state.session?.proposal?.child_plan_content_hash || null,
     mapPlanId: state.acknowledgedPreviewPlanId,
     message: mapFailureMessage || state.previewRuntime.message || state.session?.proposal?.message || null,
+    fixLabel: state.previewRuntime.status === "PREVIEW_INELIGIBLE" && currentUnsafeStopFixes().length
+      ? unsafeStopFixLabel(currentUnsafeStopFixes()) : null,
   };
 }
 
@@ -4538,9 +4660,14 @@ function renderTrip() {
     const affected = day.states.includes("affected");
     const changed = day.states.includes("changed");
     const names = day.stops.map((stop) => stop.name).join(" · ") || "No recorded stop";
+    const dayLegs = (renderedPlan?.validated_legs?.features || []).filter((leg) => leg.properties?.day === day.day);
+    const driveMinutes = Math.round(dayLegs.reduce((total, leg) => total + (Number(leg.properties?.duration_s) || 0) / 60, 0));
+    const driveLabel = dayLegs.length
+      ? ` · ${driveMinutes >= 60 ? `${Math.floor(driveMinutes / 60)} h ${String(driveMinutes % 60).padStart(2, "0")} min` : `${driveMinutes} min`} driving${day.stops.length ? "" : " between hotels"}`
+      : "";
     return `<button type="button" class="day-card ${selected ? "is-selected" : ""} ${affected ? "is-affected" : ""}" data-day="${day.day}" data-stop="${escapeHtml(day.stops[0]?.id || "")}" aria-pressed="${selected}">
       <span class="day-number">Day ${day.day}</span>
-      <span class="day-copy"><strong>${escapeHtml(names)}</strong><span>${day.stops.length} recorded stop${day.stops.length === 1 ? "" : "s"}</span></span>
+      <span class="day-copy"><strong>${escapeHtml(names)}</strong><span>${day.stops.length} stop${day.stops.length === 1 ? "" : "s"}${escapeHtml(driveLabel)}</span></span>
       <span class="day-state" aria-label="${changed ? "Changed from accepted itinerary" : affected ? "Original disruption day" : "Recorded day"}">${changed ? "Δ" : affected ? "⚠" : "·"}</span>
     </button>`;
   }).join("");
@@ -5043,9 +5170,15 @@ function interestPlaceDataHtml(data) {
   return `<small class="interest-place-source" role="status">${escapeHtml(label + updated + note)}</small>`;
 }
 
+function interestLayerVisible() {
+  // The interest layer and its controls live on the Map view only; the Itinerary
+  // view shares the map but has no toggle and never requests estimates.
+  return state.interestRegions.enabled && state.route === "/app/map";
+}
+
 function interestMapSummaryHtml(response) {
   const view = state.interestRegions;
-  if (!view.enabled || state.mapInteraction.selectionKind === "exploratory") return "";
+  if (!interestLayerVisible() || state.mapInteraction.selectionKind === "exploratory") return "";
   if (!response) {
     const failed = view.status === "failed";
     const loading = view.status === "loading";
@@ -5076,7 +5209,7 @@ function interestMapSummaryHtml(response) {
 
 function interestExplorerHtml() {
   const view = state.interestRegions;
-  if (!view.enabled) return "";
+  if (!interestLayerVisible()) return "";
   const response = currentInterestResponse();
   const points = response?.poi_predictions || [];
   const selected = points.find(point => point.place_id === view.selectedId);
@@ -5201,7 +5334,7 @@ function operationDisplayName(type) {
     replan_trip: "Trip replan",
     route_feedback: "Route feedback",
     replace_nearby: "Replacement",
-    remove_stop: "Skipped stop",
+    remove_stop: "Removed stop",
     add_candidate: "Added candidate",
     add_custom_waypoint: "Custom stop",
     add_route_waypoint: "Route waypoint",
@@ -5376,11 +5509,13 @@ function mapInspectorHtml(geography, displayedPlan) {
         <dt>Place link</dt><dd>${placeLink}</dd></dl>${information.sources}`,
     };
     const labels = {overview: "Overview", visit: "Visit details", photos: "Photos", reviews: "Reviews", sources: "Sources"};
-    return `<section class="map-context-card destination-details ${state.destinationDetails.expanded ? "is-expanded" : ""}" aria-labelledby="map-context-title">
+    const collapsed = state.destinationCollapsed === true && !state.destinationDetails.expanded;
+    return `<section class="map-context-card destination-details ${state.destinationDetails.expanded ? "is-expanded" : ""}${collapsed ? " is-collapsed" : ""}" aria-labelledby="map-context-title">
       <header class="destination-heading"><div>
       <span class="status-pill">${selectedPlanId === displayedPlan?.plan_id ? "Selected stop" : "Original plan stop"}</span>
       <h3 id="map-context-title">${escapeHtml(stop.name)}</h3></div>
-      <button type="button" id="expand-destination-details" aria-expanded="${state.destinationDetails.expanded}" aria-controls="destination-content">${state.destinationDetails.expanded ? "Compact view" : "Expand details"}</button></header>
+      <div class="destination-heading-actions">${acceptedTarget ? '<button type="button" id="edit-stop-quick" class="primary">Edit this stop</button>' : ""}<button type="button" id="expand-destination-details" aria-expanded="${state.destinationDetails.expanded}" aria-controls="destination-content">${state.destinationDetails.expanded ? "Compact view" : "Expand details"}</button>
+      <button type="button" id="collapse-destination-details" aria-expanded="${!collapsed}" aria-controls="destination-content" title="${collapsed ? "Show the stop details" : "Hide the details to see more of the map"}">${collapsed ? "Show" : "Hide"}</button></div></header>
       <div class="destination-tabs" role="tablist" aria-label="Destination details">${Object.keys(panels).map(key => `<button type="button" role="tab" id="destination-tab-${key}" data-destination-tab="${key}" aria-controls="destination-panel-${key}" aria-selected="${state.destinationDetails.tab === key}" tabindex="${state.destinationDetails.tab === key ? "0" : "-1"}">${labels[key]}</button>`).join("")}</div>
       <div class="destination-content" id="destination-content">${Object.entries(panels).map(([key, html]) => `<section role="tabpanel" id="destination-panel-${key}" aria-labelledby="destination-tab-${key}" tabindex="0" ${state.destinationDetails.tab === key ? "" : "hidden"}>${html}</section>`).join("")}</div>
     </section>`;
@@ -5483,7 +5618,7 @@ function mapInspectorHtml(geography, displayedPlan) {
     <h3 id="map-context-title">${state.mapInteraction.mode === "edit" ? "Choose a map target" : "Inspect the itinerary"}</h3>
     <p>${state.mapInteraction.mode === "edit"
       ? "Select a stop or route leg, or click empty map space to place a non-executable exploratory pin."
-      : "Select a stop or validated route leg. Switch to Edit mode before placing an exploratory pin."}</p>
+      : "Click a stop or route leg for details, or ask the Copilot to change the trip."}</p>
   </section>`;
 }
 
@@ -5577,6 +5712,10 @@ function renderMap() {
   const proposalEligible = state.session.proposal?.schema_version === "draft-preview-v1"
     && state.session.proposal?.state === "eligible"
     && Boolean(state.session.proposal?.child_plan_id);
+  // Show the next step where the traveler is looking. The button stays
+  // disabled until the map has drawn this exact preview; acceptance still
+  // asks for explicit confirmation.
+  const inlineAcceptReady = proposalEligible && state.session.proposal?.acceptance_eligible === true;
   const selectedAlternative = geographyReady ? geography.plans?.find(
     (plan) => plan.plan_id === activeAlternativeId() && plan.plan_id !== accepted?.plan_id,
   ) : null;
@@ -5674,11 +5813,12 @@ function renderMap() {
     ${mapInspectorHtml(geography, displayed)}
     ${candidateExplorerHtml()}
     ${interestMapSummaryHtml(interest)}
-    <div class="draft-bar">
+    <div class="draft-bar${draftCount || state.previewRuntime.status === "PREVIEW_RUNNING" ? "" : " is-idle"}">
       <strong>${draftCount} draft ${draftCount === 1 ? "change" : "changes"}</strong>
-      <span>${state.previewRuntime.status === "PREVIEW_RUNNING" ? "Generating and evaluating the repair. Your saved itinerary is unchanged." : routeCheckedOnly ? "Route-checked draft; evaluated repair is not enabled for arbitrary waypoints yet." : proposalEligible ? `Evaluated ${escapeHtml(state.session.proposal.evaluation_status || state.session.proposal.eligibility || "proposal")} certificate is current for this draft.` : draftCount && impactCurrent ? impactBlockerLabel ? escapeHtml(impactBlockerLabel) : `${impactSummary.evaluated_executable_count} evaluated-preview capable · ${impactSummary.draft_only_count} draft only · not certified.` : draftCount ? "Checking server-owned draft impact; evaluation is disabled until it resolves." : state.mapInteraction.mode === "edit" ? "Map clicks remain exploratory until road checking and explicit confirmation." : "Select a stop or road-validated route leg."}</span>
+      <span>${state.previewRuntime.status === "PREVIEW_RUNNING" ? "Checking the change on real roads and the weather. Your current trip stays on the map until the check finishes." : routeCheckedOnly ? "Route-checked draft; evaluated repair is not enabled for arbitrary waypoints yet." : proposalEligible ? (inlineAcceptReady ? "The change passed every check and is shown on the map. Accept it to update your trip." : "The change passed every check and is shown on the map.") : draftCount && impactCurrent ? impactBlockerLabel ? escapeHtml(impactBlockerLabel) : `${impactSummary.evaluated_executable_count} evaluated-preview capable · ${impactSummary.draft_only_count} draft only · not certified.` : draftCount ? "Checking what this change affects…" : state.mapInteraction.mode === "edit" ? "Map clicks remain exploratory until road checking and explicit confirmation." : "Pick a stop or route on the map, or ask the Copilot for a change."}</span>
       <button type="button" id="inline-undo" ${draftCount && !state.undoPending ? "" : "disabled"}>Undo latest draft</button>
-      <button type="button" id="inline-preview" class="primary" ${draftCount && evaluatedPreviewReady && state.previewRuntime.status !== "PREVIEW_RUNNING" ? "" : `disabled title="${state.previewRuntime.status === "PREVIEW_RUNNING" ? "Preview request in progress" : draftCount ? escapeHtml(impactBlockerLabel || "This draft includes non-executable or not-yet-classified operations") : "Add a draft before preview"}"`}>${state.previewRuntime.status === "PREVIEW_RUNNING" ? "Preview running…" : "Preview repair"}</button>
+      <button type="button" id="inline-preview" class="${inlineAcceptReady ? "" : "primary"}" ${draftCount && evaluatedPreviewReady && state.previewRuntime.status !== "PREVIEW_RUNNING" ? "" : `disabled title="${state.previewRuntime.status === "PREVIEW_RUNNING" ? "Preview request in progress" : draftCount ? escapeHtml(impactBlockerLabel || "This draft includes non-executable or not-yet-classified operations") : "Add a draft before preview"}"`}>${state.previewRuntime.status === "PREVIEW_RUNNING" ? "Preview running…" : "Preview repair"}</button>
+      ${inlineAcceptReady ? `<button type="button" id="inline-accept" class="primary" ${previewCanBeAccepted() ? "" : 'disabled title="Waiting for the map to show this change"'}>Accept change…</button>` : ""}
     </div>
   </div>${yosemiteGuide}${interestExplorerHtml()}`;
   $("#open-yosemite-guide")?.addEventListener("click",()=>$("#yosemite-guide")?.scrollIntoView({block:"start"}));
@@ -5701,6 +5841,7 @@ function renderMap() {
     beginCustomWaypointRelocation(button.dataset.relocateWaypoint);
   }));
   $("#inspect-edit-stop")?.addEventListener("click", openMapEdit);
+  $("#edit-stop-quick")?.addEventListener("click", openMapEdit);
   const destinationTabs = $$("[data-destination-tab]");
   const selectDestinationTab = key => {
     state.destinationDetails.tab = key;
@@ -5729,6 +5870,13 @@ function renderMap() {
     $(".destination-details").classList.toggle("is-expanded", state.destinationDetails.expanded);
     event.currentTarget.setAttribute("aria-expanded", String(state.destinationDetails.expanded));
     event.currentTarget.textContent = state.destinationDetails.expanded ? "Compact view" : "Expand details";
+  });
+  $("#collapse-destination-details")?.addEventListener("click", event => {
+    // The choice carries over to the next selected stop, so the map stays clear.
+    state.destinationCollapsed = state.destinationCollapsed !== true;
+    $(".destination-details").classList.toggle("is-collapsed", state.destinationCollapsed);
+    event.currentTarget.setAttribute("aria-expanded", String(!state.destinationCollapsed));
+    event.currentTarget.textContent = state.destinationCollapsed ? "Show" : "Hide";
   });
   $("#prepare-replacement-candidates")?.addEventListener("click", prepareReplacementDiscovery);
   $("#find-route-candidates")?.addEventListener("click", fetchPoiCandidates);
@@ -5814,6 +5962,7 @@ function renderMap() {
   $("#use-candidate-replacement")?.addEventListener("click", useSelectedCandidateReplacement);
   $("#inline-undo").addEventListener("click", undoDraft);
   $("#inline-preview").addEventListener("click", previewDraft);
+  $("#inline-accept")?.addEventListener("click", () => submitAcceptance("accept_repair"));
   $("#retry-preview-map")?.addEventListener("click", (event) => {
     if (state.mapRecoveryPending) return;
     const runtimeRetry = $("#retry-map-runtime");
@@ -5861,7 +6010,7 @@ function renderMap() {
     poiCandidates: state.poiDiscovery.response?.candidates || [],
     selectedCandidateId: state.poiDiscovery.selectedCandidateId,
     showPoiCandidates: state.poiDiscovery.showLayer,
-    interestRegions: currentInterestResponse(),
+    interestRegions: interestLayerVisible() ? currentInterestResponse() : null,
     interestViewContext: state.interestRegions.enabled ? {
       stop_id: state.interestRegions.focusStopId,
       radius_km: state.interestRegions.radiusKm,
@@ -5909,7 +6058,7 @@ function updateGeographicMapStatus(status, expectedPlan = activeRenderPlan()) {
     }
   };
   element.dataset.mapStatusCode = status.code || "unknown";
-  element.classList.remove("is-warning", "is-error");
+  element.classList.remove("is-warning", "is-error", "is-info");
   const stage = element.closest(".map-stage");
   const proposalPlan = activeProposalPlan();
   const previewRunning = state.previewRuntime.status === "PREVIEW_RUNNING";
@@ -5978,17 +6127,23 @@ function updateGeographicMapStatus(status, expectedPlan = activeRenderPlan()) {
     }
     if (proposalPlan && !previewRunning && state.acknowledgedPreviewPlanId !== renderedPlan.plan_id) {
       state.acknowledgedPreviewPlanId = renderedPlan.plan_id;
-      toast("Preview ready. The itinerary and map now show the same evaluated child plan.");
+      toast("Preview ready. The map shows the proposed change; accept it if it looks right.");
     }
     notifyPreviewChanged();
     updateAcceptanceControl();
     const notices = [];
-    if (status.basemapOverviewOnly) notices.push("Overview basemap: this route extends beyond local detailed map coverage. Roads and stop positions are verified; local street detail is limited.");
     if (status.gapCount) notices.push(`${status.gapCount} required route connection${status.gapCount === 1 ? " is" : "s are"} shown as an explicit unvalidated gap.`);
-    if (!notices.length) {
+    if (!notices.length && status.basemapOverviewOnly) {
+      // Coverage is a caveat, not a problem: keep it as a small note so the
+      // route stays visible. Roads and stop positions are still verified.
+      element.hidden = false;
+      element.classList.add("is-info");
+      element.textContent = "Overview map: street detail is limited here. Roads and stops are verified.";
+    } else if (!notices.length) {
       element.textContent = "Map ready with loaded local tiles and road-validated route layers.";
       element.hidden = true;
     } else {
+      if (status.basemapOverviewOnly) notices.push("Street detail is limited outside the local map area.");
       element.hidden = false;
       element.classList.add("is-warning");
       element.textContent = notices.join(" ");
@@ -6329,9 +6484,13 @@ function updateAcceptanceControl() {
   if (control) control.disabled = !previewCanBeAccepted();
 }
 
-async function submitAcceptance(decisionType) {
-  if (pendingSelection && !(await pendingSelection)) return toast("Selection could not be updated. No acceptance was sent.", true);
+async function submitAcceptance(decisionType, { targetDecisionId = null, undo = false } = {}) {
+  // "undo" marks a keep_original or rollback that the user asked for as an undo
+  // of their last accepted change; it only changes the wording of the dialog.
+  if (pendingSelection && !(await pendingSelection)) { toast("Selection could not be updated. No acceptance was sent.", true); return false; }
   const acceptRepair = decisionType === "accept_repair";
+  const rollback = decisionType === "rollback_to_eligible_plan";
+  if (rollback && !/^decision_[0-9a-f]{32}$/.test(String(targetDecisionId))) return false;
   if (acceptRepair && !previewCanBeAccepted()) {
     toast("Wait for the eligible preview to finish rendering before accepting it.", true);
     return;
@@ -6346,8 +6505,10 @@ async function submitAcceptance(decisionType) {
   const childContentHash = state.session.proposal?.child_plan_content_hash;
   $("#acceptance-message").textContent = acceptRepair
     ? "Accept this independently evaluated repair as the durable trip plan?"
+    : rollback ? "Undo your last accepted change and go back to the trip you had before it?"
+    : undo ? "Undo your last accepted change and go back to the original trip?"
     : "Keep the immutable original plan as the durable trip plan?";
-  $("#acceptance-confirm").textContent = acceptRepair ? "Accept repair" : "Keep original";
+  $("#acceptance-confirm").textContent = acceptRepair ? "Accept repair" : undo || rollback ? "Undo change" : "Keep original";
   dialog.dataset.decision = acceptRepair ? "accept" : "keep";
   dialog.returnValue = "cancel";
   dialog.dataset.submitting = "true";
@@ -6365,9 +6526,11 @@ async function submitAcceptance(decisionType) {
       toast("The trip or preview changed while confirmation was open. Review it and confirm again.", true);
       return;
     }
-    const confirmation = acceptRepair ? "accept_evaluated_repair" : "keep_original_plan";
-    const endpoint = acceptRepair ? "accept" : "keep-original";
-    const payload = await api(`/api/sessions/${encodeURIComponent(sessionId)}/${endpoint}`, {
+    const confirmation = acceptRepair ? "accept_evaluated_repair" : rollback ? "rollback_to_prior_decision" : "keep_original_plan";
+    const endpoint = acceptRepair ? "accept" : rollback ? "rollback" : "keep-original";
+    const path = rollback
+      ? `acceptance-decisions/${encodeURIComponent(targetDecisionId)}/rollback` : endpoint;
+    const payload = await api(`/api/sessions/${encodeURIComponent(sessionId)}/${path}`, {
       method: "POST",
       body: {
         expected_revision: revision,
@@ -6389,12 +6552,73 @@ async function submitAcceptance(decisionType) {
     renderAll();
     toast(acceptRepair
       ? "Evaluated repair accepted. The immutable plan pointer and decision ledger were updated."
+      : undo || rollback ? "Your last accepted change was undone. The decision was recorded."
       : "Original plan kept. The durable decision was recorded.");
+    return true;
   } catch (error) {
     if (!(error.status === 409 && error.code === "stale_session_revision" && await refreshStaleWorkspace(error))) toast(error.message, true);
+    return false;
   } finally {
     delete dialog.dataset.submitting;
   }
+}
+
+// The plan in force before the current accepted decision. Undoing goes back to
+// it: the original plan through keep_original, a later plan through a rollback
+// to the decision that selected it. Returns null when there is nothing to undo.
+function undoAcceptanceTarget(history) {
+  const pointer = history?.pointer;
+  const decisions = Array.isArray(history?.decisions) ? history.decisions : [];
+  if (!pointer?.decision_id || pointer.accepted_plan_id === pointer.original_plan_id) return null;
+  const current = decisions.find((decision) => decision.decision_id === pointer.decision_id);
+  if (!current?.previous_plan_id) return null;
+  if (current.previous_plan_id === pointer.original_plan_id) return { decisionType: "keep_original", targetDecisionId: null };
+  const target = decisions.filter((decision) => decision.decision_id !== current.decision_id
+    && decision.selected_plan_id === current.previous_plan_id).at(-1);
+  return target ? { decisionType: "rollback_to_eligible_plan", targetDecisionId: target.decision_id } : null;
+}
+
+// True while the accepted trip came from a decision and is not the original
+// plan. (The workspace pointer does not carry original_plan_id; the map does.)
+function acceptedChangeCanBeUndone() {
+  const pointer = state.workspace.accepted_plan_pointer;
+  const original = state.workspace.geography?.plans?.find((plan) => plan.role === "original");
+  return Boolean(pointer?.decision_id && original?.plan_id && pointer.accepted_plan_id !== original.plan_id);
+}
+
+// Returns "done", "cancelled" or "nothing".
+async function undoLastAcceptedChange() {
+  if (!acceptedChangeCanBeUndone()) return "nothing";
+  let history;
+  try {
+    history = await api(`/api/sessions/${encodeURIComponent(state.session.session_id)}/acceptance-decisions`);
+  } catch (error) {
+    toast(error.message, true);
+    return "cancelled";
+  }
+  const target = undoAcceptanceTarget(history);
+  if (!target) return "nothing";
+  const done = await submitAcceptance(target.decisionType, { targetDecisionId: target.targetDecisionId, undo: true });
+  return done ? "done" : "cancelled";
+}
+
+// Chat "undo that": first the change that is not accepted yet, then the last
+// accepted change (which asks the user to confirm). Returns the reply to show.
+async function undoLastChangeFromChat() {
+  const draft = Array.isArray(state.session.draft) ? state.session.draft : [];
+  if (draft.length) {
+    const before = draft.length;
+    if (draft.every((operation) => operation?.source === "copilot")) await clearCopilotDraft();
+    else await undoDraft();
+    const after = Array.isArray(state.session.draft) ? state.session.draft.length : before;
+    const removed = before - after;
+    if (removed <= 0) return "Nothing was undone. The change you have not accepted yet is still staged. Use Undo on the trip page.";
+    return `Undone. I removed ${removed === 1 ? "the change" : `${removed} changes`} you had not accepted yet. Your accepted trip is unchanged.`;
+  }
+  const result = await undoLastAcceptedChange();
+  if (result === "done") return "Undone. Your trip is back to how it was before your last accepted change.";
+  if (result === "nothing") return "There is nothing to undo. No change is staged, and your trip is the original plan.";
+  return "Nothing was undone. Your accepted trip stays as it is.";
 }
 function renderRepair() {
   const issue = state.workspace.issue;
@@ -6409,6 +6633,10 @@ function renderRepair() {
     && acceptedBaseline?.content_hash === state.workspace.accepted_plan_pointer.accepted_plan_content_hash
     && planPresentationEvidence(acceptedBaseline).certificateId;
   const acceptedChild = !proposal && hasAcceptedRepair && activeRenderPlan()?.plan_id === acceptedBaseline.plan_id;
+  // The issue is resolved once none of its target stops is in the accepted trip.
+  const acceptedStopNames = new Set((acceptedBaseline?.stops?.features || []).map((feature) => feature.properties?.name));
+  const issueResolved = Boolean(hasAcceptedRepair) && Array.isArray(issue?.targets) && issue.targets.length > 0
+    && issue.targets.every((name) => typeof name === "string" && !acceptedStopNames.has(name));
   const displayed = activeRenderPlan();
   const hasRenderedRepair = hasAcceptedRepair || (eligible && displayed?.plan_id === proposal.child_plan_id
     && displayed?.content_hash === proposal.child_plan_content_hash);
@@ -6421,37 +6649,40 @@ function renderRepair() {
   const repairFacts = (evaluated || registered) && repairPlan?.plan_id === proposal?.child_plan_id
     && repairPlan?.content_hash === proposal?.child_plan_content_hash ? planPresentationEvidence(repairPlan) : null;
   const assessment = repairFacts?.assessment;
-  const statusLabel = eligible ? "Evaluated eligible proposal" : evaluated ? "Evaluated ineligible proposal" : unevaluated ? "No independent evaluation" : acceptedChild ? "Accepted evaluated itinerary" : registered ? "Registered fixture proposal" : "Preview required";
+  const statusLabel = eligible ? "Checked · ready to accept" : evaluated ? "Checked · cannot be accepted" : unevaluated ? "Not checked" : acceptedChild ? "Your accepted trip" : registered ? "Registered fixture proposal" : "Preview needed";
   const repairTitle = eligible ? "Evaluated draft repair" : evaluated ? "No eligible draft repair" : unevaluated ? "Preview did not produce an evaluated child" : acceptedChild ? "Accepted repair is displayed" : registered ? "Registered repair fixture" : "Recommendation — not applied";
   const repairBody = unevaluated
     ? `<ul>${(proposal.blocking_findings || []).map((finding) => `<li>${escapeHtml(humanLabel(finding.code))}: ${escapeHtml(finding.origin_id || "")} ${finding.destination_id ? `→ ${escapeHtml(finding.destination_id)}` : ""}. ${escapeHtml(finding.corrective_action)}</li>`).join("")}</ul><p>The staged draft is retained. The accepted itinerary and map have not been replaced.</p>`
-    : acceptedChild ? `<p>The saved accepted child is the displayed itinerary. Its metrics and certificate come from the immutable acceptance snapshot.</p>`
+    : acceptedChild ? `<p>This is your accepted trip. Its numbers come from the saved check that was done when you accepted it.</p>`
     : !evaluated && !registered
-    ? `<p>This registered recommendation is not the displayed itinerary. Run Preview repair to generate and evaluate your draft before accepting any changes.</p>`
+    ? `<p>This suggested fix is not on your trip yet. Ask the Copilot for a change, or use Preview repair, to check it on the map before you accept anything.</p>`
     : repair ? `
       <p>${escapeHtml(repair.result)}</p>
       <ul class="change-list">
-        <li>${repair.changed.affected_day_count} affected day</li>
-        <li>${repair.permissions.booked_change_count} booked changes</li>
-        <li>${repair.permissions.locked_change_count} locked changes</li>
+        <li>${repair.changed.affected_day_count} day${repair.changed.affected_day_count === 1 ? "" : "s"} changed</li>
+        ${repair.permissions.booked_change_count || repair.permissions.locked_change_count
+          ? `<li>${repair.permissions.booked_change_count} booked and ${repair.permissions.locked_change_count} locked stop${repair.permissions.booked_change_count + repair.permissions.locked_change_count === 1 ? "" : "s"} changed</li>`
+          : "<li>No booked or locked stop changed</li>"}
         <li>${assessment ? `Saved weather mean change: ${assessment.weather.comparable
           ? `${assessment.weather.mean_change > 0 ? "+" : ""}${Number(assessment.weather.mean_change.toFixed(4))}`
           : "Unavailable; saved coverage or reference context is not comparable"}`
-          : repairFacts && !repairFacts.certificateId ? "Contextual risk delta: Unavailable"
-          : `Contextual risk delta: ${formatMetric(repair.tradeoffs.weather_risk_delta)}`}</li>
+          : repairFacts && !repairFacts.certificateId ? "Weather risk change: Unavailable"
+          : `Weather risk change: ${formatMetric(repair.tradeoffs.weather_risk_delta)}`}</li>
       </ul>` : `<p>The evaluated draft produced no eligible child. Reason: ${escapeHtml(proposal?.reason || "Unavailable")}</p>`;
   const issueCard = `<article class="issue-card">
-    <h3>${hasRenderedRepair ? "Original repair context" : "Issue detected · Registered weather disruption"}</h3>
-    <p>${escapeHtml(issue.summary)}</p>
+    <h3>${issueResolved ? "Original issue · resolved" : hasRenderedRepair ? "Original repair context" : "Issue detected"}</h3>
+    ${issueResolved ? `<p>Resolved in your accepted trip: ${escapeHtml(issue.targets.join(", "))} ${issue.targets.length === 1 ? "is" : "are"} no longer on it.</p><p class="truth-note">Original issue: ${escapeHtml(issue.summary)}</p>` : `<p>${escapeHtml(issue.summary)}</p>`}
   </article>`;
   $("#repair-panel").innerHTML = `
-    <span class="eyebrow">Repair review</span>
-    <h2 id="repair-heading">Decision workspace</h2>
+    <span class="eyebrow">Trip changes</span>
+    <h2 id="repair-heading">Review the change</h2>
     <span class="status-pill ${eligible || registered ? "success" : "warning"}">${escapeHtml(statusLabel)}</span>
     ${datedDetails ? "" : issueCard}
     <article class="repair-card">
       ${datedDetails || `<h3>${repairTitle}</h3>
-      ${proposal?.message ? `<p class="truth-note">${escapeHtml(proposal.message)}</p>` : ""}
+      ${proposal?.message && !eligible ? `<p class="truth-note">${escapeHtml(proposal.message)}</p>` : ""}
+      ${!eligible && currentUnsafeStopFixes().length ? `<button type="button" class="primary" data-unsafe-stop-fix>${escapeHtml(unsafeStopFixLabel(currentUnsafeStopFixes()))}</button>` : ""}
+      ${eligible ? "<p>The proposed trip passed the road, weather and schedule checks. The map shows it now.</p>" : ""}
       ${repairBody}
       ${evaluatedEditEvidenceHtml(proposal)}`}
     </article>
@@ -6460,16 +6691,30 @@ function renderRepair() {
       <button id="compare-repair">Compare alternatives</button>
       <button id="review-evidence">${datedDetails ? "View repair details and visit times" : "Review evidence"}</button>
       <button id="keep-original">Keep original</button>
+      ${!proposal && acceptedChangeCanBeUndone()
+        ? '<button id="undo-accepted">Undo last accepted change</button>' : ""}
     </div>
     ${datedDetails ? `${issueCard}${evaluatedEditEvidenceHtml(proposal)}` : ""}
-    <p class="truth-note">Accept and Keep original require explicit confirmation. Decisions append to the durable ledger and atomically update the accepted-plan pointer; immutable plan artifacts are never overwritten. Rollback remains a separate audited action.</p>`;
+    <p class="truth-note">Accepting a change or keeping the original always asks you to confirm first, and you can roll a decision back later.</p>
+    <details class="decision-detail"><summary>How decisions are saved</summary><p>Decisions append to the durable ledger and atomically update the accepted-plan pointer; immutable plan artifacts are never overwritten. Rollback remains a separate audited action.</p></details>`;
   $("#compare-repair").addEventListener("click", () => navigate("/app/compare"));
   $("#review-evidence").addEventListener("click", () => navigate("/app/evidence"));
   $("#accept-repair").addEventListener("click", () => submitAcceptance("accept_repair"));
   $("#keep-original").addEventListener("click", () => submitAcceptance("keep_original"));
+  $("#undo-accepted")?.addEventListener("click", () => { void undoLastAcceptedChange(); });
+}
+
+// The draft-bar Accept follows the same readiness as the panel's Accept: it
+// is enabled only while the map shows this exact eligible preview.
+function syncInlineAccept() {
+  const inlineAccept = $("#inline-accept");
+  if (!inlineAccept) return;
+  inlineAccept.disabled = !previewCanBeAccepted();
+  inlineAccept.title = inlineAccept.disabled ? "Waiting for the map to show this change" : "";
 }
 
 function renderContextPanel() {
+  syncInlineAccept();
   if (state.route === "/app/map") return renderMapContextPanel();
   if (state.route === "/app/repairs") return renderDraftContextPanel();
   if (state.route === "/app/compare") return renderCompareContextPanel();
@@ -6594,7 +6839,8 @@ function renderMetrics() {
     assessment ? "Source: saved plan context. Acceptance is a separate decision." : scope,
   ] : [missingNote], findings);
   const metrics = [
-    ["Route time", routeMinutes === null ? "Unavailable" : `${formatMetric(routeMinutes)} min`, routeMinutes === null ? "Complete road duration evidence is missing." : "Exact road-evidence duration"],
+    ["Route time", routeMinutes === null ? "Unavailable" : Math.round(routeMinutes) >= 60
+      ? `${Math.floor(Math.round(routeMinutes) / 60)} h ${String(Math.round(routeMinutes) % 60).padStart(2, "0")} min` : `${formatMetric(routeMinutes)} min`, routeMinutes === null ? "Complete road duration evidence is missing." : "Exact road-evidence duration"],
     ["Contextual risk delta", risk == null ? "Unavailable" : formatMetric(risk), risk == null ? missingNote : "Legacy contextual-risk change; not an exposure mean.", disclosure("Risk source", [risk == null ? missingNote : scope, "This legacy value is a change in the saved contextual-risk metric, not a probability or current forecast."])],
     ["Preservation", preservation == null ? "Unavailable" : `${Math.round(preservation * 100)}%`, preservation == null ? missingNote : "Stop retention; attribute changes may still occur."],
     ["Edit cost", facts.weightedEditCost == null ? "Unavailable" : `${formatMetric(facts.weightedEditCost)} points`, facts.weightedEditCost == null ? missingNote : "Weighted change points, not money."],
@@ -6631,7 +6877,7 @@ function renderMetrics() {
   strip.dataset.planContentHash = plan?.content_hash || "";
   strip.dataset.evaluationId = facts.certificateId || "";
   strip.dataset.assessmentHash = assessment?.content_hash || "";
-  strip.innerHTML = metrics.map(([label, value, note, details]) => `<div class="metric" data-plan-id="${escapeHtml(plan?.plan_id || "")}" data-plan-content-hash="${escapeHtml(plan?.content_hash || "")}"><span>${label}</span><strong>${escapeHtml(value)}</strong><small>${escapeHtml(note)}</small>${details || ""}</div>`).join("");
+  strip.innerHTML = metrics.map(([label, value, note, details]) => `<div class="metric${["Unavailable", "Not evaluated"].includes(value) ? " is-empty" : ""}" data-plan-id="${escapeHtml(plan?.plan_id || "")}" data-plan-content-hash="${escapeHtml(plan?.content_hash || "")}"><span>${label}</span><strong>${escapeHtml(value)}</strong><small>${escapeHtml(note)}</small>${details || ""}</div>`).join("");
 }
 
 function evaluatedProposalCompareContext() {
@@ -7067,6 +7313,14 @@ function roleCapabilityNote(role) {
   return `<p class="typed-capability-note is-draft-only" data-role-capability-note>This structural role remains draft only; evaluated repair is unavailable (${escapeHtml(humanLabel(semantics.blocking_code))}).</p>`;
 }
 
+// The typed day form stages the evaluated cross-day move when the server keeps
+// set_stop_day draft-only, so the visible "Move to day" control is never a dead end.
+function dayEditType() {
+  return typedEditCapability("set_stop_day")?.enabled !== true && operationEnabled("move_day")
+    ? "move_day"
+    : "set_stop_day";
+}
+
 function typedCapabilityNote(type) {
   const capability = typedEditCapability(type);
   if (!capability) return '<p class="typed-capability-note is-blocked">Capability contract unavailable. Restart the local product.</p>';
@@ -7123,9 +7377,12 @@ function stopTypedEditorHtml(stop, properties) {
   const currentOrder = Number.isInteger(properties?.sequence_index)
     ? Math.max(0, properties.sequence_index - 1)
     : 0;
-  const currentDayStopCount = state.workspace.timeline.find(
-    (day) => day.day === currentDay,
-  )?.stops?.length || 0;
+  // Count the accepted plan's stops: the order form edits the accepted day, and
+  // the workspace timeline still describes the original trip after an accept.
+  const acceptedStops = acceptedPlan(activeGeography())?.stops?.features;
+  const currentDayStopCount = Array.isArray(acceptedStops)
+    ? acceptedStops.filter((feature) => Number(feature.properties?.day) === currentDay).length
+    : state.workspace.timeline.find((day) => day.day === currentDay)?.stops?.length || 0;
   const commitmentCapability = typedEditCapability("set_stop_commitment");
   const attributeCapability = typedEditCapability("set_attribute_constraint");
   return `<div class="typed-editor" data-editor-kind="stop">
@@ -7138,7 +7395,7 @@ function stopTypedEditorHtml(stop, properties) {
         <p class="field-help">This role records the stop's trip-specific user-declared use. It does not change the PlaceEntity identity or categories, infer semantic fit, create a recommendation, or affect the route and schedule for supported visit roles. Origin and destination change the global trip endpoints and require a complete evaluated route.</p>
         ${roleCapabilityNote(properties?.itinerary_role ?? "")}<button type="submit">Save role draft</button>
       </form>
-      <form class="typed-operation-form" data-typed-operation="set_stop_day" data-current-day="${currentDay}">
+      <form class="typed-operation-form" data-typed-operation="${dayEditType()}" data-current-day="${currentDay}">
         <label>Move to day<select name="day">${state.workspace.timeline.map((day) => `<option value="${day.day}" ${day.day === currentDay ? "selected" : ""}>Day ${day.day}</option>`).join("")}</select></label>
         <p class="field-help">The stop is appended after the remaining stops on the chosen day. Preview repair recalculates the roads and checks the full itinerary. Missing road evidence blocks preview; an evaluated result can still be ineligible.</p>
         ${typedCapabilityNote("set_stop_day")}<button type="submit">Save day draft</button>
@@ -7313,7 +7570,7 @@ function typedOperationParameters(form, type) {
     const role = form.elements.role.value;
     return TYPED_EDIT_VOCABULARIES.stop_roles.includes(role) ? { role } : null;
   }
-  if (type === "set_stop_day") return { day: Number(form.elements.day.value) };
+  if (type === "set_stop_day" || type === "move_day") return { day: Number(form.elements.day.value) };
   if (type === "set_stop_order") return {
     day: Number(form.elements.day.value),
     sequence_index: Number(form.elements.sequence_position.value) - 1,
@@ -7366,7 +7623,7 @@ async function submitTypedOperation(event) {
   event.preventDefault();
   const form = event.currentTarget;
   const type = form.dataset.typedOperation;
-  const capability = typedEditCapability(type);
+  const capability = type === "move_day" ? { enabled: operationEnabled("move_day") } : typedEditCapability(type);
   if (!capability?.enabled) {
     toast(`This edit is unavailable: ${humanLabel(capability?.blocking_code)}.`, true);
     return;
@@ -7385,7 +7642,7 @@ async function submitTypedOperation(event) {
     toast("Review the typed values. No draft was added.", true);
     return;
   }
-  if (type === "set_stop_day" && parameters.day === Number(form.dataset.currentDay)) {
+  if ((type === "set_stop_day" || type === "move_day") && parameters.day === Number(form.dataset.currentDay)) {
     toast("Choose a different day. No draft was added.", true);
     return;
   }
@@ -7414,7 +7671,8 @@ function bindTypedEditSurface() {
     const type = form.dataset.typedOperation;
     const submit = form.querySelector('button[type="submit"]');
     if (!submit) return;
-    const intrinsicDisabled = submit.disabled || !typedEditCapability(type)?.enabled;
+    const intrinsicDisabled = submit.disabled
+      || !(type === "move_day" ? operationEnabled("move_day") : typedEditCapability(type)?.enabled);
     const originalTitle = submit.title;
     const updateCombination = () => {
       const parameters = type === "set_stop_duration" ? { duration: { mode: form.elements.duration_mode?.value } } : {};
@@ -8217,6 +8475,7 @@ function refreshMapEditDialog() {
   $("#draft-keep").disabled = !selectedParent || !operationEnabled("keep_stop");
   $("#draft-move").disabled = !selectedParent || !operationEnabled("move_day");
   $("#draft-lock").disabled = !selectedParent || !operationEnabled("lock_stop");
+  $("#draft-remove").disabled = !selectedParent || !operationEnabled("remove_stop");
   $("#draft-flexible").disabled = !selectedParent || !operationEnabled("mark_flexible");
   $("#draft-feedback").disabled = !operationEnabled("route_feedback");
   $("#draft-replace").disabled = !selectedParent || !candidateSelect.value
@@ -8224,7 +8483,7 @@ function refreshMapEditDialog() {
   refreshCandidateAdditionAvailability();
   for (const [id, type] of Object.entries({ "draft-keep":"keep_stop", "draft-move":"move_day",
     "draft-lock":"lock_stop", "draft-flexible":"mark_flexible", "draft-feedback":"route_feedback",
-    "draft-replace":"replace_nearby", "draft-add":"add_candidate" })) {
+    "draft-replace":"replace_nearby", "draft-add":"add_candidate", "draft-remove":"remove_stop" })) {
     if (draftCombinationBlocker([...state.session.draft, { type }])) {
       $(`#${id}`).disabled = true;
       $(`#${id}`).title = "This action cannot be combined with the staged direct edit. Preview and accept, or undo, that edit first.";
@@ -8356,7 +8615,7 @@ function installDraftMutationSession(nextSession, payload = null) {
   interaction.selectionKind = stop ? "stop" : leg ? "route_leg" : null;
 }
 
-async function addDraft(type, parameters, explicitTarget, source = "map") {
+async function addDraft(type, parameters, explicitTarget, source = "map", outcome = null) {
   if (pendingSelection && !(await pendingSelection)) {
     toast("Selection could not be updated. No draft was added.", true);
     return false;
@@ -8391,14 +8650,30 @@ async function addDraft(type, parameters, explicitTarget, source = "map") {
     renderAll();
     if ($("#map-edit-dialog").open) refreshMapEditDialog();
     return true;
-  } catch (error) { if (!(error.status === 409 && error.code === "stale_session_revision" && await refreshStaleWorkspace(error))) toast(error.message, true); return false; }
+  } catch (error) {
+    if (outcome) outcome.code = error.code || null;
+    if (!(error.status === 409 && error.code === "stale_session_revision" && await refreshStaleWorkspace(error))) toast(error.message, true);
+    return false;
+  }
 }
 
 async function addCopilotDraft(intent) {
+  // The chat reads why staging failed: an edit the plan already matches is an
+  // answer ("nothing to change"), not a failure.
+  const outcome = { code: null };
+  state.lastDraftErrorCode = null;
+  try {
+    return await addCopilotDraftOperations(intent, outcome);
+  } finally {
+    state.lastDraftErrorCode = outcome.code;
+  }
+}
+
+async function addCopilotDraftOperations(intent, outcome) {
   if (Array.isArray(intent)) {
     const operations = intent.map(item => copilotOperationForIntent(item));
     if (operations.some(operation => !operation?.target)) return false;
-    return addDraft(operations, null, null, "copilot");
+    return addDraft(operations, null, null, "copilot", outcome);
   }
   const operation = copilotOperationForIntent(
     intent,
@@ -8411,10 +8686,47 @@ async function addCopilotDraft(intent) {
       operation.parameters,
       operation.target,
       "copilot",
+      outcome,
     );
   }
   toast("This Copilot suggestion is advisory and cannot be added as a typed draft.", true);
   return false;
+}
+
+// A newer chat request supersedes an unaccepted draft that chat staged earlier.
+// Drafts containing any manually added operation are never cleared here.
+async function clearCopilotDraft() {
+  const draft = Array.isArray(state.session.draft) ? state.session.draft : [];
+  if (!draft.length) return true;
+  if (!draft.every(operation => operation?.source === "copilot") || state.undoPending) return false;
+  // Lock draft controls and the composer before any await, like undoDraft.
+  state.undoPending = true;
+  copilot.update();
+  let undone = false;
+  try {
+    if (pendingSelection && !(await pendingSelection)) return false;
+    for (let attempt = 0; attempt < draft.length && state.session.draft.length; attempt += 1) {
+      const payload = await submitDraftMutation("undo");
+      installDraftMutationSession(payload.session, payload);
+      undone = true;
+    }
+    return state.session.draft.length === 0;
+  } catch (error) {
+    if (!(error.status === 409 && error.code === "stale_session_revision" && await refreshStaleWorkspace(error))) toast(error.message, true);
+    return false;
+  } finally {
+    if (undone) {
+      syncPreviewRuntimeFromSession();
+      state.tripPreviewPlanId = null;
+      state.acknowledgedPreviewPlanId = null;
+      // The draft changed, so the impact check must match the new revision
+      // (otherwise "Preview repair" waits on a stale check forever).
+      await loadDraftImpactPreview({ render: false });
+    }
+    state.undoPending = false;
+    renderAll();
+    copilot.update();
+  }
 }
 
 async function undoDraft() {
@@ -8594,7 +8906,12 @@ function setupDockResize() {
     handle.setPointerCapture(event.pointerId);
     const move = (next) => resize(next.clientX);
     handle.addEventListener("pointermove", move);
-    handle.addEventListener("pointerup", () => handle.removeEventListener("pointermove", move), { once: true });
+    // A cancelled drag or lost capture must also stop resizing, not only a normal release.
+    const stop = () => {
+      handle.removeEventListener("pointermove", move);
+      for (const name of ["pointerup", "pointercancel", "lostpointercapture"]) handle.removeEventListener(name, stop);
+    };
+    for (const name of ["pointerup", "pointercancel", "lostpointercapture"]) handle.addEventListener(name, stop);
   });
   handle.addEventListener("keydown", (event) => {
     if (event.key === "ArrowLeft" || event.key === "ArrowRight") {

@@ -7,18 +7,18 @@
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
     <meta name="color-scheme" content="light">
     <meta name="theme-color" content="#f4f7f5">
-    <meta name="product-build-id" content="c91896f2b9cd4b7e">
+    <meta name="product-build-id" content="fc7b2a47358fc577">
     <link rel="icon" href="data:,">
     <title>Itinerary Repair Copilot</title>
-    <link rel="stylesheet" href="./static/css/app.css?v=c91896f2b9cd4b7e">
-    <script src="./static/js/deployment.js?v=c91896f2b9cd4b7e"></script>
-    <script type="module" src="./static/js/app.js?v=c91896f2b9cd4b7e"></script>
+    <link rel="stylesheet" href="./static/css/app.css?v=fc7b2a47358fc577">
+    <script src="./static/js/deployment.js?v=fc7b2a47358fc577"></script>
+    <script type="module" src="./static/js/app.js?v=fc7b2a47358fc577"></script>
   </head>
   <body>
     <a class="skip-link" href="#main-workspace">Skip to workspace</a>
     <div id="loading-screen" class="loading-screen" role="status">
       <span class="spinner" aria-hidden="true"></span>
-      <p>Validating local product readiness…</p>
+      <p>Loading your trip…</p>
       <div class="direct-file-help">
         <strong>This HTML file is not the application launcher.</strong>
         <p>Close this tab, then double-click <code>OPEN_ITINERARY_COPILOT.cmd</code> in the repository root and keep its terminal open.</p>
@@ -29,10 +29,10 @@
     <div id="app-shell" class="app-shell" hidden>
       <header class="topbar">
         <div class="brand">
-          <span class="brand-mark" aria-hidden="true">IR</span>
+          <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19c3-1 4-5 8-5s5 4 8 5"/><circle cx="12" cy="8" r="3"/></svg></span>
           <div>
             <strong>Itinerary Repair Copilot</strong>
-            <span>Context-aware, inspectable itinerary repair</span>
+            <span>Weather-aware trip planning you can check</span>
           </div>
         </div>
         <ol class="flow" aria-label="Repair workflow">
@@ -105,16 +105,19 @@
           </div>
         </header>
         <div id="context-chips" class="context-chips" aria-label="Visible Copilot context"></div>
-        <p id="copilot-disclosure" class="copilot-disclosure"></p>
+        <p id="copilot-disclosure" class="copilot-disclosure" tabindex="0"></p>
         <div id="copilot-lifecycle" class="copilot-lifecycle" role="status" aria-live="polite" aria-atomic="true">Idle</div>
         <div id="conversation" class="conversation" role="log" aria-live="polite" aria-relevant="additions text" aria-label="Copilot conversation"></div>
         <div class="quick-prompts" aria-label="Example requests">
           <button type="button" data-prompt="Review the safer weather repair" data-icon="risk">Review risk repair</button>
+          <button type="button" data-prompt="Which day has the most driving?">Most driving?</button>
+          <button type="button" data-prompt="Roughly how much will this trip cost?">Budget estimate</button>
+          <button type="button" data-prompt="What should I know about the stops on the selected day?">About this day</button>
           <button type="button" data-prompt="Keep the original plan" data-icon="keep">Keep original</button>
         </div>
         <form id="copilot-form" class="composer">
           <label class="sr-only" for="copilot-input">Ask about the trip</label>
-          <textarea id="copilot-input" rows="2" maxlength="2000" aria-describedby="copilot-disclosure copilot-lifecycle" placeholder="Ask about this trip…"></textarea>
+          <textarea id="copilot-input" rows="2" maxlength="2000" aria-describedby="copilot-disclosure copilot-lifecycle" placeholder="Ask about the trip, or describe a change…"></textarea>
           <button class="send-button" id="copilot-submit" type="submit" data-mode="send" aria-label="Send message"></button>
         </form>
       </aside>
@@ -161,6 +164,7 @@
           <button id="draft-keep" value="none" type="button">Keep stop</button>
           <button id="draft-move" value="none" type="button">Move day</button>
           <button id="draft-lock" value="none" type="button">Lock stop</button>
+          <button id="draft-remove" value="none" type="button">Remove stop</button>
           <button id="draft-flexible" value="none" type="button">Mark flexible</button>
           <button id="draft-feedback" value="none" type="button">Reduce route risk</button>
           <button id="draft-replace" value="none" type="button">Replace nearby</button>
@@ -188,9 +192,15 @@
 
     <dialog id="info-dialog" class="info-dialog" aria-labelledby="info-dialog-title">
       <form method="dialog" class="dialog-card">
-        <header><h2 id="info-dialog-title">About this prototype</h2><button class="icon-button" value="close" aria-label="Close"></button></header>
-        <p>This local, fixture-first product reads immutable research artifacts. Typed drafts can produce independently evaluated children; eligible results may be accepted only after explicit confirmation through the durable W5 decision transaction.</p>
-        <p>Unsupported route policies remain unavailable rather than simulated. This interface is not E5 participant-study evidence.</p>
+        <header><h2 id="info-dialog-title">How this works</h2><button class="icon-button" value="close" aria-label="Close"></button></header>
+        <p>This research prototype repairs a seven-day California road trip when weather or a closure gets in the way.</p>
+        <ol class="info-steps">
+          <li>Pick a day or a stop in the itinerary or on the map.</li>
+          <li>Ask the Copilot for a change, for example "Day 5 is rainy at Bixby, replace it with something safe", or edit the stop directly.</li>
+          <li>Each change is previewed: the planner rebuilds the trip and an independent checker tests the result before you see it.</li>
+          <li>Nothing changes until you choose Accept. You can undo an accepted change later.</li>
+        </ol>
+        <p>Routes, opening times and weather come from stored demo data. A change the checker cannot verify is shown as unavailable, never guessed.</p>
         <button class="primary" value="close">Got it</button>
       </form>
     </dialog>

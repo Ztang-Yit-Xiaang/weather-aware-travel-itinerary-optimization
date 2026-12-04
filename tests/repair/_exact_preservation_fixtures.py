@@ -15,7 +15,7 @@ from itinerary_system.repair.exact_baselines import (
     _stop_cost,
     _stop_lookup,
 )
-from itinerary_system.repair.master_model import RepairSolution, build_repair_master_model
+from itinerary_system.repair.master_model import RepairSolution, build_repair_master_model, required_stop_lodging
 from itinerary_system.repair.neighborhood import RepairRadius, build_repair_neighborhood
 from itinerary_system.repair_planner import RepairRequest
 from itinerary_system.research_artifacts import PlanArtifactV2
@@ -86,7 +86,7 @@ def oracle_feasibility(model, request, matrix, config, solution):
         violations.extend(evaluation.violations)
         travel += evaluation.travel_minutes
         for sid in sequences[str(day)]:
-            lodging = str(lookup.get(sid, {}).get("lodging_id") or "")
+            lodging = required_stop_lodging(model, sid, lookup.get(sid, {}), day)
             if lodging and lodging != solution.lodging_assignments.get(str(day), ""):
                 violations.append(f"lodging_mismatch:{sid}:day:{day}")
     limit = _budget_limit(request)
@@ -122,11 +122,21 @@ def oracle_solve(parent, request, matrix, config, publication_mode=False, radius
     Only the six exact-baseline domain helpers above are shared with production.
     """
     model = oracle_model(parent, request, matrix, publication_mode, radius)
+    best_vector = best_solution = best_key = None
+    for solution, travel in oracle_feasible_solutions(model, request, matrix, config):
+        vector = oracle_vector(model, solution, travel)
+        key = tuple(round(value, 9) for value in vector)
+        if best_key is None or key < best_key:
+            best_vector, best_solution, best_key = vector, solution, key
+    return best_vector, best_solution
+
+
+def oracle_feasible_solutions(model, request, matrix, config):
+    """Yield (solution, travel) for every feasible assignment in the tiny universe."""
     frozen = frozen_sequences(model)
     choices = _selection_day_choices(model, tuple(sorted(model.neighborhood.editable_days)))
     days = tuple(sorted(set(model.neighborhood.editable_days) | set(frozen)))
     lodgings = _lodging_choices(model)
-    best_vector = best_solution = best_key = None
     for assignment in product(*choices.values()):
         day_assignments = {sid: day for sid, day in zip(choices, assignment, strict=True) if day is not None}
         if not day_assignments:
@@ -156,13 +166,8 @@ def oracle_solve(parent, request, matrix, config, publication_mode=False, radius
                     metadata={"day_sequences": day_sequences},
                 )
                 violations, travel = oracle_feasibility(model, request, matrix, config, solution)
-                if violations:
-                    continue
-                vector = oracle_vector(model, solution, travel)
-                key = tuple(round(value, 9) for value in vector)
-                if best_key is None or key < best_key:
-                    best_vector, best_solution, best_key = vector, solution, key
-    return best_vector, best_solution
+                if not violations:
+                    yield solution, travel
 
 
 def seeded_fixture(seed):

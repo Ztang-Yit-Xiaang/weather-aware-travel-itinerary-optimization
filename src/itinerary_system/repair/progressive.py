@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import heapq
 from dataclasses import asdict, dataclass, field
+from itertools import combinations as combinations_of
 from itertools import product
+from math import comb, prod
 from typing import Any
 
 from ..plans import OwnershipPolicy, compute_plan_diff
@@ -419,6 +421,30 @@ MAX_JOINT_CANDIDATES = 64
 MAX_JOINT_ENUMERATION = 50_000
 
 
+def _ranked_choices(choices, rank, limit):
+    """The ``limit`` lowest-ranked choices that change at least two days, in rank order.
+
+    With one candidate per day the product has 2**days members, which can exceed
+    MAX_JOINT_ENUMERATION. Then the choices are built by the number of changed days, so the
+    lowest ranks are found without visiting the whole product.
+    """
+    if prod(len(day) for day in choices) <= MAX_JOINT_ENUMERATION:
+        combinations = (choice for choice in product(*choices) if sum(index >= 0 for index in choice) >= 2)
+        return heapq.nsmallest(limit, combinations, key=rank)
+    if any(day != (-1, 0) for day in choices):
+        raise ValueError("joint enumeration bound requires one candidate per day")
+    ranked: list[tuple[int, ...]] = []
+    for changed in range(2, len(choices) + 1):
+        if len(ranked) >= limit or comb(len(choices), changed) > MAX_JOINT_ENUMERATION:
+            break
+        layer = [
+            tuple(0 if day in days else -1 for day in range(len(choices)))
+            for days in combinations_of(range(len(choices)), changed)
+        ]
+        ranked.extend(sorted(layer, key=rank)[: limit - len(ranked)])
+    return ranked
+
+
 def _joint_day_candidates(
     model: RepairModel,
     day_results: list[DayRouteSubproblemResult],
@@ -441,9 +467,8 @@ def _joint_day_candidates(
         changed = [index for index in choice if index >= 0]
         return (len(changed), sum(changed), choice)
 
-    combinations = (choice for choice in product(*choices) if sum(index >= 0 for index in choice) >= 2)
     joint: list[RepairSolution] = []
-    for choice in heapq.nsmallest(MAX_JOINT_CANDIDATES * 2, combinations, key=rank):
+    for choice in _ranked_choices(choices, rank, MAX_JOINT_CANDIDATES * 2):
         selected: dict[int, DayRouteCandidate] = {
             day_options[index].day: day_options[index]
             for day_options, index in zip(options, choice, strict=True)

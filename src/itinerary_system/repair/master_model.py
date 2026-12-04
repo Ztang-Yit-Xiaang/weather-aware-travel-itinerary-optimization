@@ -13,7 +13,12 @@ from ..plans import (
     active_owned_constraints,
 )
 from ..plans.attribute_ownership import attribute_ownership_rows
-from ..plans.diff import _plan_stop_index, compute_plan_diff
+from ..plans.diff import (
+    _legacy_constraint_strength_by_target,
+    _plan_stop_index,
+    compute_plan_diff,
+    day_owner_strength,
+)
 from ..research_artifacts import PlanArtifactV2, stable_content_hash
 from ..routing import RouteMatrix, RouteMatrixMissing
 from .change_variables import (
@@ -340,6 +345,7 @@ def build_repair_master_model(
         lodging_variables=lodging_variables,
         relaxation_variables=relaxation_variables,
         owner_strengths=owner_strengths,
+        day_target_strengths=_legacy_constraint_strength_by_target(parent),
         policy=policy,
         parent_orders={stop_id: stop.order for stop_id, stop in _plan_stop_index(parent).items()},
         attribute_strengths=_attribute_strengths(parent, policy),
@@ -627,6 +633,7 @@ def _change_variables(
     relaxation_variables: list[RepairDecisionVariable],
     owner_strengths: dict[str, str],
     policy: OwnershipPolicy,
+    day_target_strengths: dict[str, str] | None = None,
     parent_orders: dict[str, int | None] | None = None,
     attribute_strengths: dict[tuple[str, str], str] | None = None,
 ) -> list[TypedChangeVariable]:
@@ -716,8 +723,12 @@ def _change_variables(
                 upper_bound=0.0 if variable.fixed_value == variable.parent_value else 1.0,
             )
         )
+    # Lodging and road changes are priced by the same day-target rule as PlanDiff.
+    day_target_strengths = owner_strengths if day_target_strengths is None else day_target_strengths
     for variable in lodging_variables:
-        strength = owner_strengths.get(str(variable.parent_value), "")
+        strength = day_owner_strength(
+            "lodging", variable.target_id, str(variable.parent_value or ""), day_target_strengths, policy
+        )
         changes.append(
             TypedChangeVariable(
                 name=f"lodging_change[{variable.target_id}]",
@@ -732,7 +743,7 @@ def _change_variables(
         )
     for day in neighborhood.boundary_route_days:
         route_id = index.route_ids_by_day.get(day, "")
-        strength = owner_strengths.get(route_id, "")
+        strength = day_owner_strength("route", day, route_id, day_target_strengths, policy)
         changes.append(
             TypedChangeVariable(
                 name=f"road_change[{day}]",
@@ -969,6 +980,19 @@ def _change_indicator_value(change: TypedChangeVariable, solution: RepairSolutio
     if change.change_type == ChangeVariableType.CONSTRAINT_RELAXATION:
         return 1.0 if change.target_id in set(solution.relaxed_constraint_ids) else 0.0
     return 0.0
+
+
+def required_stop_lodging(model: RepairModel, stop_id: str, record: dict[str, Any], day: Any) -> str:
+    """The hotel a stop needs on ``day``, or "" when it needs none.
+
+    A parent stop moved to another day sleeps where that day sleeps (``extract_plan`` rewrites
+    its lodging), so it needs no hotel of its own. A stop on its parent day, or a new candidate,
+    needs its recorded hotel. Every solver and recheck uses this one rule.
+    """
+    parent_day = _coerce_int(model.metadata["parent_plan"].day_assignments.get(stop_id))
+    if parent_day is not None and parent_day != _coerce_int(day):
+        return ""
+    return str(record.get("lodging_id") or "").strip()
 
 
 def _ordered_solution_stop_ids(model: RepairModel, solution: RepairSolution) -> tuple[str, ...]:

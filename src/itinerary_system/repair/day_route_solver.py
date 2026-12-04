@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
+from ..evaluation.plan_evaluator import _time_window_constraint
 from ..research_artifacts import stable_content_hash
 from ..routing import RouteMatrix, RouteMatrixError, RouteMatrixMissing
 from .master_model import RepairModel, RepairSolution
@@ -155,6 +156,42 @@ def solve_day_route_subproblem(
     )
 
 
+def _visit_stop(
+    stop_id: str,
+    stop: dict[str, Any],
+    current_time: float,
+    config: DayRouteSolverConfig,
+    violations: list[str],
+) -> tuple[float, float, float]:
+    """Wait, visit and leave one stop; return the departure time, the wait and the visit length.
+
+    The order matches the plan evaluator: opening wait, required earliest arrival, opening
+    check, visit, then the required latest departure.
+    """
+    waited = 0.0
+    window_start, window_end = _opening_window(stop)
+    if config.enforce_opening_windows and window_start is not None and current_time < window_start:
+        waited += float(window_start - current_time)
+        current_time = float(window_start)
+    try:
+        required = _time_window_constraint(stop.get("time_window_constraint"))
+    except ValueError:
+        required = None
+        violations.append(f"time_window_constraint_invalid:{stop_id}")
+    earliest = _parse_minutes(required.get("earliest_arrival")) if required is not None else None
+    if earliest is not None and current_time < earliest:
+        waited += float(earliest - current_time)
+        current_time = float(earliest)
+    if config.enforce_opening_windows and window_end is not None and current_time > window_end:
+        violations.append(f"opening_window_missed:{stop_id}")
+    duration = _visit_duration(stop, config.default_visit_minutes)
+    current_time += duration
+    latest = _parse_minutes(required.get("latest_departure")) if required is not None else None
+    if latest is not None and current_time > latest:
+        violations.append(f"time_window_latest_departure_exceeded:{stop_id}")
+    return current_time, waited, duration
+
+
 def evaluate_route_sequence(
     route_matrix: RouteMatrix,
     *,
@@ -204,15 +241,9 @@ def evaluate_route_sequence(
         stop = lookup.get(stop_id, {"stop_id": stop_id})
         if stop_id not in lookup:
             violations.append(f"unknown_stop:{stop_id}")
-        window_start, window_end = _opening_window(stop)
-        if config.enforce_opening_windows and window_start is not None and current_time < window_start:
-            waiting_minutes += float(window_start - current_time)
-            current_time = float(window_start)
-        if config.enforce_opening_windows and window_end is not None and current_time > window_end:
-            violations.append(f"opening_window_missed:{stop_id}")
-        duration = _visit_duration(stop, config.default_visit_minutes)
+        current_time, waited, duration = _visit_stop(stop_id, stop, current_time, config, violations)
+        waiting_minutes += waited
         visit_minutes += duration
-        current_time += duration
         current_id = stop_id
     end_anchor = route_sequence[-1] if route_sequence and route_sequence[-1] not in sequence else None
     if end_anchor and current_id:
@@ -280,15 +311,9 @@ def _evaluate_sequence(
             travel_minutes += float(leg_minutes)
             current_time += float(leg_minutes)
         stop = stop_lookup.get(stop_id, {"stop_id": stop_id})
-        window_start, window_end = _opening_window(stop)
-        if config.enforce_opening_windows and window_start is not None and current_time < window_start:
-            waiting_minutes += float(window_start - current_time)
-            current_time = float(window_start)
-        if config.enforce_opening_windows and window_end is not None and current_time > window_end:
-            violations.append(f"opening_window_missed:{stop_id}")
-        duration = _visit_duration(stop, config.default_visit_minutes)
+        current_time, waited, duration = _visit_stop(stop_id, stop, current_time, config, violations)
+        waiting_minutes += waited
         visit_minutes += duration
-        current_time += duration
         current_id = stop_id
     end_anchor = route_sequence[-1] if route_sequence and route_sequence[-1] not in sequence else None
     if end_anchor and current_id:

@@ -30,6 +30,7 @@ from .repair.context import context_evaluation_requirements, contextualize_plan_
 from .repair.day_route_solver import DayRouteSolverConfig
 from .repair.exact_baselines import (
     ExactBaselinePlanningResult,
+    _budget_limit,
     plan_context_blind_solver,
     plan_full_reoptimization,
 )
@@ -1342,9 +1343,14 @@ def _evaluator_config_for_repair(config: PlanEvaluatorConfig, request: Any) -> P
     max_day_minutes = config.max_day_minutes
     if requirements.max_day_minutes is not None:
         max_day_minutes = min(max_day_minutes, requirements.max_day_minutes)
+    # The solvers enforce the request budget; the evaluator checks it again on its own.
+    budget_limit = _budget_limit(request)
+    if config.budget_limit is not None:
+        budget_limit = config.budget_limit if budget_limit is None else min(budget_limit, config.budget_limit)
     return replace(
         config,
         max_day_minutes=max_day_minutes,
+        budget_limit=budget_limit,
         required_stop_ids=requirements.required_stop_ids,
         excluded_stop_ids=requirements.excluded_stop_ids,
         closed_route_ids=requirements.closed_route_ids,

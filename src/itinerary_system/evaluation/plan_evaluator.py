@@ -798,12 +798,21 @@ class PlanEvaluator:
         warnings: list[EvaluationFinding],
     ) -> None:
         if self.config.budget_limit is not None:
-            cost = _first_float(plan.modeled_metrics, *self.config.budget_metric_names)
-            if cost is None:
+            # The stop records are summed here, so an understated modeled total cannot pass the check.
+            reported = _first_float(plan.modeled_metrics, *self.config.budget_metric_names)
+            stop_costs = {stop_id: _first_float(stop, *_STOP_COST_KEYS) for stop_id, stop in stop_lookup.items()}
+            uncosted = tuple(sorted(stop_id for stop_id, cost in stop_costs.items() if cost is None))
+            if uncosted:
                 warnings.append(
-                    _warning("budget_metric_missing", "Budget limit configured but no cost metric was found.", "soft")
+                    _warning(
+                        "budget_stop_cost_missing",
+                        "Budget limit configured but some stops have no cost; they count as zero.",
+                        "soft",
+                        uncosted,
+                    )
                 )
-            elif cost > self.config.budget_limit:
+            cost = max(reported or 0.0, sum(cost or 0.0 for cost in stop_costs.values()))
+            if cost > self.config.budget_limit:
                 failures.append(_failure("budget_exceeded", "Plan exceeds the configured budget limit.", "hard"))
         for stop_id, stop in stop_lookup.items():
             if _truthy(stop.get("closed")) or str(stop.get("closure_status", "")).lower() in {
@@ -1226,10 +1235,13 @@ def _empty_trip_days(
     day_sequences: dict[int, tuple[str, ...]],
     config: PlanEvaluatorConfig,
 ) -> list[int]:
-    """Trip days (lodged or anchored on both ends) that hold no stop."""
-    lodged = {_coerce_int(day) for day in (plan.lodging_assignments or {})}
-    anchored = set(config.start_anchor_by_day) & set(config.end_anchor_by_day)
-    return sorted(day for day in lodged & anchored if day is not None and day not in day_sequences)
+    """Trip days anchored on both ends that hold no stop.
+
+    A day needs no lodging to be driven: the last day often has no hotel, but its drive
+    from the start anchor to the end anchor is still checked.
+    """
+    anchored = {_coerce_int(day) for day in set(config.start_anchor_by_day) & set(config.end_anchor_by_day)}
+    return sorted(day for day in anchored if day is not None and day not in day_sequences)
 
 
 def _route_sequence(day: int, sequence: tuple[str, ...], config: PlanEvaluatorConfig) -> tuple[str, ...]:
@@ -1366,6 +1378,9 @@ def _first_nonempty(record: dict[str, Any], *keys: str) -> Any:
         if value is not None and str(value).strip():
             return value
     return None
+
+
+_STOP_COST_KEYS = ("estimated_cost", "cost", "price", "visit_cost")
 
 
 def _first_float(record: dict[str, Any], *keys: str) -> float | None:

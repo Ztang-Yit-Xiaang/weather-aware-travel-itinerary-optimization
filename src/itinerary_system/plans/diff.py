@@ -375,15 +375,12 @@ def compute_plan_diff(
     for day in sorted(set(parent_lodging) | set(child_lodging)):
         if parent_lodging.get(day) == child_lodging.get(day):
             continue
-        owner_strength = _owner_strength(
-            f"lodging:{day}",
+        owner_strength = day_owner_strength(
+            "lodging",
+            day,
+            parent_lodging.get(day),
             {**legacy_parent_strengths, **legacy_child_strengths},
             policy,
-            fallback_targets=(
-                str(day),
-                parent_lodging.get(day),
-                child_lodging.get(day),
-            ),
         )
         cost = _change_cost("lodging_change", owner_strength, policy)
         lodging_changes.append(
@@ -402,15 +399,12 @@ def compute_plan_diff(
     for day in sorted(set(parent_routes) | set(child_routes)):
         if parent_routes.get(day) == child_routes.get(day):
             continue
-        owner_strength = _owner_strength(
-            f"route:{day}",
+        owner_strength = day_owner_strength(
+            "route",
+            day,
+            parent_routes.get(day),
             {**legacy_parent_strengths, **legacy_child_strengths},
             policy,
-            fallback_targets=(
-                str(day),
-                parent_routes.get(day),
-                child_routes.get(day),
-            ),
         )
         cost = _change_cost("road_change", owner_strength, policy)
         road_changes.append(
@@ -1001,6 +995,22 @@ def _owner_strength(
             best = strength
             best_weight = weight
     return best
+
+
+def day_owner_strength(
+    kind: str,
+    day: Any,
+    parent_id: str | None,
+    strengths_by_target: dict[str, str],
+    policy: OwnershipPolicy,
+) -> str:
+    """Strongest owner of one day's lodging or route change.
+
+    The day target (``lodging:3``), the day itself and the parent's lodging or route ID are
+    read. The child's new ID is not read: a change costs what the parent gives up, and moving
+    into an owned hotel or road gives up nothing. The repair MILP prices with this function too.
+    """
+    return _owner_strength(f"{kind}:{day}", strengths_by_target, policy, fallback_targets=(str(day), parent_id))
 
 
 def _change_cost(change_type: str, owner_strength: str, policy: OwnershipPolicy) -> float:

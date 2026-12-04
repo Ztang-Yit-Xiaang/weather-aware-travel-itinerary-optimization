@@ -32,7 +32,7 @@ from .exact_baselines import (
     _stop_lookup,
 )
 from .lexicographic import ObjectiveTolerances
-from .master_model import RepairSolution, build_repair_master_model
+from .master_model import RepairSolution, build_repair_master_model, required_stop_lodging
 from .neighborhood import RepairRadius, build_repair_neighborhood
 from .progressive import _evaluate_child, _evaluation_eligible
 
@@ -174,9 +174,9 @@ def _build_assignments(program, model, days, choices, hotels):
     return stop_day, selected, lodging
 
 
-def _constrain_lodging_and_budget(program, request, lookup, stop_day, selected, lodging):
+def _constrain_lodging_and_budget(program, model, request, lookup, stop_day, selected, lodging):
     for (sid, day), var in stop_day.items():
-        hotel = str(lookup.get(sid, {}).get("lodging_id") or "")
+        hotel = required_stop_lodging(model, sid, lookup.get(sid, {}), day)
         if hotel:
             hotel_var = lodging.get((day, hotel))
             program.row(_sum({var: 1}, {hotel_var: -1} if hotel_var is not None else {}), upper=0)
@@ -380,7 +380,7 @@ def _build(model, request, matrix, config):
     hotels = _lodging_choices(model)
     lookup = _stop_lookup(model)
     stop_day, selected, lodging = _build_assignments(program, model, days, choices, hotels)
-    _constrain_lodging_and_budget(program, request, lookup, stop_day, selected, lodging)
+    _constrain_lodging_and_budget(program, model, request, lookup, stop_day, selected, lodging)
     data = _BuildData(days=days, lookup=lookup, stop_day=stop_day, lodging=lodging, arcs={}, first={}, positions={})
     travel = {}
     for day in days:
@@ -462,7 +462,7 @@ def _recheck(model, request, matrix, config, solution, lookup):
         travel += evaluation.travel_minutes
         violations.extend(evaluation.violations)
         for sid in sequence:
-            hotel = str(lookup[sid].get("lodging_id") or "")
+            hotel = required_stop_lodging(model, sid, lookup[sid], raw_day)
             if hotel and hotel != solution.lodging_assignments.get(raw_day, ""):
                 violations.append(f"lodging_mismatch:{sid}:day:{raw_day}")
     budget = _budget_limit(request)
@@ -511,6 +511,7 @@ def plan_exact_preservation_first_repair(
     child = diff = None
     complete = False
     raw_status = "not_started"
+    tolerated = False
     try:
         if max_no_good_cuts < 0:
             raise ValueError("max_no_good_cuts must be nonnegative")
@@ -545,6 +546,7 @@ def plan_exact_preservation_first_repair(
                 tolerance = tolerances.tolerance_for(components[stage]) if stage < len(components) else 0.0
                 if tolerance < 0:
                     raise ValueError("objective tolerances must be nonnegative")
+                tolerated = tolerated or tolerance > 0
                 program.row(objective, upper=optimum + tolerance)
             del program.rows[base_rows:]
             if raw_status != "Optimal":
@@ -598,6 +600,13 @@ def plan_exact_preservation_first_repair(
         raw_status = f"{type(exc).__name__}:{exc}"
         failures.append(raw_status)
     status = "completed" if complete and child is not None else "failed"
+    # A positive stage tolerance admits a worse earlier objective, so the result is feasible but not minimal.
+    if status != "completed":
+        certification, gap = "NO_CERTIFICATE", None
+    elif tolerated:
+        certification, gap = "FEASIBILITY_CERTIFIED", None
+    else:
+        certification, gap = "OPTIMALITY_CERTIFIED", 0.0
     run = PlannerRun(
         run_id=run_id,
         planning_request_id=request_id,
@@ -607,10 +616,10 @@ def plan_exact_preservation_first_repair(
         method_requested=method,
         method_executed=method,
         execution_status="COMPLETED" if status == "completed" else "FAILED",
-        solver_certification="OPTIMALITY_CERTIFIED" if status == "completed" else "NO_CERTIFICATE",
+        solver_certification=certification,
         solver_backend="highs_lexicographic_milp",
         solver_status_raw=raw_status,
-        optimality_gap=0.0 if status == "completed" else None,
+        optimality_gap=gap,
         result_plan_id=child.plan_id if child is not None else None,
         error_summary=";".join(failures),
     )

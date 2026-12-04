@@ -119,7 +119,7 @@ HISTORICAL_CONTEXT_KEYS = {
     "evaluated_proposal",
 }
 CONTEXT_KEYS = HISTORICAL_CONTEXT_KEYS | {"accepted_plan_content_hash", "capabilities", "conversation_memory"}
-EXPECTED_NORMALIZED_CONTEXT_SHA256 = "b75f23d207d644856b6aeff03cb701ec1bdf060fbfb33529f43ec24199522b7b"
+EXPECTED_NORMALIZED_CONTEXT_SHA256 = "6c9c94496b4e5491c0a10d89a7064c4099c661c265a3814a6d56b5365ebbde3a"
 AUTHORIZED_HISTORICAL_NORMALIZED_CONTEXT_SHA256 = {
     "9e11b56b6d6e61481f9f4cc55ef6210d7303fa25dd6ea124ae2579ad79f3eb62",
 }
@@ -489,6 +489,8 @@ def _verify_current_context_extensions(context: dict[str, Any]) -> None:
     # and adds the deterministic-repair row for lock and cross-day moves; stop
     # removal (2026-11-27) joins that row. Direct edits join it on 2026-11-29:
     # attributes before the repair, same-day order after it, one evaluation.
+    # The 2026-12-03 merge of the deployed snapshot adds cross-day moves to the
+    # atomic row and publishes a separate single-stop removal row.
     _require(
         caps["executable_combinations"]
         == [
@@ -496,6 +498,7 @@ def _verify_current_context_extensions(context: dict[str, Any]) -> None:
                 "operations": [
                     "add_candidate",
                     "keep_stop",
+                    "move_day",
                     "replace_nearby",
                     "set_stop_duration",
                     "set_stop_order",
@@ -504,6 +507,7 @@ def _verify_current_context_extensions(context: dict[str, Any]) -> None:
                 ],
                 "cardinality": 32,
             },
+            {"operations": ["remove_stop"], "cardinality": 1},
             {
                 "operations": [
                     "add_candidate",

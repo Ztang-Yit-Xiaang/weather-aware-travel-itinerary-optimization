@@ -207,7 +207,11 @@ def test_control_layout_preserves_comfort_and_map_clearance_across_breakpoints()
     route_leg = source.split("function selectRouteLeg", 1)[1].split("function selectCustomWaypoint", 1)[0]
     assert 'if (mode === "edit") {' in interaction_mode
     assert "if (textRoute) textRoute.open = false;" in interaction_mode
-    assert "if (textRoute) textRoute.open = false;" in route_leg
+    # A failed map keeps the text route open: it is then the only route view.
+    assert (
+        'if (textRoute && !["MAP_RENDER_FAILED", "MAP_IDENTITY_FAILED"].includes(state.previewRuntime?.status)) '
+        "textRoute.open = false;" in route_leg
+    )
     custom_waypoint = source.split("function selectCustomWaypoint", 1)[1].split(
         "function beginCustomWaypointRelocation", 1
     )[0]

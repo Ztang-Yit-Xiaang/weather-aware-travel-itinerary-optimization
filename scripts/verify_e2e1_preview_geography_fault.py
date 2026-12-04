@@ -19,7 +19,7 @@ RELATIVE = "src/itinerary_system/product_app/api.py"
 ANCHOR = """                return {"proposal": proposal, "session": session.public_dict()}
 
         try:
-            return await asyncio.to_thread(publish_result)"""
+            response = await asyncio.to_thread(publish_result)"""
 
 
 def require(condition, reason):
@@ -60,7 +60,7 @@ def patch_contract(value, original):
             FaultPath(__file__).resolve().parents[3].joinpath("geography_fault_boundary.json").write_text(
                 json.dumps({"canonical": canonical, "wire": wire}, ensure_ascii=False, allow_nan=False, sort_keys=True),
                 encoding="utf-8")
-            return wire"""
+            response = wire"""
     expression = (
         "None"
         if kind == "missing"
@@ -69,9 +69,14 @@ def patch_contract(value, original):
             'if plan["plan_id"] == canonical["proposal"]["parent_plan_id"])'
         )
     )
+    # An autocrlf checkout stores the same source with CRLF; the patch keeps its line endings.
+    text = original.decode()
+    newline = "\r\n" if "\r\n" in text else "\n"
+    anchor = ANCHOR.replace("\n", newline)
+    patched = replacement.replace("FAULT_GEOMETRY", expression).replace("\n", newline)
     require(
-        original.decode().count(ANCHOR) == 1
-        and value["after_utf8"] == original.decode().replace(ANCHOR, replacement.replace("FAULT_GEOMETRY", expression))
+        text.count(anchor) == 1
+        and value["after_utf8"] == text.replace(anchor, patched)
         and value["before_sha256"] == hashlib.sha256(original).hexdigest()
         and value["after_sha256"] == hashlib.sha256(value["after_utf8"].encode()).hexdigest(),
         "patch_not_exact",

@@ -164,6 +164,18 @@ def test_duration_requires_one_complete_exact_quantity(provider, label, message,
         fake_sdk_response=fake.output if fake.calls else None,
         fake_sdk_attempts=len(fake.calls),
     )
+    if label == "range":
+        # An explicit range is a supported duration since the Codex range work: the local parser
+        # keeps it as a range, and a provider that turns it into an exact value is refused.
+        if provider == "deterministic":
+            assert output.state == "proposal_ready"
+            assert [intent.parameters["duration"] for intent in output.intents] == [
+                {"mode": "range", "preferred_minutes": None, "minimum_minutes": 60, "maximum_minutes": 90}
+            ]
+        else:
+            assert output.state == "clarification_required", output.as_dict()
+            assert all(intent.type == "request_clarification" for intent in output.intents)
+        return
     if exact:
         assert output.state == "proposal_ready"
         assert len(output.intents) == 1

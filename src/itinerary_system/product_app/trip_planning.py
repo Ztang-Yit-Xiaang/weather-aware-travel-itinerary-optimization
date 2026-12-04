@@ -512,7 +512,9 @@ def trip_request_interpretation(context: Any, message: str) -> CopilotInterpreta
     drive_number = rf"\d{{1,3}}(?:\.\d{{1,2}})?|{number}"
     drive_match = re.search(
         rf"(?:每天|每日).{{0,5}}(?:開車|开车|駕駛|驾驶).{{0,12}}?(?<![\d.])({drive_number})(?![\d.])\s*(小時|小时|分鐘|分钟)|(?:drive|driving).{{0,25}}?(?<![\d.])({drive_number})(?![\d.])\s*(hours?|minutes?).{{0,15}}(?:per day|daily|a day)|\bdaily\s+driving\s+(?:under|limit\s+of)\s*(?<![\d.])({drive_number})(?![\d.])\s*(hours?|minutes?)\b"
-        rf"|\b(?:at most|no more than)\s+({drive_number})\s*(hours?|minutes?)\s+of\s+driving\s+(?:each day|per day|daily|a day)\b",
+        rf"|\b(?:at most|no more than)\s+({drive_number})\s*(hours?|minutes?)\s+of\s+driving\s+(?:each day|per day|daily|a day)\b"
+        # The amount may also come before the word driving: "3 hours of driving per day".
+        rf"|(?<![\d.])({drive_number})(?![\d.])\s*(hours?|minutes?)\s+(?:of\s+)?(?:drive|driving)(?:\s+time)?\s+(?:per\s+day|daily|a\s+day|each\s+day)\b",
         message,
         re.I,
     )
@@ -821,7 +823,7 @@ def trip_request_interpretation(context: Any, message: str) -> CopilotInterpreta
     )
     drive_limit = 720
     if drive_match:
-        amount, unit = next((drive_match[i], drive_match[i + 1]) for i in (1, 3, 5, 7) if drive_match[i])
+        amount, unit = next((drive_match[i], drive_match[i + 1]) for i in (1, 3, 5, 7, 9) if drive_match[i])
         value = Decimal(amount) if re.fullmatch(r"\d+(?:\.\d+)?", amount) else Decimal(_number(amount))
         minutes = value * (60 if re.fullmatch(r"小時|小时|hours?", unit, re.I) else 1)
         if minutes != minutes.to_integral_value() or not 60 <= minutes <= 720:

@@ -1555,7 +1555,7 @@ def _single_stop_removal(context: CopilotContextV1, message: str) -> CopilotInte
         state="proposal_ready",
         assistant_message=(
             f"Preview skipping {stop['name']} and checking the connecting road. "
-            "The other stops, their days, and lodging will be kept. Your accepted itinerary has not changed."
+            "The other stops, their days, and lodging will be kept, and nothing is saved until you accept."
         ),
         intents=(CopilotIntentV1(type="remove_stop", target_stop_id=stop["place_id"]),),
         highlights=CopilotHighlightsV1(stop_ids=(stop["place_id"],)),

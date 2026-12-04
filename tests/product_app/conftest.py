@@ -47,6 +47,32 @@ def deterministic_product_routing_health(monkeypatch: pytest.MonkeyPatch) -> Non
     )
 
 
+@pytest.fixture
+def without_frozen_move_legs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Serve the coherent demo with the earlier Pfeiffer/Point Lobos road delta.
+
+    The registered delta also freezes every cross-day move leg, so a day edit in
+    the demo never needs a runtime road. Tests of the runtime road path (fetch,
+    cache, fail closed) opt in here to keep those legs absent.
+    """
+    from pathlib import Path
+
+    from itinerary_system.product_app import service
+    from itinerary_system.product_app.route_delta import load_frozen_route_delta
+
+    root = Path(__file__).resolve().parents[2]
+    descriptor = root / "results/route_deltas/product_pfeiffer_point_lobos_20260908_v1/descriptor.json"
+    expected = "525e1bb70f864759957a9e7fb34dc3901ca31ed72424c1fdf6bbaf30bef32c9e"
+    original = service.configured_route_matrix
+
+    def earlier_delta(repository_root, run_id, base):
+        if run_id != "california_coast_coherent_demo_v1":
+            return original(repository_root, run_id, base)
+        return load_frozen_route_delta(repository_root, descriptor, expected, base)
+
+    monkeypatch.setattr(service, "configured_route_matrix", earlier_delta)
+
+
 @pytest.fixture(autouse=True)
 def offline_nearby_transport(monkeypatch):
     from itinerary_system.product_app import nearby_places

@@ -28,6 +28,8 @@ from itinerary_system.product_app.workspace import WorkspaceError
 from itinerary_system.routing.models import RouteLegResult
 
 ROOT = Path(__file__).resolve().parents[2]
+# These tests exercise the runtime road path, so the demo must not already hold the move legs.
+pytestmark = pytest.mark.usefixtures("without_frozen_move_legs")
 
 
 def compiler(tmp_path):

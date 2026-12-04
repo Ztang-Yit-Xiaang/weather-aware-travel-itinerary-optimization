@@ -76,12 +76,12 @@ assert.ok(panel.innerHTML.includes("Issue detected"),"A child response not actua
 
 const originalBaseline = actual.workspace.geography.plans.find(plan => plan.role === "original");
 const keepOriginal = new Function("state","acceptedPlan","activeRenderPlan","planPresentationEvidence",
-  "previewCanBeAccepted","escapeHtml","formatMetric","evaluatedEditEvidenceHtml","$",
+  "previewCanBeAccepted","escapeHtml","formatMetric","evaluatedEditEvidenceHtml","$","currentUnsafeStopFixes","acceptedChangeCanBeUndone",
   `${repairCode};return renderRepair;`)(
   {workspace:{issue:{summary:"Saved disruption"},accepted_plan_pointer:{decision_id:"kept-original",
     original_plan_id:originalBaseline.plan_id,accepted_plan_content_hash:originalBaseline.content_hash}},session:{proposal:null}},
   () => originalBaseline,() => originalBaseline,() => ({certificateId:"failed-original-certificate"}),
-  () => false,String,String,() => "",() => panel);
+  () => false,String,String,() => "",() => panel,() => [],() => false);
 keepOriginal();
 assert.ok(!panel.innerHTML.includes("Accepted repair is displayed"),"An independently evaluated original remains the original after Keep original");
 

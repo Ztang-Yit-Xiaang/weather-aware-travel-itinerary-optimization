@@ -69,7 +69,6 @@ CANONICAL_OPERATIONS = frozenset(
 )
 LEGACY_CAPABILITY_OPERATIONS = CANONICAL_OPERATIONS - {
     "replan_trip",
-    "remove_stop",
     DraftOperationTypeV2.SET_STOP_DAY.value,
     DraftOperationTypeV2.SET_STOP_ORDER.value,
     DraftOperationTypeV2.SET_STOP_ROLE.value,
@@ -451,7 +450,13 @@ class FrozenDraftCompiler:
         normalized = tuple(_operation_record(operation) for operation in operations)
         if not normalized:
             raise WorkspaceError("draft_is_empty")
-        if any(row["type"] == "remove_stop" for row in normalized) and len(normalized) != 1:
+        # A removal combines with other edits, except on a dated whole-trip plan: there it stays its
+        # own draft so dated access and corridor checks are never skipped.
+        if (
+            self._planning_baseline_bundle is not None
+            and any(row["type"] == "remove_stop" for row in normalized)
+            and len(normalized) != 1
+        ):
             raise WorkspaceError("stop_removal_requires_separate_draft", 409)
         if any(row["type"] == "replan_trip" for row in normalized):
             from .trip_replanner import compile_trip_replan
@@ -1356,14 +1361,13 @@ class FrozenDraftCompiler:
                 candidate_id = _candidate_parameter(row["parameters"])
                 must_include.add(candidate_id)
                 requested_candidates.add(candidate_id)
-            elif kind == "remove_stop":
-                must_delete.add(target)
-                affected_days.add(self._parent_day_by_stop[target])
-                constraints["remove_only"] = True
             elif kind == "add_candidate":
                 must_include.add(target)
                 requested_candidates.add(target)
                 affected_days.add(int(row["parameters"]["day"]))
+        if removals and all(row["type"] == "remove_stop" for row in operations):
+            # A removal-only draft deletes exactly its targets and adds nothing; the browser checks that.
+            constraints["remove_only"] = True
         if exact_candidate is not None and feedback_role:
             must_delete.add(exact_candidate.replaced_stop_id)
             must_include.add(exact_candidate.candidate_id)
@@ -1978,8 +1982,6 @@ class FrozenDraftCompiler:
             elif kind == "add_candidate":
                 if day_by_stop.get(target) != row["parameters"]["day"]:
                     failures.append("requested_candidate_addition_not_satisfied")
-            elif kind == "remove_stop" and target in day_by_stop:
-                failures.append("requested_removal_not_satisfied")
         if self._coherent_product:
             expected = self._expected_day_stops(operations)
             actual = {row["day"]: list(row["stop_ids"]) for row in child["ordered_days"]}

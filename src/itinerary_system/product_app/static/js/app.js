@@ -3021,12 +3021,11 @@ function normalizePreviewGeography(value, proposal, routeValidation, draft) {
     : new Set(draft.filter(operation => operation.type === "set_stop_order").map(operation => operation.parameters.day));
   for (const day of reorderedDays) {
     const expectedOrder = acceptedByDay.get(day);
-    // A moved stop without its own order row goes wherever the solver placed it.
+    // The day phase appends a moved stop to its new day unless an order row places it.
     const actualOrder = value.stops.features
       .filter((feature) => feature.properties.day === day)
       .sort((left, right) => left.properties.sequence_index - right.properties.sequence_index)
-      .map((feature) => feature.properties.stop_id)
-      .filter((id) => arrivals.get(id) !== day);
+      .map((feature) => feature.properties.stop_id);
     if (!exactStringArray(actualOrder, expectedOrder)) return null;
   }
   if (structural) {
@@ -3152,11 +3151,17 @@ function normalizeRuntimeExecution(value, proposal) {
   const constraints = value.repair_request.confirmed_constraints;
   if (!constraints || !Array.isArray(constraints.must_include)
       || !Array.isArray(constraints.must_delete)) return null;
+  // A removal-only draft deletes exactly its stops and adds none; a removal next to other
+  // edits keeps the per-operation checks below and the backend's independent evaluation.
+  const removals = proposal.compiled_request.operations.filter(row => row.type === "remove_stop")
+    .map(row => row.target).sort();
+  const removalOnly = removals.length === proposal.compiled_request.operations.length;
   for (const operation of proposal.compiled_request.operations) {
-    if (operation.type === "remove_stop" && (constraints.remove_only !== true
-        || !exactStringArray(constraints.must_delete, [operation.target])
-        || (value.child_plan !== null && (value.child_plan.sequence?.includes(operation.target)
-          || !exactStringArray(value.plan_diff?.deleted_stops?.map(row => row.stop_id), [operation.target])
+    if (operation.type === "remove_stop" && value.child_plan?.sequence?.includes(operation.target)) return null;
+    if (operation.type === "remove_stop" && removalOnly && (constraints.remove_only !== true
+        || !exactStringArray(constraints.must_delete, removals)
+        || (value.child_plan !== null && (
+          !exactStringArray(value.plan_diff?.deleted_stops?.map(row => row.stop_id)?.sort(), removals)
           || value.plan_diff?.added_stops?.length !== 0 || value.plan_diff?.lodging_changes?.length !== 0)))) return null;
     if (operation.type === "replace_nearby"
         && (!constraints.must_delete.includes(operation.target)
@@ -3377,9 +3382,10 @@ async function normalizeCombinedRuntimeExecution(value, proposal, draft) {
       || request.user_intent !== "Review the complete staged draft as one independently evaluated child."
       || !sameJson(request.operations, value.operations) || !exactKeys(request.confirmed_constraints, [])
       || await computedStableContentHash(request) !== value.request_content_hash) return null;
-  // Every edit that is not a direct attribute or order edit runs through the selection optimizer.
+  // Every edit that is not a day move or a direct attribute or order edit runs through the selection
+  // optimizer; day moves are placed by the evaluated day phase first, as the backend does.
   const selection = draft.filter(operation => ![
-    "set_stop_order", "set_stop_duration", "set_stop_time_window", "set_stop_role",
+    "move_day", "set_stop_day", "set_stop_order", "set_stop_duration", "set_stop_time_window", "set_stop_role",
   ].includes(operation.type));
   const optimizer = value.optimizer_execution;
   if (selection.length) {

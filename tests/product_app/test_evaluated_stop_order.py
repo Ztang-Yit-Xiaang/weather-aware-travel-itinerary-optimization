@@ -390,6 +390,7 @@ def test_invalid_order_append_writes_nothing(
     assert restored.json()["session"]["draft"] == []
 
 
+@pytest.mark.usefixtures("without_frozen_move_legs")
 def test_mixed_order_day_impact_requires_real_road_evidence(tmp_path: Path, monkeypatch) -> None:
     from itinerary_system.product_app.routing_runtime import RuntimeRoutingError, RuntimeRoutingService
 

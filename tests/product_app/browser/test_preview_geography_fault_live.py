@@ -34,11 +34,14 @@ RELATIVE = "src/itinerary_system/product_app/api.py"
 ANCHOR = """                return {"proposal": proposal, "session": session.public_dict()}
 
         try:
-            return await asyncio.to_thread(publish_result)"""
+            response = await asyncio.to_thread(publish_result)"""
 
 
 def fault_source(before, kind):
-    assert kind in {"missing", "foreign"} and before.count(ANCHOR) == 1
+    # An autocrlf checkout stores the same source with CRLF; the patch keeps its line endings.
+    newline = "\r\n" if "\r\n" in before else "\n"
+    anchor = ANCHOR.replace("\n", newline)
+    assert kind in {"missing", "foreign"} and before.count(anchor) == 1
     replacement = """                return {"proposal": proposal, "session": session.public_dict()}
 
         try:
@@ -54,7 +57,7 @@ def fault_source(before, kind):
             FaultPath(__file__).resolve().parents[3].joinpath("geography_fault_boundary.json").write_text(
                 json.dumps({"canonical": canonical, "wire": wire}, ensure_ascii=False, allow_nan=False, sort_keys=True),
                 encoding="utf-8")
-            return wire"""
+            response = wire"""
     geometry = (
         "None"
         if kind == "missing"
@@ -63,7 +66,7 @@ def fault_source(before, kind):
             'if plan["plan_id"] == canonical["proposal"]["parent_plan_id"])'
         )
     )
-    return before.replace(ANCHOR, replacement.replace("FAULT_GEOMETRY", geometry))
+    return before.replace(anchor, replacement.replace("FAULT_GEOMETRY", geometry).replace("\n", newline))
 
 
 def retain_backend_evidence(repository, state, session_id, evidence):

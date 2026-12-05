@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 from copy import deepcopy
@@ -177,7 +178,12 @@ def test_numeric_chat_negative_requires_clarification_and_unchanged_canonical_pa
                 "interpretation": {
                     "state": "clarification_required",
                     "intents": [
-                        {"type": "request_clarification", "clarification_question": "Which single exact duration?"}
+                        {
+                            "type": "request_clarification",
+                            "clarification_question": "What is your maximum daily driving time in hours or minutes?"
+                            if label == "driving_limit"
+                            else "Which single exact duration?",
+                        }
                     ],
                 }
             },
@@ -204,6 +210,13 @@ def test_numeric_chat_negative_requires_clarification_and_unchanged_canonical_pa
         row["map"]["rendered_marker_ids"] = ["other"]
     if fault is None:
         verifier.numeric_clarification(row, parent)
+        if label == "driving_limit":
+            wrong_question = deepcopy(row)
+            wrong_question["output"]["turn"]["interpretation"]["intents"][0]["clarification_question"] = (
+                "Which single exact duration?"
+            )
+            with pytest.raises(core.E2E1VerificationError, match="driving_limit_question_missing"):
+                verifier.numeric_clarification(wrong_question, parent)
     else:
         with pytest.raises(core.E2E1VerificationError):
             verifier.numeric_clarification(row, parent)
@@ -277,3 +290,195 @@ def test_lifecycle_cannot_be_claimed_without_exact_reload_and_undo(fault):
         row["scope"] = "preview_then_explicit_acceptance_and_reload"
     with pytest.raises(core.E2E1VerificationError):
         verifier.journey_lifecycle_http(row, payload, records)
+
+
+def _official_response_fixture(tmp_path):
+    import verify_e2e1_official_live_replan as official
+
+    raw = b"Synthetic unit protocol bytes; never native official evidence."
+    (tmp_path / "official_001.body").write_bytes(raw)
+    digest = hashlib.sha256(raw).hexdigest()
+    source = {
+        "source_id": "big_sur_park",
+        "url": official.URLS["big_sur_park"],
+        "status": "retrieved",
+        "body_sha256": digest,
+        "retrieved_at": "2026-11-03T08:11:21+00:00",
+    }
+    operation = {"operation_id": "operation_" + "a" * 32}
+    parent = {"active_plan_id": "parent", "active_plan_content_hash": "parent_hash"}
+    row = {
+        "body_file": "official_001.body",
+        "body_bytes": len(raw),
+        "body_sha256": digest,
+        "source_id": source["source_id"],
+        "url": source["url"],
+        "reader_url": source["url"],
+        "response_url": source["url"],
+        "status": 200,
+        "method": "GET",
+        "timeout_seconds": 8,
+        "error_type": None,
+        "operation": operation,
+        "request_id": "trip_request_unit",
+        "parent_plan_id": "parent",
+        "parent_content_hash": "parent_hash",
+        "started_at": "2026-11-03T08:11:19+00:00",
+        "completed_at": "2026-11-03T08:11:20+00:00",
+        "resolved_addresses": ["192.0.2.1"],
+        "connections": [{"address": "192.0.2.1", "port": 443}],
+        "tls": {"server_hostname": "www.parks.ca.gov", "check_hostname": True, "verify_mode": 2, "version": "TLSv1.3"},
+    }
+    return official, row, source, operation, parent
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "body",
+        "URL",
+        "status",
+        "method",
+        "operation",
+        "parent",
+        "expired",
+        "future",
+        "naive",
+        "TLS",
+        "DNS",
+        "no_connect",
+        "redirect",
+        "timeout",
+        "oversize",
+        "raw_count_bool",
+        "TLS_name",
+        "TLS_verification",
+        "missing_TLS",
+        "request_id",
+        "response_after_case",
+    ],
+)
+def test_official_live_response_requires_real_byte_identity_and_scoped_transport(tmp_path, fault):
+    official, row, source, operation, parent = _official_response_fixture(tmp_path)
+    if fault == "body":
+        (tmp_path / row["body_file"]).write_bytes(b"changed")
+    elif fault == "URL":
+        row["url"] = "https://example.invalid/"
+    elif fault == "status":
+        row["status"] = 503
+    elif fault == "method":
+        row["method"] = "POST"
+    elif fault == "operation":
+        row["operation"] = {"operation_id": "different"}
+    elif fault == "parent":
+        row["parent_content_hash"] = "different"
+    elif fault == "expired":
+        source["retrieved_at"] = "2026-11-03T07:00:00+00:00"
+    elif fault == "future":
+        source["retrieved_at"] = "2026-11-04T08:11:21+00:00"
+    elif fault == "naive":
+        source["retrieved_at"] = "2026-11-03T08:11:21"
+    elif fault == "TLS":
+        row["tls"]["check_hostname"] = False
+    elif fault == "DNS":
+        row["connections"][0]["address"] = "192.0.2.2"
+    elif fault == "no_connect":
+        row["connections"] = []
+    elif fault == "redirect":
+        row["response_url"] += "&redirected=1"
+    elif fault == "timeout":
+        row["timeout_seconds"] = 30
+    elif fault == "oversize":
+        raw = b"x" * 1_000_001
+        (tmp_path / row["body_file"]).write_bytes(raw)
+        row["body_bytes"] = len(raw)
+        row["body_sha256"] = source["body_sha256"] = hashlib.sha256(raw).hexdigest()
+    elif fault == "raw_count_bool":
+        row["body_bytes"] = True
+    elif fault == "TLS_name":
+        row["tls"]["server_hostname"] = "other.invalid"
+    elif fault == "TLS_verification":
+        row["tls"]["verify_mode"] = 0
+    elif fault == "missing_TLS":
+        row["tls"] = None
+    elif fault == "request_id":
+        row["request_id"] = "trip_request_foreign"
+    elif fault == "response_after_case":
+        row["completed_at"] = "2026-11-03T08:11:23+00:00"
+    args = (tmp_path, row, source, operation, parent, "trip_request_unit", "2026-11-03T08:11:22+00:00")
+    if fault is None:
+        official.official_response(*args)
+    else:
+        with pytest.raises(core.E2E1VerificationError):
+            official.official_response(*args)
+
+
+def test_missing_official_live_bundle_cannot_reclassify_historical_core_failure(tmp_path):
+    import verify_e2e1_official_live_replan as official
+
+    with pytest.raises(core.E2E1VerificationError, match="evidence_malformed"):
+        official.verify(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "wrong_code",
+        "wrong_status",
+        "open_evidence_refused",
+        "persisted_proposal",
+        "child_rendered",
+        "claimed_guide_click",
+        "false_positive_guide",
+        "guide_present",
+        "ordinal_bool",
+    ],
+)
+def test_actual_Yosemite_refusal_never_becomes_positive_guide_coverage(fault):
+    import verify_e2e1_official_live_replan as official
+
+    parent = {
+        "active_plan_id": "parent",
+        "active_plan_content_hash": "hash",
+        "rendered_map_plan_id": "parent",
+        "rendered_geometry_hash": "geometry",
+        "rendered_marker_ids": ["accepted_stop"],
+    }
+    row = {
+        "case": "yosemite",
+        "parent": parent,
+        "rendered": deepcopy(parent),
+        "guide_status": "EXTERNAL_BLOCKED_CURRENT_OFFICIAL_ACCESS",
+        "guide_absence": {"open_count": 0, "guide_count": 0, "day_count": 0, "parent_map": deepcopy(parent)},
+    }
+    payload = {"detail": "trip_planning_official_access_unresolved"}
+    status = 409
+    sources = [{"source_id": "yosemite_conditions", "park_access": "closed_or_unknown"}]
+    reloaded = {"proposal": None}
+    controls = []
+    if fault == "wrong_code":
+        payload["detail"] = "routing_timeout"
+    elif fault == "wrong_status":
+        status = 503
+    elif fault == "open_evidence_refused":
+        sources[0]["park_access"] = "open_with_hazards"
+    elif fault == "persisted_proposal":
+        reloaded["proposal"] = {"child_plan_id": "fabricated"}
+    elif fault == "child_rendered":
+        row["rendered"]["active_plan_id"] = "fabricated"
+    elif fault == "claimed_guide_click":
+        controls.append({"binding_id": "yosemite_guide_open"})
+    elif fault == "false_positive_guide":
+        row["guide_status"] = "POSITIVE_GUIDE_VERIFIED"
+    elif fault == "guide_present":
+        row["guide_absence"]["day_count"] = 1
+    elif fault == "ordinal_bool":
+        row["guide_absence"]["open_count"] = False
+    if fault is None:
+        official.yosemite_refusal(row, payload, status, sources, reloaded, controls)
+        assert row["guide_status"] == "EXTERNAL_BLOCKED_CURRENT_OFFICIAL_ACCESS" and controls == []
+    else:
+        with pytest.raises(core.E2E1VerificationError):
+            official.yosemite_refusal(row, payload, status, sources, reloaded, controls)

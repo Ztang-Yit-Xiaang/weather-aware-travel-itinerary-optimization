@@ -112,9 +112,12 @@ def test_unreasonable_move_is_rejected_with_the_day_over_the_time_limit(client):
             {"type": "move_day", "target": "kings_canyon_national_park", "parameters": {"day": 3}},
         ],
     )
-    assert proposal["state"] == "not_evaluated"
-    assert proposal["reason"] == "no_feasible_local_candidate"
-    assert "Day 3" in proposal["message"] and "12 hours" in proposal["message"]
+    # The evaluated day phase places the moved stop, and the independent evaluator rejects the day.
+    assert proposal["state"] == "ineligible"
+    assert proposal["acceptance_eligible"] is False
+    failures = proposal["runtime_execution"]["evaluation_certificate"]["failures"]
+    assert [(row["code"], row["evidence_refs"]) for row in failures] == [("day_time_exceeded", ["3"])]
+    assert "Day 3" in proposal["message"] and "time limit" in proposal["message"]
 
 
 def test_accepted_move_survives_restart(tmp_path):

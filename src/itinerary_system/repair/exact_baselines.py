@@ -13,7 +13,7 @@ from ..routing import RouteMatrix
 from .baselines import BaselineDecisionRecord
 from .context import PlannerContextMode, context_burden, stop_utility
 from .day_route_solver import DayRouteSolverConfig, _visit_duration, evaluate_route_sequence
-from .master_model import RepairModel, RepairSolution, build_repair_master_model
+from .master_model import RepairModel, RepairSolution, build_repair_master_model, required_stop_lodging
 from .neighborhood import RepairRadius, build_repair_neighborhood
 
 CONTEXT_BLIND_SOLVER = "context_blind_solver"
@@ -237,7 +237,7 @@ def _plan_exact_baseline(
                         travel_minutes += route_evaluation.travel_minutes
                         violations.extend(route_evaluation.violations)
                         for stop_id in day_sequences[str(day)]:
-                            stop_lodging = str(stop_lookup.get(stop_id, {}).get("lodging_id") or "")
+                            stop_lodging = required_stop_lodging(model, stop_id, stop_lookup.get(stop_id, {}), day)
                             if stop_lodging and stop_lodging != lodging_assignments.get(str(day), ""):
                                 violations.append(f"lodging_mismatch:{stop_id}:day:{day}")
                     selected_records = tuple(stop_lookup[stop_id] for stop_id in ordered_ids)

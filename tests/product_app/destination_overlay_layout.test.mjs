@@ -5,42 +5,47 @@ import test from "node:test";
 const staticRoot = new URL("../../src/itinerary_system/product_app/static/", import.meta.url);
 const css = readFileSync(new URL("css/app.css", staticRoot), "utf8");
 const app = readFileSync(new URL("js/app.js", staticRoot), "utf8");
-const stage = ".map-stage:has(.destination-details.is-expanded)";
-const openRouteStage = ".map-stage:has(.destination-details):has(.textual-map-alternative[open])";
+const stage = ".map-stage:is(:has(> .destination-details):has(.textual-map-alternative[open]), :has(> .destination-details.is-expanded), :has(> .map-context-card #find-route-candidates):is(:has(> .poi-candidate-drawer), :has(.textual-map-alternative[open])))";
+const cards = `${stage} > :is(.map-context-card, .poi-candidate-drawer)`;
 function rule(selector) {
-  const block = [...css.replace(/\/\*[\s\S]*?\*\//g, "").matchAll(/([^{}]+)\{([^{}]*)\}/g)].find(([, selectors]) =>
-    selectors.split(",").some(part => part.trim() === selector));
-  assert.ok(block, `Missing bounded-panel layout: ${selector}`);
+  const block = [...css.replace(/\/\*[\s\S]*?\*\//g, "").matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+    .find(([, selectors]) => selectors.trim() === selector);
+  assert.ok(block, `Missing readable-panel contract: ${selector}`);
   return block[2];
 }
 
-// Source layout contracts only; rendered geometry remains a browser acceptance gate.
-for (const layoutStage of [stage, openRouteStage]) {
-  test(`destination panels use separate bounded flow boxes for ${layoutStage}`, () => {
-    assert.match(rule(layoutStage), /display: flex; flex-direction: column/);
-    assert.match(rule(layoutStage), /min-height: 560px/);
-    const route = rule(`${layoutStage} > .map-accessibility-panel`);
-    const destination = rule(`${layoutStage} > .destination-details`);
-    for (const box of [route, destination]) {
-      assert.match(box, /position: static/);
-      assert.match(box, /width: 100%/);
-      assert.match(box, /min-width: 0/);
-    }
-    assert.match(route, /order: -1/);
-    assert.match(route, /max-height: min\(24dvh, 160px\)/);
-    assert.match(route, /min-height: 52px/);
-    assert.match(destination, /flex: 1 1 0/);
-    assert.match(destination, /height: auto/);
-    assert.match(destination, /min-height: 180px/);
-  });
-}
+// Source contracts only: real visible area, hit targets and scroll reachability
+// remain unchanged browser acceptance requirements.
+test("warning remains separate from the open route details allocation", () => {
+  assert.match(rule(stage), /display: flex; flex-direction: column/);
+  assert.doesNotMatch(rule(stage), /min-height: 560px/);
+  assert.match(rule(stage), /overflow-y: auto/);
+  const panel = rule(`${stage} > .map-accessibility-panel`);
+  assert.match(panel, /position: static/);
+  assert.match(panel, /flex: 0 0 auto/);
+  assert.match(panel, /max-height: none; overflow: visible/);
+  const details = rule(`${stage} > .map-accessibility-panel > .textual-map-alternative[open]`);
+  assert.match(details, /flex: 0 0 160px; max-height: 160px; overflow: auto/);
+});
 
-test("text route and destination content retain independent scrolling and native disclosure", () => {
+test("road inspector and drawer use the same bounded flow as other workspace cards", () => {
+  const bounded = rule(cards);
+  assert.match(bounded, /position: static; flex: 0 0 auto/);
+  assert.match(bounded, /width: 100%; min-width: 0/);
+  assert.match(bounded, /min-height: 180px; max-height: min\(48dvh, 360px\)/);
+  assert.match(rule(`${stage} > .map-context-card:has(#find-route-candidates)`), /display: block/);
+  assert.match(rule(`${stage} > :is(.interest-map-summary, .map-note, .map-legend, .map-attribution)`), /position: static/);
+  assert.match(rule(`${stage} > .draft-bar`), /position: sticky/);
+  assert.match(rule(`${stage} > .draft-bar`), /bottom: 0/);
+});
+
+test("expanded details have their own larger bound and retain native inner scrolling", () => {
+  assert.match(rule(`${stage} > .destination-details.is-expanded`), /height: min\(72dvh, 640px\)/);
+  assert.match(rule(`${stage} > .destination-details.is-expanded`), /min-height: 360px; max-height: 640px/);
   assert.match(css, /\.textual-map-alternative \{[^}]*overflow: auto/);
   assert.match(css, /\.destination-content \{[^}]*overflow-y: auto/);
   assert.match(app, /<details class="textual-map-alternative"/);
   assert.match(app, /<summary>Text route description<\/summary>/);
-  assert.match(rule(`${stage} > .map-accessibility-panel`), /overflow: auto/);
 });
 
 test("details expansion and repeated keyboard tab navigation preserve state without map rendering", () => {

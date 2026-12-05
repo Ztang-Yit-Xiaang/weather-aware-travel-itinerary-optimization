@@ -11,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from test_e2e1_live_copilot_evidence import _historical_request, _synthetic_provider_path
 
 from itinerary_system.product_app.copilot import DeterministicCopilotAdapter
 from itinerary_system.product_app.copilot_prompt import build
@@ -23,7 +24,6 @@ ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location("live_v2_verifier", ROOT / "scripts/verify_e2e1_live_copilot_chat.py")
 verifier = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(verifier)
-OLD = "results/e2e/runtime_optimizer_repair_replay_20260905_v5/live_copilot_chat/provider_exact_llm_io.json"
 FAKE = "results/repairs/r07_typed_chat_20260908/exact_io_v2/current_live_context.json"
 
 
@@ -148,8 +148,8 @@ def test_complete_approved_prompt_dispatches_once_but_local_blocks_do_not(tmp_pa
     )
 
 
-def test_historical_v1_requires_explicit_policy_and_keeps_original_bytes(recorded_runtime_inputs):
-    evidence = recorded_runtime_inputs / OLD
+def test_historical_v1_requires_explicit_policy_and_keeps_original_bytes(tmp_path):
+    evidence = _synthetic_provider_path(tmp_path)
     original = evidence.read_bytes()
     provider = json.loads(original)
     request_text = provider["records"][0]["request_body_utf8"]
@@ -263,12 +263,8 @@ def test_current_v2_forgery_fails_closed(current_context, mutation):
         verify_request(request_for(context))
 
 
-def test_historical_flag_cannot_authorize_rewritten_v1_context_or_v2_old_instructions(
-    current_context, recorded_runtime_inputs
-):
-    old = json.loads(
-        json.loads((recorded_runtime_inputs / OLD).read_text(encoding="utf-8"))["records"][0]["request_body_utf8"]
-    )
+def test_historical_flag_cannot_authorize_rewritten_v1_context_or_v2_old_instructions(current_context):
+    old = _historical_request()
     old_context = json.loads(
         re.search(r"<workspace_context>\n(.*?)\n</workspace_context>", old["input"], re.S).group(1)
     )

@@ -73,11 +73,11 @@ def test_typed_edit_capabilities_are_closed_and_truthful(tmp_path: Path) -> None
         "report_route_issue",
     }
     assert capabilities["operations"]["set_stop_day"] == {
-        "enabled": False,
-        "feedback_tier": "draft_only",
-        "preview_executable": False,
-        "evaluated_repair": False,
-        "blocking_code": "unsupported_optimizer_mapping",
+        "enabled": True,
+        "feedback_tier": "evaluated",
+        "preview_executable": True,
+        "evaluated_repair": True,
+        "blocking_code": None,
     }
     assert capabilities["operations"]["set_stop_order"] == {
         "enabled": True,
@@ -94,8 +94,8 @@ def test_typed_edit_capabilities_are_closed_and_truthful(tmp_path: Path) -> None
         "preview_executable": True,
         "evaluated_repair": True,
         "blocking_code": None,
-        "supported_evaluated_modes": ["exact"],
-        "draft_only_modes": ["preferred", "minimum", "maximum", "range"],
+        "supported_evaluated_modes": ["exact", "preferred", "minimum", "maximum", "range"],
+        "draft_only_modes": [],
         "unsupported_mode_blocking_code": "duration_mode_evaluation_not_supported",
         "scalar_plan_field": "visit_duration_minutes",
         "typed_plan_field": "duration_constraint",
@@ -113,7 +113,9 @@ def test_typed_edit_capabilities_are_closed_and_truthful(tmp_path: Path) -> None
         "combinable_operation_types": [
             "add_candidate",
             "keep_stop",
+            "move_day",
             "replace_nearby",
+            "set_stop_day",
             "set_stop_duration",
             "set_stop_order",
             "set_stop_role",
@@ -132,13 +134,13 @@ def test_typed_edit_capabilities_are_closed_and_truthful(tmp_path: Path) -> None
             "meal",
             "rest_stop",
             "scenic_stop",
+            "origin",
+            "destination",
         ],
         "draft_only_roles": [
             "lodging",
             "transport_hub",
             "route_waypoint",
-            "origin",
-            "destination",
         ],
         "unsupported_role_blocking_code": "stop_role_evaluation_not_supported",
         "typed_plan_field": "itinerary_role",
@@ -147,7 +149,9 @@ def test_typed_edit_capabilities_are_closed_and_truthful(tmp_path: Path) -> None
         "combinable_operation_types": [
             "add_candidate",
             "keep_stop",
+            "move_day",
             "replace_nearby",
+            "set_stop_day",
             "set_stop_duration",
             "set_stop_order",
             "set_stop_role",
@@ -187,7 +191,8 @@ def test_changed_set_stop_day_runs_pipeline_and_moves_the_stop() -> None:
     assert compiled.reason is None
     days = {row["day"]: row["stop_ids"] for row in compiled.child_plan["ordered_days"]}
     assert "griffith_observatory" in days[4]
-    assert 3 not in days
+    # The emptied source day stays in the trip (with its lodging and route), now without stops.
+    assert days.get(3, []) == []
     assert compiled.certificate["plan_id"] == compiled.child_plan["plan_id"]
 
 
@@ -211,7 +216,7 @@ def test_same_day_set_stop_day_is_rejected_before_append(tmp_path: Path) -> None
     assert restored.json()["session"]["draft"] == []
 
 
-def test_draft_only_edit_persists_impacts_and_undoes_without_certification(tmp_path: Path) -> None:
+def test_range_edit_persists_impacts_and_undoes_without_acceptance(tmp_path: Path) -> None:
     state_root = tmp_path / "state"
     first = _client(state_root)
     with first:
@@ -261,19 +266,19 @@ def test_draft_only_edit_persists_impacts_and_undoes_without_certification(tmp_p
                 "operation_id": operation_id,
                 "type": "set_stop_duration",
                 "target": "griffith_observatory",
-                "feedback_tier": "draft_only",
-                "preview_executable": False,
-                "evaluated_repair": False,
+                "feedback_tier": "evaluated",
+                "preview_executable": True,
+                "evaluated_repair": True,
                 "changed_attributes": ["duration"],
-                "blocking_codes": ["duration_mode_evaluation_not_supported"],
+                "blocking_codes": [],
             }
         ]
         assert payload["summary"] == {
             "operation_count": 1,
-            "evaluated_executable_count": 0,
-            "draft_only_count": 1,
-            "can_run_evaluated_preview": False,
-            "blocking_codes": ["duration_mode_evaluation_not_supported"],
+            "evaluated_executable_count": 1,
+            "draft_only_count": 0,
+            "can_run_evaluated_preview": True,
+            "blocking_codes": [],
         }
 
         evaluated = first.post(
@@ -281,8 +286,8 @@ def test_draft_only_edit_persists_impacts_and_undoes_without_certification(tmp_p
             headers=headers,
             json={"expected_revision": 1},
         )
-        assert evaluated.status_code == 409
-        assert evaluated.json()["detail"] == "duration_mode_evaluation_not_supported"
+        assert evaluated.status_code == 200
+        assert evaluated.json()["proposal"]["plan_diff"]["duration_changes"][0]["to_constraint"]["mode"] == "range"
 
     with _client(state_root) as restored:
         snapshot = restored.get(f"/api/sessions/{session_id}", headers=headers)
@@ -291,7 +296,7 @@ def test_draft_only_edit_persists_impacts_and_undoes_without_certification(tmp_p
         undone = restored.post(
             f"/api/sessions/{session_id}/draft/undo",
             headers=headers,
-            json={"expected_revision": 1},
+            json={"expected_revision": 2},
         )
         assert undone.status_code == 200
         assert undone.json()["undone"]["operation_id"] == operation_id

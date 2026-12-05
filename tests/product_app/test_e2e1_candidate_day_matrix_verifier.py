@@ -47,6 +47,7 @@ def _http(path, request, response):
     return {
         "phase": "original_candidate_day_1",
         "method": "POST",
+        "response_status_code": 200,
         "url": "http://127.0.0.1:8127/api/sessions/session" + path,
         "request_body_utf8": json.dumps(request),
         "response_body_utf8": json.dumps(response),
@@ -83,6 +84,24 @@ def _controls(enabled=True, day_disabled=False, preview_disabled=True):
     ]
 
 
+def _receipt(request, committed, action):
+    return {
+        "action": action,
+        "mutation_id": request["mutation_id"],
+        "expected_revision": request["expected_revision"],
+        "committed_revision": committed,
+        "request_sha256": hashlib.sha256(
+            json.dumps(
+                {"action": action, "payload": request},
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+                allow_nan=False,
+            ).encode("utf-8")
+        ).hexdigest(),
+    }
+
+
 def _case(blocked=False):
     parent, matrix, anchors = _fixture(blocked)
     ready, evidence = verifier.readiness(parent, matrix, anchors, "candidate", 1)
@@ -99,6 +118,7 @@ def _case(blocked=False):
     }
     request = {key: operation[key] for key in ("type", "target", "parameters", "source")}
     request["expected_revision"] = 4
+    request["mutation_id"] = "mutation_" + "a" * 32
     session = {
         "session_id": "session",
         "revision": 5,
@@ -106,7 +126,7 @@ def _case(blocked=False):
         "draft": [operation],
         "proposal": None,
     }
-    staged = {"operation": operation, "session": session}
+    staged = {"operation": operation, "session": session, "mutation_receipt": _receipt(request, 5, "operations")}
     item = {
         "operation_id": "operation",
         "type": "add_candidate",
@@ -132,7 +152,12 @@ def _case(blocked=False):
             "blocking_codes": item["blocking_codes"],
         },
     }
-    undo = {"undone": operation, "session": {**session, "revision": 6, "draft": []}}
+    undo_request = {"expected_revision": 5, "mutation_id": "mutation_" + "b" * 32}
+    undo = {
+        "undone": operation,
+        "session": {**session, "revision": 6, "draft": []},
+        "mutation_receipt": _receipt(undo_request, 6, "undo"),
+    }
     ack = {
         "active_plan_id": "parent",
         "active_plan_content_hash": parent["content_hash"],
@@ -179,7 +204,7 @@ def _case(blocked=False):
     records = [
         _http("/draft/operations", request, staged),
         _http("/draft/impact-preview", {"expected_revision": 5}, impact),
-        _http("/draft/undo", {"expected_revision": 5}, undo),
+        _http("/draft/undo", undo_request, undo),
     ]
     snapshot = {"parent": parent, "session_id": "session", "map_ack": deepcopy(ack)}
     return case, records, snapshot
@@ -738,3 +763,72 @@ def test_candidate_network_cannot_hide_errors_or_unready_map(tmp_path, fault):
         files["llm_io.json"]["provider_call_count"] = 1
     with pytest.raises(core.E2E1VerificationError):
         _network_run(tmp_path, files, parent)
+
+
+@pytest.mark.parametrize("action", ["operations", "undo"])
+def test_current_mutation_receipt_is_cryptographically_bound(action):
+    request = {"mutation_id": "mutation_" + "1" * 32, "expected_revision": 0}
+    response = {"session": {"revision": 1}, "mutation_receipt": _receipt(request, 1, action)}
+    verifier.mutation_receipt(request, response, action)
+
+
+@pytest.mark.parametrize("action", ["operations", "undo"])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing_id",
+        "bad_id",
+        "request_float",
+        "request_bool",
+        "session_float",
+        "session_bool",
+        "missing_receipt",
+        "wrong_action",
+        "wrong_hash",
+        "wrong_id",
+        "receipt_expected_float",
+        "receipt_expected_bool",
+        "receipt_committed_float",
+        "receipt_committed_bool",
+        "extra_receipt_field",
+        "edited_request",
+    ],
+)
+def test_mutation_receipt_refuses_forged_or_coerced_envelopes(action, fault):
+    request = {"mutation_id": "mutation_" + "1" * 32, "expected_revision": 0}
+    response = {"session": {"revision": 1}, "mutation_receipt": _receipt(request, 1, action)}
+    receipt = response["mutation_receipt"]
+    if fault == "missing_id":
+        del request["mutation_id"]
+    elif fault == "bad_id":
+        request["mutation_id"] = "mutation_invalid"
+    elif fault == "request_float":
+        request["expected_revision"] = 0.0
+    elif fault == "request_bool":
+        request["expected_revision"] = False
+    elif fault == "session_float":
+        response["session"]["revision"] = 1.0
+    elif fault == "session_bool":
+        response["session"]["revision"] = True
+    elif fault == "missing_receipt":
+        del response["mutation_receipt"]
+    elif fault == "wrong_action":
+        receipt["action"] = "selection"
+    elif fault == "wrong_hash":
+        receipt["request_sha256"] = "0" * 64
+    elif fault == "wrong_id":
+        receipt["mutation_id"] = "mutation_" + "2" * 32
+    elif fault == "receipt_expected_float":
+        receipt["expected_revision"] = 0.0
+    elif fault == "receipt_expected_bool":
+        receipt["expected_revision"] = False
+    elif fault == "receipt_committed_float":
+        receipt["committed_revision"] = 1.0
+    elif fault == "receipt_committed_bool":
+        receipt["committed_revision"] = True
+    elif fault == "extra_receipt_field":
+        receipt["unexpected"] = True
+    elif fault == "edited_request":
+        request["note"] = "changed after signing"
+    with pytest.raises(core.E2E1VerificationError, match="mutation_"):
+        verifier.mutation_receipt(request, response, action)

@@ -212,3 +212,62 @@ test("a no-effect rejection on a retry does not clear an earlier uncertain attem
   f.setFault({before:()=>{throw Object.assign(new Error("Already matches"),{status:409,code:"draft_no_effect"});}});
   await assert.rejects(r.retry(),/Already matches/);assert.equal(r.blocked,true);assert.ok(f.values.get("pending"));
 });
+
+// Definitive build rejections happen in middleware before the first request can commit.
+for (const action of ["selection", "operations", "undo"]) {
+  for (const [status, code] of [[409, "product_client_build_mismatch"], [503, "product_server_build_changed"]]) {
+    test(action + ": initial " + code + " clears the rejected journal across reload", async () => {
+      const f = fixture(), recovery = f.create();
+      const rejected = Object.assign(new Error(code), {status, code});
+      f.setFault({before: () => { throw rejected; }});
+      await assert.rejects(recovery.submit(action, bodyFor(action)), error => error === rejected);
+      assert.equal(recovery.blocked, false);
+      assert.equal(f.values.size, 0);
+      assert.equal(f.current.revision, 7);
+      assert.equal(f.durable.size, 0);
+      assert.equal(f.calls.length, 1, "A rejection must not trigger another request");
+      const fresh = f.create();
+      assert.equal(await fresh.restore(), null);
+      f.setFault(null);
+      assert.equal((await fresh.submit(action, bodyFor(action))).session.revision, 8);
+      const posts = f.calls.filter(call => call.options.method === "POST");
+      assert.equal(posts.length, 2);
+      assert.notEqual(posts[0].options.body.mutation_id, posts[1].options.body.mutation_id);
+    });
+    test(action + ": retry " + code + " retains a lost committed reply", async () => {
+      const f = fixture(), recovery = f.create();
+      f.setFault({after: () => { throw new TypeError("Reply lost"); }});
+      await assert.rejects(recovery.submit(action, bodyFor(action)), /Reply lost/);
+      const journal = f.values.get("pending");
+      assert.equal(f.current.revision, 8);
+      const rejected = Object.assign(new Error(code), {status, code});
+      f.setFault({before: () => { throw rejected; }});
+      await assert.rejects(recovery.retry(), error => error === rejected);
+      assert.equal(recovery.blocked, true);
+      assert.equal(f.values.get("pending"), journal);
+      const posts = f.calls.filter(call => call.options.method === "POST");
+      assert.equal(posts.length, 2);
+      assert.deepEqual(posts[1].options.body, posts[0].options.body);
+      f.setFault(null);
+      const resolved = await recovery.check();
+      assert.equal(resolved.recovery_outcome, "applied");
+      assert.equal(resolved.session.revision, 8);
+      assert.equal(recovery.blocked, false);
+      assert.equal(f.calls.filter(call => call.options.method === "POST").length, 2);
+    });
+  }
+}
+for (const [status, code] of [
+  [503, "product_client_build_mismatch"], [409, "product_server_build_changed"],
+  [409, "other_conflict"], [503, "other_unavailable"],
+]) {
+  test("unrecognized build pair keeps uncertainty: " + status + "/" + code, async () => {
+    const f = fixture(), recovery = f.create();
+    f.setFault({before: () => { throw Object.assign(new Error(code), {status, code}); }});
+    await assert.rejects(recovery.submit("operations", bodyFor("operations")));
+    assert.equal(recovery.blocked, true);
+    assert.equal(f.values.size, 1);
+    await assert.rejects(recovery.submit("operations", bodyFor("operations")), /Resolve/);
+    assert.equal(f.calls.length, 1);
+  });
+}

@@ -3,36 +3,53 @@
 from __future__ import annotations
 
 import math
-import re
 import threading
-from ast import literal_eval
 from collections.abc import Iterable
-from dataclasses import asdict, dataclass, replace
+from copy import deepcopy
+from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from ..config import load_trip_config
 from ..evaluation import PlanEvaluator, PlanEvaluatorConfig
-from ..pipeline_runner import (
-    PipelineRunContext,
-    RefreshPolicy,
-    run_deterministic_context_aware_heuristic_executor,
-)
 from ..plans.attribute_ownership import attribute_ownership_rows
 from ..plans.diff import PlanDiffBuilder
 from ..repair.context import context_evaluation_requirements
 from ..repair.day_route_solver import DayRouteSolverConfig
 from ..repair_planner import ParsedRepairIntent, RepairRequest
-from ..research_artifacts import PlanArtifactV2, PlannerRun, stable_content_hash
+from ..research_artifacts import PlannerRun, stable_content_hash
 from ..routing import RouteMatrix, RouteMatrixCell, RouteMatrixCellMissing, RouteMatrixNotPublicationEligible
+from .draft_compiler_support import (  # noqa: F401  (re-exported: callers import these from here)
+    _candidate_parameter,
+    _endpoint_roles,
+    _finite_unit_interval,
+    _operation_record,
+    _plan_artifact,
+    _plan_stop_ids,
+    _record,
+    _route_matrix,
+    _stop_id,
+    _unevaluated_outcome,
+    _valid_day,
+    _verify_certificate_id,
+    _verify_diff,
+)
+from .draft_operation_compilers import OperationCompilersMixin
+from .draft_types import (  # noqa: F401  (re-exported: callers import these from here)
+    _DAY_ANCHORS,
+    _PREFERENCES,
+    CANONICAL_OPERATIONS,
+    LEGACY_CAPABILITY_OPERATIONS,
+    CompiledDraftPreview,
+    ExecutableCandidate,
+)
+from .draft_verification import DraftVerificationMixin
 from .evaluated_stop_edits import (
-    EvaluatedStopDurationCompiler,
+    ROLE_SOURCE,
     EvaluatedStopOrderCompiler,
-    EvaluatedStopRoleCompiler,
-    EvaluatedStopTimeWindowCompiler,
     _route_legs,
+    allocate_duration_minutes,
 )
 from .interaction_contracts import (
     ATOMIC_COMPOSABLE_OPERATIONS,
@@ -40,80 +57,11 @@ from .interaction_contracts import (
     DRAFT_ONLY_TYPED_EDIT_OPERATIONS,
     DraftOperationTypeV2,
 )
+from .route_delta import apply_edit_route_evidence, edit_route_evidence
 from .workspace import WorkspaceError
 
-CANONICAL_OPERATIONS = frozenset(
-    {
-        "replan_trip",
-        "keep_stop",
-        "lock_stop",
-        "mark_flexible",
-        "move_day",
-        "route_feedback",
-        "replace_nearby",
-        "add_candidate",
-        "remove_stop",
-        DraftOperationTypeV2.SET_STOP_DAY.value,
-        DraftOperationTypeV2.SET_STOP_ORDER.value,
-        DraftOperationTypeV2.SET_STOP_ROLE.value,
-        DraftOperationTypeV2.SET_STOP_DURATION.value,
-        DraftOperationTypeV2.SET_STOP_TIME_WINDOW.value,
-    }
-)
-LEGACY_CAPABILITY_OPERATIONS = CANONICAL_OPERATIONS - {
-    "replan_trip",
-    DraftOperationTypeV2.SET_STOP_DAY.value,
-    DraftOperationTypeV2.SET_STOP_ORDER.value,
-    DraftOperationTypeV2.SET_STOP_ROLE.value,
-    DraftOperationTypeV2.SET_STOP_DURATION.value,
-    DraftOperationTypeV2.SET_STOP_TIME_WINDOW.value,
-}
 
-_PREFERENCES = frozenset({"reduce_contextual_risk", "reduce_driving", "preserve_experience"})
-_DAY_ANCHORS = {
-    1: ("los_angeles_international_airport", "the_line_la"),
-    2: ("the_line_la", "the_line_la"),
-    3: ("the_line_la", "the_line_la"),
-    4: ("the_line_la", "hotel_milo_santa_barbara"),
-    5: ("hotel_milo_santa_barbara", "hotel_milo_santa_barbara"),
-    6: ("hotel_milo_santa_barbara", "hotel_milo_santa_barbara"),
-    7: ("hotel_milo_santa_barbara", "san_francisco_international_airport"),
-}
-
-
-@dataclass(frozen=True)
-class ExecutableCandidate:
-    candidate_id: str
-    label: str
-    replaced_stop_id: str
-    child_plan_id: str
-    source_request_id: str
-    record: dict[str, Any]
-    bundle: Any
-
-
-@dataclass(frozen=True)
-class CompiledDraftPreview:
-    """In-memory pipeline result; W5 remains the only acceptance authority."""
-
-    state: str
-    reason: str | None
-    source_request_id: str
-    operations: tuple[dict[str, Any], ...]
-    source_bundle: Any
-    child_plan: dict[str, Any] | None = None
-    diff: dict[str, Any] | None = None
-    certificate: dict[str, Any] | None = None
-    planner_run: dict[str, Any] | None = None
-    parent_route_legs: tuple[dict[str, Any], ...] = ()
-    route_legs: tuple[dict[str, Any], ...] = ()
-    schedule_impact: dict[str, Any] | None = None
-    execution_mode: str = "deterministic_repair_pipeline"
-    runtime_execution: dict[str, Any] | None = None
-    blocking_findings: tuple[dict[str, Any], ...] = ()
-
-
-class FrozenDraftCompiler:
+class FrozenDraftCompiler(DraftVerificationMixin, OperationCompilersMixin):
     """Compile the canonical vocabulary against a closed artifact-backed universe."""
 
     def __init__(
@@ -155,9 +103,15 @@ class FrozenDraftCompiler:
         ) == "product-demo-package-v2"
         self._runtime_cache: tuple[RouteMatrix, DayRouteSolverConfig, Any] | None = None
         self._runtime_cache_lock = threading.RLock()
+        self._edit_route_base = self._base_bundle.route_matrix
+        self._route_evidence: dict[str, Any] | None = None
 
     def for_parent(
-        self, parent_plan: dict[str, Any], *, planning_bundle: dict[str, Any] | None = None
+        self,
+        parent_plan: dict[str, Any],
+        *,
+        planning_bundle: dict[str, Any] | None = None,
+        route_evidence: dict[str, Any] | None = None,
     ) -> FrozenDraftCompiler:
         """Bind verified current plan data to the same immutable evidence inputs.
 
@@ -165,6 +119,8 @@ class FrozenDraftCompiler:
         remains its registered parent; it is not rewritten as a new repair.
         """
         parent = _plan_artifact(parent_plan)
+        if planning_bundle is None:
+            planning_bundle = self._planning_baseline_bundle
         if planning_bundle is None and (
             parent.context_snapshot_id != self._parent_artifact.context_snapshot_id
             or parent.catalog_snapshot_id != self._parent_artifact.catalog_snapshot_id
@@ -203,7 +159,15 @@ class FrozenDraftCompiler:
                 },
             )
         else:
-            compiler._runtime_cache = self._runtime_cache
+            if _endpoint_roles(parent_plan) == _endpoint_roles(self.parent_plan):
+                compiler._runtime_cache = self._runtime_cache
+        compiler._edit_route_base = planning_bundle["route_matrix"] if planning_bundle else self._edit_route_base
+        inherited = route_evidence if route_evidence is not None else self._route_evidence
+        if inherited is not None:
+            matrix = apply_edit_route_evidence(compiler._edit_route_base, inherited)
+            compiler._base_bundle = replace(compiler._base_bundle, route_matrix=matrix)
+            compiler._runtime_cache = None
+            compiler._route_evidence = deepcopy(inherited)
         return compiler
 
     def capabilities(self) -> dict[str, Any]:
@@ -248,6 +212,20 @@ class FrozenDraftCompiler:
         }
         if self._coherent_product:
             capabilities["executable_combinations"][0]["operations"] = sorted(ATOMIC_COMPOSABLE_OPERATIONS)
+        if not self._unsupported_product_operation("remove_stop"):
+            capabilities["operations"]["remove_stop"] = {
+                "enabled": True,
+                "preview_executable": True,
+                "status": "deterministic_pipeline",
+            }
+            capabilities["executable_combinations"].append(
+                {
+                    "operations": ["remove_stop"],
+                    "cardinality": 1,
+                    "description": "Skip one accepted stop and independently evaluate the connecting route.",
+                }
+            )
+        if self._coherent_product:
             readiness = [
                 self.candidate_addition_readiness(candidate_id, day)
                 for candidate_id in sorted(self._candidates.keys() - self.parent_stop_ids)
@@ -412,6 +390,14 @@ class FrozenDraftCompiler:
         normalized = tuple(_operation_record(operation) for operation in operations)
         if not normalized:
             raise WorkspaceError("draft_is_empty")
+        # A removal combines with other edits, except on a dated whole-trip plan: there it stays its
+        # own draft so dated access and corridor checks are never skipped.
+        if (
+            self._planning_baseline_bundle is not None
+            and any(row["type"] == "remove_stop" for row in normalized)
+            and len(normalized) != 1
+        ):
+            raise WorkspaceError("stop_removal_requires_separate_draft", 409)
         if any(row["type"] == "replan_trip" for row in normalized):
             from .trip_replanner import compile_trip_replan
 
@@ -434,24 +420,27 @@ class FrozenDraftCompiler:
                 if row["type"] in schedule_attributes
             )
             combined = bool(attribute_ownership_rows(self._parent_artifact.owned_constraints, changed_keys))
+        combined = combined or self._has_endpoint_role_edit(normalized)
         if combined and (
             not self._coherent_product or any(row["type"] not in self._composable_operations() for row in normalized)
         ):
             raise WorkspaceError("draft_evaluated_operation_combination_unsupported", 409)
-        if present_direct_types == {DraftOperationTypeV2.SET_STOP_DURATION.value}:
-            duration_modes = {
-                (row.get("parameters", {}).get("duration") or {}).get("mode")
-                for row in normalized
-                if row["type"] == DraftOperationTypeV2.SET_STOP_DURATION.value
-            }
-            if "exact" in duration_modes and len(duration_modes) > 1:
-                raise WorkspaceError("draft_evaluated_operation_combination_unsupported", 409)
         self._validate_operations(normalized)
         self._reject_conflicts(normalized)
+        if self._coherent_product and (
+            any(row["type"] in {"move_day", "set_stop_day", "remove_stop"} for row in normalized)
+            or self._has_endpoint_role_edit(normalized)
+        ):
+            prepared = self._prepare_day_routes(normalized, read_only=read_only)
+            if prepared is not self:
+                compiled = prepared.compile(normalized, accepted_plan_id=accepted_plan_id, read_only=read_only)
+                return replace(compiled, route_evidence=prepared._route_evidence)
         if combined:
             return self._compile_combined(normalized)
+        if self._coherent_product and all(row["type"] in {"move_day", "set_stop_day"} for row in normalized):
+            return self._compile_stop_sequence(normalized)
         if any(row["type"] == DraftOperationTypeV2.SET_STOP_ORDER.value for row in normalized):
-            return self._compile_stop_order(normalized)
+            return self._compile_stop_sequence(normalized)
         if any(row["type"] == DraftOperationTypeV2.SET_STOP_ROLE.value for row in normalized):
             return self._compile_stop_role(normalized)
         if any(row["type"] == DraftOperationTypeV2.SET_STOP_DURATION.value for row in normalized):
@@ -565,6 +554,145 @@ class FrozenDraftCompiler:
             runtime_execution=receipt,
         )
 
+    def _expected_day_stops(self, operations: tuple[dict[str, Any], ...]) -> dict[int, list[str]]:
+        days = {row["day"]: list(row["stop_ids"]) for row in self.parent_plan["ordered_days"]}
+        moved = {row["target"] for row in operations if row["type"] in {"move_day", "set_stop_day"}}
+        for day in days:
+            days[day] = [stop for stop in days[day] if stop not in moved]
+        for row in operations:
+            if row["type"] in {"move_day", "set_stop_day"}:
+                days[row["parameters"]["day"]].append(row["target"])
+        for row in operations:
+            if row["type"] == "replace_nearby":
+                day = self._parent_day_by_stop[row["target"]]
+                days[day] = [
+                    _candidate_parameter(row["parameters"]) if stop == row["target"] else stop for stop in days[day]
+                ]
+            elif row["type"] == "remove_stop":
+                days[self._parent_day_by_stop[row["target"]]].remove(row["target"])
+            elif row["type"] == "add_candidate":
+                days[row["parameters"]["day"]].append(row["target"])
+        roles = {_stop_id(stop): stop.get("itinerary_role") for stop in self.parent_plan["selected_stops"]}
+        for row in operations:
+            if row["type"] == "set_stop_role":
+                roles[row["target"]] = row["parameters"]["role"]
+        endpoints = {}
+        for role, day in (("origin", min(days)), ("destination", max(days))):
+            targets = [target for target, actual_role in roles.items() if actual_role == role]
+            if len(targets) > 1:
+                raise WorkspaceError("trip_endpoint_conflict", 409)
+            if not targets:
+                continue
+            target = targets[0]
+            if target not in {stop for stops in days.values() for stop in stops}:
+                raise WorkspaceError("trip_endpoint_missing", 409)
+            if any(
+                row["type"] in {"set_stop_day", "move_day"}
+                and row["target"] == target
+                and row["parameters"]["day"] != day
+                for row in operations
+            ):
+                raise WorkspaceError("trip_endpoint_position_conflict", 409)
+            for stops in days.values():
+                if target in stops:
+                    stops.remove(target)
+            days[day].insert(0, target) if role == "origin" else days[day].append(target)
+            endpoints[role] = target
+        for row in operations:
+            if row["type"] == "set_stop_order":
+                stops = days[row["parameters"]["day"]]
+                if row["target"] not in stops or row["parameters"]["sequence_index"] >= len(stops):
+                    raise WorkspaceError("draft_order_index_invalid", 409)
+                stops.remove(row["target"])
+                stops.insert(row["parameters"]["sequence_index"], row["target"])
+        if (
+            endpoints.get("origin")
+            and days[min(days)][0] != endpoints["origin"]
+            or endpoints.get("destination")
+            and days[max(days)][-1] != endpoints["destination"]
+        ):
+            raise WorkspaceError("trip_endpoint_position_conflict", 409)
+        return days
+
+    def _prepare_day_routes(self, operations: tuple[dict[str, Any], ...], *, read_only: bool) -> FrozenDraftCompiler:
+        """Fetch absent directed roads once, then replay the exact additive evidence."""
+        import json
+        from dataclasses import fields
+
+        from ..routing.provider import RouteLegRequest
+        from .persistence import LocalStateLayout
+        from .routing_runtime import RuntimeRoutingError, RuntimeRoutingService
+
+        matrix, config, _ = self._runtime_inputs()
+        day_compiler = self._day_phase_compiler(operations)
+        day_config = day_compiler._runtime_inputs()[1]
+        day_rows = tuple(row for row in operations if row["type"] in {"move_day", "set_stop_day"})
+        required = set()
+        endpoint_rows = tuple(row for row in operations if row["type"] in {"set_stop_role", "move_day", "set_stop_day"})
+        endpoint_config = (
+            self.for_parent(self._endpoint_projection(endpoint_rows).to_record())._runtime_inputs()[1]
+            if self._has_endpoint_role_edit(operations)
+            else config
+        )
+        for days, route_config in (
+            (day_compiler._expected_day_stops(day_rows), day_config),
+            (self._expected_day_stops(operations), endpoint_config),
+        ):
+            for day, stops in days.items():
+                path = [route_config.start_anchor_by_day[day], *stops, route_config.end_anchor_by_day[day]]
+                required.update((a, b) for a, b in zip(path, path[1:], strict=False) if a != b)
+        missing = sorted(required - matrix.cells.keys())
+        if not missing or self.planning_state_root is None:
+            return self
+        identity = stable_content_hash(
+            {"parent": self.parent_plan["content_hash"], "base": matrix.source_content_sha256, "pairs": missing}
+        )
+        cache = self.planning_state_root / "route_edits" / (identity + ".json")
+        with self._runtime_cache_lock:
+            if cache.is_file():
+                try:
+                    evidence = json.loads(cache.read_text(encoding="utf-8"))
+                except (OSError, ValueError) as exc:
+                    raise WorkspaceError("route_edit_evidence_invalid", 409) from exc
+                apply_edit_route_evidence(self._base_bundle.route_matrix, evidence)
+                if {(row["origin_id"], row["destination_id"]) for row in evidence["cells"]} != set(missing):
+                    raise WorkspaceError("route_edit_evidence_invalid", 409)
+            else:
+                if read_only:
+                    raise WorkspaceError("route_edit_evidence_required", 409)
+                points = {
+                    row["entity_id"]: (row["latitude"], row["longitude"])
+                    for row in self._base_bundle.run_manifest["scenario"]["place_sources"]
+                }
+                for cell in matrix.cells.values():
+                    if len(cell.geometry) >= 2 and cell.road_validated and not cell.fallback_used:
+                        points[cell.origin_id] = cell.geometry[0]
+                        points[cell.destination_id] = cell.geometry[-1]
+                router = self.planning_router or RuntimeRoutingService(
+                    base_url=self.planning_routing_url or "http://127.0.0.1:5000"
+                )
+                rows = []
+                for origin, destination in missing:
+                    if origin not in points or destination not in points:
+                        raise WorkspaceError("draft_candidate_route_evidence_missing", 409)
+                    try:
+                        leg = router.route(RouteLegRequest(origin, destination, points[origin], points[destination]))
+                    except RuntimeRoutingError as exc:
+                        raise WorkspaceError(exc.code, 409) from exc
+                    if leg.origin_id != origin or leg.destination_id != destination:
+                        raise WorkspaceError("route_edit_evidence_invalid", 409)
+                    raw = asdict(leg)
+                    raw["context_snapshot_id"] = self._parent_artifact.context_snapshot_id
+                    raw["route_leg_id"] = f"leg_{origin}_{destination}"
+                    rows.append({field.name: raw[field.name] for field in fields(RouteMatrixCell)})
+                evidence = edit_route_evidence(self._base_bundle.route_matrix, rows)
+                apply_edit_route_evidence(self._base_bundle.route_matrix, evidence)
+                cache.parent.mkdir(parents=True, exist_ok=True)
+                LocalStateLayout._atomic_json_write(cache, evidence)
+        accumulated = [*(self._route_evidence or {}).get("cells", []), *evidence["cells"]]
+        complete = edit_route_evidence(self._edit_route_base, accumulated)
+        return self.for_parent(self.parent_plan, route_evidence=complete)
+
     def _compile_combined(
         self,
         operations: tuple[dict[str, Any], ...],
@@ -580,12 +708,19 @@ class FrozenDraftCompiler:
         """
         started_at = datetime.now(UTC).isoformat()
         handlers = {
+            "move_day": "_compile_stop_sequence",
+            "set_stop_day": "_compile_stop_sequence",
             "set_stop_duration": "_compile_stop_duration",
             "set_stop_time_window": "_compile_stop_time_window",
             "set_stop_role": "_compile_stop_role",
-            "set_stop_order": "_compile_stop_order",
+            "set_stop_order": "_compile_stop_sequence",
         }
         groups = {kind: tuple(row for row in operations if row["type"] == kind) for kind in handlers}
+        endpoint_edit = self._has_endpoint_role_edit(operations)
+        day_rows = tuple(row for row in operations if row["type"] in {"move_day", "set_stop_day"})
+        day_compiler = self._day_phase_compiler(operations)
+        day_part = day_compiler._compile_stop_sequence(day_rows) if day_rows else None
+        order_compiler = self.for_parent(day_part.child_plan) if day_part else self
         removed = {row["target"] for row in operations if row["type"] in {"replace_nearby", "remove_stop"}}
         if any(row["target"] in removed for kind in handlers for row in groups[kind]):
             raise WorkspaceError("draft_conflicts_with_replacement", 409)
@@ -600,6 +735,8 @@ class FrozenDraftCompiler:
         order_after_repair = any(row["parameters"]["day"] in moved_days for row in groups["set_stop_order"])
         # Validate every typed clause before dispatching the selection optimizer.
         for kind, rows in groups.items():
+            if kind in {"move_day", "set_stop_day"} or endpoint_edit and kind in {"set_stop_role", "set_stop_order"}:
+                continue
             if rows and not (kind == "set_stop_order" and order_after_repair):
                 # Already satisfied ordering rows must not block another typed
                 # change. Each row has passed target/day/index validation, and
@@ -607,14 +744,14 @@ class FrozenDraftCompiler:
                 if kind == "set_stop_order" and all(
                     next(
                         day["stop_ids"]
-                        for day in self.parent_plan["ordered_days"]
+                        for day in order_compiler.parent_plan["ordered_days"]
                         if day["day"] == row["parameters"]["day"]
                     ).index(row["target"])
                     == row["parameters"]["sequence_index"]
                     for row in rows
                 ):
                     continue
-                validated = getattr(self, handlers[kind])(rows)
+                validated = getattr(order_compiler if kind == "set_stop_order" else self, handlers[kind])(rows)
                 if kind == "set_stop_order":
                     by_day = {day["day"]: day["stop_ids"] for day in validated.child_plan["ordered_days"]}
                     if any(
@@ -622,7 +759,8 @@ class FrozenDraftCompiler:
                         for row in rows
                     ):
                         raise WorkspaceError("draft_conflicting_stop_order", 409)
-        matrix, day_config, _ = self._runtime_inputs()
+        matrix, parent_day_config, _ = self._runtime_inputs()
+        day_config = parent_day_config
         seed = {
             "parent_plan_id": self.parent_plan_id,
             "parent_content_hash": self._parent_artifact.content_hash,
@@ -662,7 +800,7 @@ class FrozenDraftCompiler:
             "evaluation_executed": False,
             "evaluator": "PlanEvaluator.evaluate_final_plan",
         }
-        current = self.parent_plan
+        current = day_part.child_plan if day_part else day_compiler.parent_plan
         expected_attributes: dict[str, dict[str, Any]] = {}
         fields = {
             "set_stop_duration": ("duration_constraint", "visit_duration_minutes"),
@@ -670,7 +808,7 @@ class FrozenDraftCompiler:
             "set_stop_role": ("itinerary_role", "itinerary_role_source"),
         }
         for kind, names in fields.items():
-            if not groups[kind]:
+            if not groups[kind] or endpoint_edit and kind == "set_stop_role":
                 continue
             part = getattr(self.for_parent(current), handlers[kind])(groups[kind])
             current = part.child_plan
@@ -696,22 +834,57 @@ class FrozenDraftCompiler:
                     runtime_execution=receipt,
                 )
             current = part.child_plan
-        if groups["set_stop_order"]:
+        if endpoint_edit:
+            part = self.for_parent(current)._compile_endpoint_roles(groups["set_stop_role"] + groups["set_stop_order"])
+            current = part.child_plan
+            for row in groups["set_stop_role"]:
+                stop = next(stop for stop in current["selected_stops"] if _stop_id(stop) == row["target"])
+                expected_attributes.setdefault(row["target"], {}).update(
+                    {name: stop[name] for name in fields["set_stop_role"]}
+                )
+        if groups["set_stop_order"] and not endpoint_edit:
             # A selection solver may already produce the requested order. It is
             # not an error unless the original draft itself had no effect.
-            # Ascending positions: placing a stop never displaces one already placed before it.
-            for row in sorted(groups["set_stop_order"], key=lambda row: row["parameters"]["sequence_index"]):
-                day = next(day for day in current["ordered_days"] if day["day"] == row["parameters"]["day"])
-                if row["target"] not in day["stop_ids"]:
+            # Rows are final positions, placed together as in a standalone reorder. Placing them
+            # one at a time can push an earlier row out of its position and refuse a valid order.
+            order_rows = tuple(groups["set_stop_order"])
+            for row in order_rows:
+                day = next((day for day in current["ordered_days"] if day["day"] == row["parameters"]["day"]), None)
+                if day is None or row["target"] not in day["stop_ids"]:
                     raise WorkspaceError("draft_conflicting_stop_order", 409)
-                if day["stop_ids"].index(row["target"]) != row["parameters"]["sequence_index"]:
-                    current = self.for_parent(current)._compile_stop_order((row,)).child_plan
+            try:
+                current = self.for_parent(current)._compile_stop_sequence(order_rows).child_plan
+            except WorkspaceError as error:
+                if error.code != "draft_no_effect":
+                    raise
             by_day = {day["day"]: day["stop_ids"] for day in current["ordered_days"]}
             if any(
                 by_day[row["parameters"]["day"]].index(row["target"]) != row["parameters"]["sequence_index"]
                 for row in groups["set_stop_order"]
             ):
                 raise WorkspaceError("draft_conflicting_stop_order", 409)
+        matrix, day_config, _ = self.for_parent(current)._runtime_inputs()
+        if endpoint_edit:
+            projected = _plan_artifact(current)
+            order = EvaluatedStopOrderCompiler(
+                parent=projected,
+                route_matrix=matrix,
+                start_anchor_by_day=day_config.start_anchor_by_day,
+                end_anchor_by_day=day_config.end_anchor_by_day,
+                max_day_minutes=day_config.max_day_minutes,
+                default_visit_minutes=day_config.default_visit_minutes,
+            )
+            old_days = {row["day"]: list(row["stop_ids"]) for row in self.parent_plan["ordered_days"]}
+            route_ids = dict(projected.route_ids_by_day)
+            for row in projected.ordered_days:
+                day = row["day"]
+                if (
+                    list(row["stop_ids"]) != old_days[day]
+                    or day_config.start_anchor_by_day[day] != parent_day_config.start_anchor_by_day[day]
+                    or day_config.end_anchor_by_day[day] != parent_day_config.end_anchor_by_day[day]
+                ):
+                    route_ids[day] = order._route_id(day, list(row["stop_ids"]))
+            current = replace(projected, route_ids_by_day=route_ids).to_record()
         run_id = f"combined_run_{stable_content_hash(seed)}"
         child = replace(
             _plan_artifact(current),
@@ -758,6 +931,18 @@ class FrozenDraftCompiler:
                 unavailable_lodging_ids=requirements.unavailable_lodging_ids,
                 max_day_minutes=min(config.max_day_minutes, requirements.max_day_minutes or config.max_day_minutes),
             )
+        if groups["set_stop_duration"]:
+            child = allocate_duration_minutes(
+                child, matrix, config, {row["target"] for row in groups["set_stop_duration"]}
+            )
+            child = replace(
+                child, plan_id=f"plan_{stable_content_hash({**seed, 'allocated_hash': child.content_hash})}"
+            )
+            planner_run = replace(planner_run, result_plan_id=child.plan_id)
+            for stop in child.selected_stops:
+                target = _stop_id(stop)
+                if target in expected_attributes and "visit_duration_minutes" in expected_attributes[target]:
+                    expected_attributes[target]["visit_duration_minutes"] = stop["visit_duration_minutes"]
         evaluator = PlanEvaluator(
             route_matrix=matrix, planner_runs={run_id: planner_run}, config=config, reference_plan=self._parent_artifact
         )
@@ -803,7 +988,10 @@ class FrozenDraftCompiler:
             certificate=certificate,
             planner_run=planner_run.to_record(),
             parent_route_legs=_route_legs(
-                self._parent_artifact, matrix, day_config.start_anchor_by_day, day_config.end_anchor_by_day
+                self._parent_artifact,
+                matrix,
+                parent_day_config.start_anchor_by_day,
+                parent_day_config.end_anchor_by_day,
             ),
             route_legs=_route_legs(child, matrix, day_config.start_anchor_by_day, day_config.end_anchor_by_day),
             execution_mode="atomic_combined_independent_evaluation",
@@ -826,14 +1014,14 @@ class FrozenDraftCompiler:
         # lock_stop and move_day run through the evaluated repair (moves use
         # the cross-day search and the frozen move-leg road delta). The repair
         # core does not read flexible marks or route preferences, so those stay
-        # off rather than imply an effect. set_stop_day stays a draft-only
-        # typed edit until it shares the move path.
+        # off rather than imply an effect.
         if operation_type == "remove_stop":
-            return not self._coherent_product
+            # Whole-trip planning matrices can contain table-only bypasses,
+            # and a removal must not discard dated access or corridor checks.
+            return not self._coherent_product or self._planning_baseline_bundle is not None
         return self._coherent_product and operation_type in {
             "mark_flexible",
             "route_feedback",
-            DraftOperationTypeV2.SET_STOP_DAY.value,
         }
 
     def _build_candidates(self, bundles_by_plan: dict[str, Any]) -> dict[str, ExecutableCandidate]:
@@ -915,13 +1103,20 @@ class FrozenDraftCompiler:
             if operation_type in {"keep_stop", "lock_stop", "mark_flexible", "remove_stop"}:
                 if parameters:
                     raise WorkspaceError("draft_operation_parameters_invalid", 409)
+            elif operation_type == "remove_stop":
+                if parameters:
+                    raise WorkspaceError("draft_operation_parameters_invalid", 409)
+                stop = next(stop for stop in self.parent_plan["selected_stops"] if _stop_id(stop) == target)
+                if stop.get("itinerary_role") in {"origin", "destination", "lodging"} or len(self.parent_stop_ids) == 1:
+                    raise WorkspaceError("stop_removal_protected", 409)
             elif operation_type in {"move_day", DraftOperationTypeV2.SET_STOP_DAY.value}:
-                if set(parameters) != {"day"} or not _valid_day(parameters.get("day")):
-                    raise WorkspaceError("draft_destination_day_invalid", 409)
                 if (
-                    operation_type == DraftOperationTypeV2.SET_STOP_DAY.value
-                    and self._parent_day_by_stop.get(target) == parameters["day"]
+                    set(parameters) != {"day"}
+                    or not _valid_day(parameters.get("day"))
+                    or parameters["day"] not in {row["day"] for row in self.parent_plan["ordered_days"]}
                 ):
+                    raise WorkspaceError("draft_destination_day_invalid", 409)
+                if self._parent_day_by_stop.get(target) == parameters["day"]:
                     raise WorkspaceError("draft_no_effect", 409)
             elif operation_type == DraftOperationTypeV2.SET_STOP_ORDER.value:
                 if set(parameters) != {"day", "sequence_index"} or not _valid_day(parameters.get("day")):
@@ -936,14 +1131,18 @@ class FrozenDraftCompiler:
             elif operation_type == DraftOperationTypeV2.SET_STOP_ROLE.value:
                 if set(parameters) != {"role"}:
                     raise WorkspaceError("invalid_stop_role", 422)
+                previous = next(stop for stop in self.parent_plan["selected_stops"] if _stop_id(stop) == target)
+                if (
+                    previous.get("itinerary_role") == parameters["role"]
+                    and previous.get("itinerary_role_source") == ROLE_SOURCE
+                ):
+                    raise WorkspaceError("draft_no_effect", 409)
             elif operation_type == DraftOperationTypeV2.SET_STOP_DURATION.value:
                 if set(parameters) != {"duration"}:
                     raise WorkspaceError("draft_operation_parameters_invalid", 409)
                 duration = parameters.get("duration")
                 if not isinstance(duration, dict):
                     raise WorkspaceError("invalid_stop_duration", 422)
-                if duration.get("mode") != "exact":
-                    raise WorkspaceError("duration_mode_evaluation_not_supported", 409)
             elif operation_type == "replace_nearby":
                 if set(parameters) != {"candidate_id"}:
                     raise WorkspaceError("draft_operation_parameters_invalid", 409)
@@ -1106,6 +1305,9 @@ class FrozenDraftCompiler:
                 must_include.add(target)
                 requested_candidates.add(target)
                 affected_days.add(int(row["parameters"]["day"]))
+        if removals and all(row["type"] == "remove_stop" for row in operations):
+            # A removal-only draft deletes exactly its targets and adds nothing; the browser checks that.
+            constraints["remove_only"] = True
         if exact_candidate is not None and feedback_role:
             must_delete.add(exact_candidate.replaced_stop_id)
             must_include.add(exact_candidate.candidate_id)
@@ -1122,6 +1324,25 @@ class FrozenDraftCompiler:
         if self._coherent_product:
             for candidate_row in candidate_rows:
                 candidate_id = _stop_id(candidate_row)
+                if candidate_row.get("weather_risk") is None:
+                    # Carry known snapshot evidence through candidate generation;
+                    # never borrow a forecast from another context or resolve a conflict.
+                    scores = {
+                        stop["weather_risk"]
+                        for bundle in self._bundles_by_plan.values()
+                        if (bundle.child_plan or {}).get("context_snapshot_id")
+                        == self._parent_artifact.context_snapshot_id
+                        and (bundle.child_plan or {}).get("catalog_snapshot_id")
+                        == self._parent_artifact.catalog_snapshot_id
+                        for stop in (bundle.child_plan or {}).get("selected_stops") or ()
+                        if _stop_id(stop) == candidate_id
+                        and isinstance(stop.get("weather_risk"), (int, float))
+                        and not isinstance(stop["weather_risk"], bool)
+                        and math.isfinite(stop["weather_risk"])
+                        and stop["weather_risk"] >= 0
+                    }
+                    if len(scores) == 1:
+                        candidate_row["weather_risk"] = scores.pop()
                 matching = next(
                     (
                         row
@@ -1221,659 +1442,20 @@ class FrozenDraftCompiler:
             exact_candidate,
         )
 
-    def _compile_stop_order(
-        self,
-        operations: tuple[dict[str, Any], ...],
-    ) -> CompiledDraftPreview:
-        route_matrix, day_config, _ = self._runtime_inputs()
-        artifacts = EvaluatedStopOrderCompiler(
-            parent=self._parent_artifact,
-            route_matrix=route_matrix,
-            start_anchor_by_day=day_config.start_anchor_by_day,
-            end_anchor_by_day=day_config.end_anchor_by_day,
-            max_day_minutes=day_config.max_day_minutes,
-            default_visit_minutes=day_config.default_visit_minutes,
-        ).compile(operations)
-        child = artifacts.child_plan.to_record()
-        diff = artifacts.diff.to_record()
-        certificate = artifacts.certificate.to_record()
-        self._verify_pipeline_artifacts(child, diff, certificate)
-        eligible = certificate.get("comparison_eligibility") == "eligible" and certificate.get("evaluation_status") in {
-            "PASSED",
-            "PASSED_WITH_WARNINGS",
-        }
-        return CompiledDraftPreview(
-            state="eligible" if eligible else "ineligible",
-            reason=None if eligible else "independent_evaluation_failed",
-            source_request_id=artifacts.source_request_id,
-            operations=operations,
-            source_bundle=self._base_bundle,
-            child_plan=child,
-            diff=diff,
-            certificate=certificate,
-            planner_run=artifacts.planner_run.to_record(),
-            parent_route_legs=artifacts.parent_route_legs,
-            route_legs=artifacts.route_legs,
-            schedule_impact=artifacts.schedule_impact,
-            execution_mode="typed_direct_edit_independent_evaluation",
-        )
-
-    def _compile_stop_duration(
-        self,
-        operations: tuple[dict[str, Any], ...],
-    ) -> CompiledDraftPreview:
-        route_matrix, day_config, _ = self._runtime_inputs()
-        artifacts = EvaluatedStopDurationCompiler(
-            parent=self._parent_artifact,
-            route_matrix=route_matrix,
-            start_anchor_by_day=day_config.start_anchor_by_day,
-            end_anchor_by_day=day_config.end_anchor_by_day,
-            max_day_minutes=day_config.max_day_minutes,
-            default_visit_minutes=day_config.default_visit_minutes,
-        ).compile(operations)
-        child = artifacts.child_plan.to_record()
-        diff = artifacts.diff.to_record()
-        certificate = artifacts.certificate.to_record()
-        self._verify_pipeline_artifacts(child, diff, certificate)
-        eligible = certificate.get("comparison_eligibility") == "eligible" and certificate.get("evaluation_status") in {
-            "PASSED",
-            "PASSED_WITH_WARNINGS",
-        }
-        return CompiledDraftPreview(
-            state="eligible" if eligible else "ineligible",
-            reason=None if eligible else "independent_evaluation_failed",
-            source_request_id=artifacts.source_request_id,
-            operations=operations,
-            source_bundle=self._base_bundle,
-            child_plan=child,
-            diff=diff,
-            certificate=certificate,
-            planner_run=artifacts.planner_run.to_record(),
-            parent_route_legs=artifacts.parent_route_legs,
-            route_legs=artifacts.route_legs,
-            schedule_impact=artifacts.schedule_impact,
-            execution_mode="typed_direct_edit_independent_evaluation",
-        )
-
-    def _compile_stop_role(
-        self,
-        operations: tuple[dict[str, Any], ...],
-    ) -> CompiledDraftPreview:
-        route_matrix, day_config, _ = self._runtime_inputs()
-        artifacts = EvaluatedStopRoleCompiler(
-            parent=self._parent_artifact,
-            route_matrix=route_matrix,
-            start_anchor_by_day=day_config.start_anchor_by_day,
-            end_anchor_by_day=day_config.end_anchor_by_day,
-            max_day_minutes=day_config.max_day_minutes,
-            default_visit_minutes=day_config.default_visit_minutes,
-            day_start_time=day_config.day_start_time,
-        ).compile(operations)
-        child = artifacts.child_plan.to_record()
-        diff = artifacts.diff.to_record()
-        certificate = artifacts.certificate.to_record()
-        self._verify_pipeline_artifacts(child, diff, certificate)
-        eligible = certificate.get("comparison_eligibility") == "eligible" and certificate.get("evaluation_status") in {
-            "PASSED",
-            "PASSED_WITH_WARNINGS",
-        }
-        return CompiledDraftPreview(
-            state="eligible" if eligible else "ineligible",
-            reason=None if eligible else "independent_evaluation_failed",
-            source_request_id=artifacts.source_request_id,
-            operations=operations,
-            source_bundle=self._base_bundle,
-            child_plan=child,
-            diff=diff,
-            certificate=certificate,
-            planner_run=artifacts.planner_run.to_record(),
-            parent_route_legs=artifacts.parent_route_legs,
-            route_legs=artifacts.route_legs,
-            schedule_impact=artifacts.schedule_impact,
-            execution_mode="typed_direct_edit_independent_evaluation",
-        )
-
-    def _compile_stop_time_window(
-        self,
-        operations: tuple[dict[str, Any], ...],
-    ) -> CompiledDraftPreview:
-        route_matrix, day_config, _ = self._runtime_inputs()
-        artifacts = EvaluatedStopTimeWindowCompiler(
-            parent=self._parent_artifact,
-            route_matrix=route_matrix,
-            start_anchor_by_day=day_config.start_anchor_by_day,
-            end_anchor_by_day=day_config.end_anchor_by_day,
-            max_day_minutes=day_config.max_day_minutes,
-            default_visit_minutes=day_config.default_visit_minutes,
-            day_start_time=day_config.day_start_time,
-        ).compile(operations)
-        child = artifacts.child_plan.to_record()
-        diff = artifacts.diff.to_record()
-        certificate = artifacts.certificate.to_record()
-        self._verify_pipeline_artifacts(child, diff, certificate)
-        eligible = certificate.get("comparison_eligibility") == "eligible" and certificate.get("evaluation_status") in {
-            "PASSED",
-            "PASSED_WITH_WARNINGS",
-        }
-        return CompiledDraftPreview(
-            state="eligible" if eligible else "ineligible",
-            reason=None if eligible else "independent_evaluation_failed",
-            source_request_id=artifacts.source_request_id,
-            operations=operations,
-            source_bundle=self._base_bundle,
-            child_plan=child,
-            diff=diff,
-            certificate=certificate,
-            planner_run=artifacts.planner_run.to_record(),
-            parent_route_legs=artifacts.parent_route_legs,
-            route_legs=artifacts.route_legs,
-            schedule_impact=artifacts.schedule_impact,
-            execution_mode="typed_direct_edit_independent_evaluation",
-        )
-
-    def _exact_replacement(
-        self,
-        operations: tuple[dict[str, Any], ...],
-    ) -> ExecutableCandidate | None:
-        if len(operations) != 1 or operations[0]["type"] != "replace_nearby":
-            return None
-        row = operations[0]
-        candidate = self._candidates[_candidate_parameter(row["parameters"])]
-        return candidate
-
-    def _execute(self, request: RepairRequest) -> Any:
-        try:
-            route_matrix, day_config, trip_config = self._runtime_inputs()
-            context = PipelineRunContext(
-                run_id=request.request_id,
-                mode="repair",
-                config=trip_config,
-                catalog_snapshot_id=self._parent_artifact.catalog_snapshot_id,
-                context_snapshot_id=self._parent_artifact.context_snapshot_id,
-                output_dir=Path("<in-memory-w3-preview>"),
-                refresh_policy=RefreshPolicy.NEVER,
-                parent_plan_id=self.parent_plan_id,
-                repair_request_id=request.request_id,
-            )
-            return run_deterministic_context_aware_heuristic_executor(
-                context,
-                parent_plan=self._parent_artifact,
-                repair_request=request,
-                route_matrix=route_matrix,
-                day_route_config=day_config,
-                publication_mode=True,
-            )
-        except TimeoutError as exc:
-            raise WorkspaceError("draft_pipeline_execution_timed_out", 409) from exc
-        except Exception as exc:
-            raise WorkspaceError("draft_pipeline_execution_failed", 409) from exc
-
-    def _runtime_inputs(self) -> tuple[RouteMatrix, DayRouteSolverConfig, Any]:
-        with self._runtime_cache_lock:
-            if self._runtime_cache is None:
-                route_matrix = _route_matrix(self._base_bundle.route_matrix or {})
-                run_manifest = self._base_bundle.run_manifest or {}
-                scenario_days = (run_manifest.get("scenario") or {}).get("days") or ()
-                declared_anchors = {
-                    int(row["day"]): (
-                        str(row["start_anchor_id"]),
-                        str(row["end_anchor_id"]),
-                    )
-                    for row in scenario_days
-                    if isinstance(row, dict)
-                    and isinstance(row.get("day"), int)
-                    and not isinstance(row.get("day"), bool)
-                    and isinstance(row.get("start_anchor_id"), str)
-                    and row.get("start_anchor_id")
-                    and isinstance(row.get("end_anchor_id"), str)
-                    and row.get("end_anchor_id")
-                }
-                anchors = (
-                    declared_anchors
-                    if set(declared_anchors)
-                    == set(range(1, max(stop["day"] for stop in self.parent_plan["selected_stops"]) + 1))
-                    else _DAY_ANCHORS
-                )
-                day_config = DayRouteSolverConfig(
-                    max_day_minutes=720.0,
-                    default_visit_minutes=45.0,
-                    strict_route_matrix=True,
-                    start_anchor_by_day={day: pair[0] for day, pair in anchors.items()},
-                    end_anchor_by_day={day: pair[1] for day, pair in anchors.items()},
-                )
-                trip_config = load_trip_config(self.repository_root / "configs" / "default_trip_config.yaml")
-                self._runtime_cache = (route_matrix, day_config, trip_config)
-            return self._runtime_cache
-
-    def _verify_pipeline_artifacts(
-        self,
-        child: dict[str, Any],
-        diff: dict[str, Any],
-        certificate: dict[str, Any],
-    ) -> None:
-        child_payload = dict(child)
-        child_hash = str(child_payload.pop("content_hash", ""))
-        certificate_payload = dict(certificate)
-        certificate_hash = str(certificate_payload.pop("content_hash", ""))
-        if (
-            stable_content_hash(child_payload) != child_hash
-            or child.get("parent_plan_id") != self.parent_plan_id
-            or diff.get("parent_plan_id") != self.parent_plan_id
-            or diff.get("child_plan_id") != child.get("plan_id")
-            or certificate.get("plan_id") != child.get("plan_id")
-            or certificate.get("plan_content_hash") != child_hash
-            or stable_content_hash(certificate_payload) != certificate_hash
-        ):
-            raise WorkspaceError("draft_pipeline_lineage_mismatch", 409)
-        _verify_diff(
-            diff,
-            parent=self._parent_artifact,
-            child=_plan_artifact(child),
-            certificate=certificate,
-            default_visit_minutes=self._runtime_inputs()[1].default_visit_minutes,
-        )
-        _verify_certificate_id(certificate)
-        route_validation = certificate.get("route_validation") or {}
-        matrix = self._base_bundle.route_matrix or {}
-        if (
-            route_validation.get("publication_ready") is not True
-            or route_validation.get("fallback_leg_count") != 0
-            or route_validation.get("missing_leg_count") != 0
-            or route_validation.get("road_validated_leg_count") != route_validation.get("required_leg_count")
-            or route_validation.get("matrix_id") != matrix.get("matrix_id")
-            or route_validation.get("context_snapshot_id") != matrix.get("context_snapshot_id")
-            or route_validation.get("source_bundle_id") != matrix.get("source_bundle_id")
-            or route_validation.get("source_content_sha256") != matrix.get("source_content_sha256")
-        ):
-            raise WorkspaceError("draft_candidate_route_evidence_missing", 409)
-
-    @staticmethod
-    def _cross_check_frozen_candidate(
-        candidate: ExecutableCandidate,
-        child: dict[str, Any],
-        diff: dict[str, Any],
-        certificate: dict[str, Any],
-    ) -> None:
-        fields = (
-            "certificate_id",
-            "plan_id",
-            "plan_content_hash",
-            "source_run_id",
-            "evaluation_status",
-            "comparison_eligibility",
-            "failures",
-            "warnings",
-            "route_validation",
-        )
-        if (
-            child != candidate.bundle.child_plan
-            or diff != candidate.bundle.diff
-            or any(certificate.get(field) != candidate.bundle.certificate.get(field) for field in fields)
-        ):
-            raise WorkspaceError("draft_pipeline_artifact_mismatch", 409)
-
-    def _semantic_failures(
-        self,
-        operations: tuple[dict[str, Any], ...],
-        child: dict[str, Any],
-    ) -> tuple[str, ...]:
-        day_by_stop = {
-            str(stop_id): int(day)
-            for day, stop_ids in (
-                (row.get("day"), row.get("stop_ids") or ()) for row in child.get("ordered_days") or ()
-            )
-            for stop_id in stop_ids
-        }
-        failures: list[str] = []
-        for row in operations:
-            kind = row["type"]
-            target = row["target"]
-            if kind in {"keep_stop", "lock_stop"} and target not in day_by_stop:
-                failures.append("required_stop_not_preserved")
-            elif kind in {"move_day", DraftOperationTypeV2.SET_STOP_DAY.value} and (
-                day_by_stop.get(target) != row["parameters"]["day"]
-            ):
-                failures.append("requested_day_move_not_satisfied")
-            elif kind == "replace_nearby":
-                candidate_id = _candidate_parameter(row["parameters"])
-                if target in day_by_stop or candidate_id not in day_by_stop:
-                    failures.append("requested_replacement_not_satisfied")
-            elif kind == "add_candidate":
-                if day_by_stop.get(target) != row["parameters"]["day"]:
-                    failures.append("requested_candidate_addition_not_satisfied")
-            elif kind == "remove_stop" and target in day_by_stop:
-                failures.append("requested_removal_not_satisfied")
-        if self._coherent_product:
-            expected = {row["day"]: list(row["stop_ids"]) for row in self.parent_plan["ordered_days"]}
-            for row in operations:
-                if row["type"] == "replace_nearby":
-                    day = self._parent_day_by_stop[row["target"]]
-                    expected[day] = [
-                        _candidate_parameter(row["parameters"]) if stop == row["target"] else stop
-                        for stop in expected[day]
-                    ]
-                elif row["type"] == "add_candidate":
-                    expected[row["parameters"]["day"]].append(row["target"])
-                elif row["type"] == "remove_stop":
-                    expected[self._parent_day_by_stop[row["target"]]].remove(row["target"])
-            # A moved stop leaves its accepted day; the solver chooses where it
-            # goes in the destination day, so only the other stops keep order,
-            # unless the draft also places the moved stop explicitly.
-            arrivals: dict[int, set[str]] = {}
-            for row in operations:
-                if row["type"] in {"move_day", DraftOperationTypeV2.SET_STOP_DAY.value}:
-                    for stops in expected.values():
-                        if row["target"] in stops:
-                            stops.remove(row["target"])
-                    arrivals.setdefault(int(row["parameters"]["day"]), set()).add(row["target"])
-            orders = sorted(
-                (row for row in operations if row["type"] == "set_stop_order"),
-                key=lambda row: row["parameters"]["sequence_index"],
-            )
-            for row in orders:
-                stops = expected.setdefault(row["parameters"]["day"], [])
-                if row["target"] in stops:
-                    stops.remove(row["target"])
-                arrivals.get(row["parameters"]["day"], set()).discard(row["target"])
-                stops.insert(row["parameters"]["sequence_index"], row["target"])
-            expected = {day: stops for day, stops in expected.items() if stops or day in arrivals}
-            actual = {row["day"]: list(row["stop_ids"]) for row in child["ordered_days"]}
-            stops_without_arrivals = {
-                day: [stop for stop in stops if stop not in arrivals.get(day, set())] for day, stops in actual.items()
+    def _day_phase_compiler(self, operations: tuple[dict[str, Any], ...]) -> FrozenDraftCompiler:
+        existing = {target: role for role, target in _endpoint_roles(self.parent_plan).items()}
+        clears = tuple(
+            {
+                **row,
+                "parameters": {
+                    "role": row["parameters"]["role"]
+                    if row["parameters"]["role"] not in {"origin", "destination"}
+                    else "activity"
+                },
             }
-            if stops_without_arrivals != expected or any(
-                not stops <= set(actual.get(day, [])) for day, stops in arrivals.items()
-            ):
-                failures.append("unrequested_itinerary_change")
-            if child.get("lodging_assignments") != self.parent_plan.get("lodging_assignments"):
-                failures.append("unrequested_lodging_change")
-        return tuple(dict.fromkeys(failures))
-
-
-def _operation_record(operation: Any) -> dict[str, Any]:
-    if hasattr(operation, "as_dict"):
-        raw = operation.as_dict()
-    elif isinstance(operation, dict):
-        raw = operation
-    else:
-        raise WorkspaceError("draft_operation_invalid", 409)
-    parameters = raw.get("parameters")
-    if not isinstance(parameters, dict):
-        raise WorkspaceError("draft_operation_invalid", 409)
-    return {
-        "operation_id": str(raw.get("operation_id") or ""),
-        "type": str(raw.get("type") or ""),
-        "target": str(raw.get("target") or ""),
-        "parameters": dict(parameters),
-        "source": str(raw.get("source") or ""),
-        "evidence_refs": list(raw.get("evidence_refs") or ()),
-    }
-
-
-def _candidate_parameter(parameters: dict[str, Any]) -> str:
-    candidate_id = str(parameters.get("candidate_id") or "").strip()
-    if not candidate_id:
-        raise WorkspaceError("draft_candidate_required", 409)
-    return candidate_id
-
-
-def _stop_id(record: dict[str, Any]) -> str:
-    return str(record.get("stop_id") or record.get("poi_id") or "").strip()
-
-
-def _plan_stop_ids(plan: dict[str, Any]) -> set[str]:
-    return {_stop_id(row) for row in plan.get("selected_stops") or [] if _stop_id(row)}
-
-
-def _valid_day(value: Any) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 21
-
-
-def _finite_unit_interval(value: Any) -> bool:
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-        and 0.0 <= float(value) <= 1.0
-    )
-
-
-def _plan_artifact(record: dict[str, Any]) -> PlanArtifactV2:
-    plan = PlanArtifactV2(
-        plan_id=str(record.get("plan_id") or ""),
-        parent_plan_id=record.get("parent_plan_id"),
-        source_run_id=str(record.get("source_run_id") or ""),
-        planning_request_id=str(record.get("planning_request_id") or ""),
-        catalog_snapshot_id=str(record.get("catalog_snapshot_id") or ""),
-        context_snapshot_id=str(record.get("context_snapshot_id") or ""),
-        selected_stops=tuple(dict(row) for row in record.get("selected_stops") or ()),
-        day_assignments={str(key): int(value) for key, value in (record.get("day_assignments") or {}).items()},
-        sequence=tuple(str(value) for value in record.get("sequence") or ()),
-        lodging_assignments={str(key): str(value) for key, value in (record.get("lodging_assignments") or {}).items()},
-        ordered_days=tuple(dict(row) for row in record.get("ordered_days") or ()),
-        route_ids_by_day={int(key): str(value) for key, value in (record.get("route_ids_by_day") or {}).items()},
-        owned_constraints=tuple(dict(row) for row in record.get("owned_constraints") or ()),
-        modeled_metrics=dict(record.get("modeled_metrics") or {}),
-        context_exposure_components=dict(record.get("context_exposure_components") or {}),
-        change_components=dict(record.get("change_components") or {}),
-        certificate_id=record.get("certificate_id"),
-        created_at=str(record.get("created_at") or ""),
-    )
-    if plan.content_hash != record.get("content_hash"):
-        raise WorkspaceError("draft_parent_hash_mismatch", 409)
-    return plan
-
-
-def _route_matrix(record: dict[str, Any]) -> RouteMatrix:
-    cells: dict[tuple[str, str], RouteMatrixCell] = {}
-    for raw_cell in record.get("cells") or ():
-        cell_record = dict(raw_cell)
-        cell_record["geometry"] = tuple(tuple(point) for point in cell_record.get("geometry") or ())
-        cell = RouteMatrixCell(**cell_record)
-        cells[(cell.origin_id, cell.destination_id)] = cell
-    return RouteMatrix(
-        matrix_id=str(record.get("matrix_id") or ""),
-        context_snapshot_id=str(record.get("context_snapshot_id") or ""),
-        entity_ids=tuple(str(value) for value in record.get("entity_ids") or ()),
-        cells=cells,
-        source_bundle_id=str(record.get("source_bundle_id") or ""),
-        source_content_sha256=str(record.get("source_content_sha256") or ""),
-    )
-
-
-def _unevaluated_outcome(
-    trace: dict[str, Any],
-    matrix: dict[str, Any],
-) -> tuple[str, str, tuple[dict[str, Any], ...]]:
-    """Project the existing planner failure trace without inventing evaluation."""
-    failures = tuple(str(value) for value in trace.get("failure_reasons") or ())
-    missing = []
-    for failure in failures:
-        match = re.fullmatch(r"RouteMatrixCellMissing:missing route matrix cell: (.+) -> (.+)", failure)
-        if match:
-            try:
-                origin, destination = (literal_eval(value) for value in match.groups())
-            except (ValueError, SyntaxError):
-                continue
-            if not isinstance(origin, str) or not isinstance(destination, str):
-                continue
-            missing.append(
-                {
-                    "code": "missing_route_matrix_cell",
-                    "origin_id": origin,
-                    "destination_id": destination,
-                    "matrix_id": matrix.get("matrix_id"),
-                    "context_snapshot_id": matrix.get("context_snapshot_id"),
-                    "corrective_action": "Provide road-validated evidence for this directed leg, then preview again.",
-                }
-            )
-    if missing:
-        return "blocked", "blocked_missing_route_evidence", tuple(missing)
-    if any(value.startswith(("RouteMatrixMissing:", "RouteMatrixNotPublicationEligible:")) for value in failures):
-        state, reason, action = (
-            "blocked",
-            "blocked_invalid_route_evidence",
-            "Provide a complete road-validated route matrix, then preview again.",
+            for row in operations
+            if row["type"] == "set_stop_role"
+            and row["target"] in existing
+            and row["parameters"].get("role") != existing[row["target"]]
         )
-    elif any(value.startswith("TimeoutError:") for value in failures):
-        state, reason, action = (
-            "failed",
-            "repair_execution_timed_out",
-            "Retry the preview after resolving the local execution time limit.",
-        )
-    elif any(re.match(r"[A-Za-z_][A-Za-z_0-9]*(?:Error|Exception):", value) for value in failures):
-        state, reason, action = (
-            "failed",
-            "repair_execution_failed",
-            "Inspect the execution trace and resolve the local failure before retrying.",
-        )
-    else:
-        state = "not_evaluated"
-        reason = (
-            "no_feasible_local_candidate"
-            if any(value.startswith("no_feasible_local_candidate:") for value in failures)
-            else "repair_not_evaluated"
-        )
-        action = "Adjust the draft or search constraints; no child reached independent evaluation."
-        too_long = sorted(
-            {int(value.rsplit(":", 1)[1]) for value in failures if re.fullmatch(r"day_time_exceeded:\d+", value)}
-        )
-        limits = [
-            int(value.rsplit(":", 1)[1]) for value in failures if re.fullmatch(r"daily_time_limit_minutes:\d+", value)
-        ]
-        if too_long:
-            return (
-                state,
-                reason,
-                (
-                    {
-                        "code": reason,
-                        "days_over_time_limit": too_long,
-                        **({"daily_limit_minutes": limits[0]} if limits else {}),
-                        "corrective_action": "Choose another day for the moved stop; every order of this day exceeds the daily time limit.",
-                    },
-                ),
-            )
-    return state, reason, ({"code": reason, "corrective_action": action},)
-
-
-def _record(value: Any) -> dict[str, Any]:
-    if hasattr(value, "to_record"):
-        record = value.to_record()
-    elif isinstance(value, dict):
-        record = dict(value)
-    else:
-        raise WorkspaceError("draft_pipeline_artifact_invalid", 409)
-    if not isinstance(record, dict):
-        raise WorkspaceError("draft_pipeline_artifact_invalid", 409)
-    return record
-
-
-def _verify_diff(
-    diff: dict[str, Any],
-    *,
-    parent: PlanArtifactV2 | None = None,
-    child: PlanArtifactV2 | None = None,
-    certificate: dict[str, Any] | None = None,
-    default_visit_minutes: float | None = None,
-) -> None:
-    if diff.get("schema_version") in {"plan-diff-v5", "plan-diff-v7"}:
-        # Cost evidence is not approval. Only the real pipeline supplies this
-        # parent/child context; acceptance still reruns independent evaluation.
-        if (
-            not isinstance(parent, PlanArtifactV2)
-            or not isinstance(child, PlanArtifactV2)
-            or not isinstance(certificate, dict)
-        ):
-            raise WorkspaceError("draft_pipeline_diff_invalid", 409)
-        certificate_payload = dict(certificate)
-        certificate_hash = certificate_payload.pop("content_hash", None)
-        if (
-            child.parent_plan_id != parent.plan_id
-            or certificate.get("plan_id") != child.plan_id
-            or certificate.get("plan_content_hash") != child.content_hash
-            or certificate.get("source_run_id") != child.source_run_id
-            or certificate.get("evaluator_version") != PlanEvaluator.evaluator_version
-            or stable_content_hash(certificate_payload) != certificate_hash
-        ):
-            raise WorkspaceError("draft_pipeline_diff_invalid", 409)
-        _verify_certificate_id(certificate)
-        try:
-            expected = PlanDiffBuilder(default_visit_minutes=default_visit_minutes).diff(parent, child).to_record()
-        except (ValueError, TypeError) as error:
-            raise WorkspaceError("draft_pipeline_diff_invalid", 409) from error
-        if diff != expected:
-            raise WorkspaceError("draft_pipeline_diff_invalid", 409)
-        return
-    groups = [
-        ("added_stops", "added"),
-        ("deleted_stops", "deleted"),
-        ("day_moves", "day_moves"),
-        ("time_shifts", "time_shifts"),
-        ("reorder_changes", "reorder"),
-        ("lodging_changes", "lodging"),
-        ("road_changes", "road"),
-    ]
-    schema_version = diff.get("schema_version")
-    if schema_version == "plan-diff-v6":
-        names = ("duration_changes", "time_window_changes", "role_changes")
-        present = [name for name in names if name in diff]
-        if (
-            len(present) < 2
-            or any(not isinstance(diff[name], list) or not diff[name] for name in present)
-            or "attribute_ownership_evidence" in diff
-        ):
-            raise WorkspaceError("draft_pipeline_diff_invalid", 409)
-        groups.extend((name, name) for name in present)
-    elif schema_version == "plan-diff-v2":
-        if not isinstance(diff.get("duration_changes"), list) or not diff["duration_changes"]:
-            raise WorkspaceError("draft_pipeline_diff_invalid", 409)
-        groups.append(("duration_changes", "duration_changes"))
-    elif schema_version == "plan-diff-v3":
-        if (
-            not isinstance(diff.get("time_window_changes"), list)
-            or not diff["time_window_changes"]
-            or "duration_changes" in diff
-        ):
-            raise WorkspaceError("draft_pipeline_diff_invalid", 409)
-        groups.append(("time_window_changes", "time_window_changes"))
-    elif schema_version == "plan-diff-v4":
-        if (
-            not isinstance(diff.get("role_changes"), list)
-            or not diff["role_changes"]
-            or "duration_changes" in diff
-            or "time_window_changes" in diff
-        ):
-            raise WorkspaceError("draft_pipeline_diff_invalid", 409)
-        groups.append(("role_changes", "role_changes"))
-    elif (
-        schema_version != "plan-diff-v1"
-        or "duration_changes" in diff
-        or "time_window_changes" in diff
-        or "role_changes" in diff
-    ):
-        raise WorkspaceError("draft_pipeline_diff_invalid", 409)
-    weighted = diff.get("weighted_edit_cost")
-    if not isinstance(weighted, (int, float)) or isinstance(weighted, bool) or not math.isfinite(weighted):
-        raise WorkspaceError("draft_pipeline_diff_invalid", 409)
-    seed = {
-        "parent_plan_id": diff.get("parent_plan_id"),
-        "child_plan_id": diff.get("child_plan_id"),
-        **{seed_key: diff.get(record_key) or [] for record_key, seed_key in groups},
-        "unchanged_days": diff.get("unchanged_days") or [],
-        "weighted_edit_cost": float(weighted),
-    }
-    if diff.get("diff_id") != f"diff_{stable_content_hash(seed)}":
-        raise WorkspaceError("draft_pipeline_diff_invalid", 409)
-
-
-def _verify_certificate_id(certificate: dict[str, Any]) -> None:
-    seed = {
-        "plan_id": certificate.get("plan_id"),
-        "plan_content_hash": certificate.get("plan_content_hash"),
-        "source_run_id": certificate.get("source_run_id"),
-        "failures": [row.get("code") for row in certificate.get("failures") or []],
-        "warnings": [row.get("code") for row in certificate.get("warnings") or []],
-    }
-    if certificate.get("certificate_id") != f"cert_{stable_content_hash(seed)}":
-        raise WorkspaceError("draft_pipeline_certificate_invalid", 409)
+        return self.for_parent(self._endpoint_projection(clears).to_record()) if clears else self

@@ -3,7 +3,7 @@ import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 
 const source = fs.readFileSync(fileURLToPath(new URL("../../src/itinerary_system/product_app/static/js/app.js", import.meta.url)), "utf8");
-const actual = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+const actual = JSON.parse(fs.readFileSync(process.argv[2] === "-" ? 0 : process.argv[2], "utf8"));
 const code = source.slice(source.indexOf("function evidencePresentationContext("), source.indexOf("function renderCompare("));
 function resolve(input, preview=null) {
   return new Function("state", "evaluatedProposalCompareContext", "activeGeography", `${code}; return evidencePresentationContext();`)(
@@ -74,6 +74,17 @@ displayed = acceptedPlan;
 render();
 assert.ok(panel.innerHTML.includes("Issue detected"),"A child response not actually rendered must not relabel the parent view");
 
+const originalBaseline = actual.workspace.geography.plans.find(plan => plan.role === "original");
+const keepOriginal = new Function("state","acceptedPlan","activeRenderPlan","planPresentationEvidence",
+  "previewCanBeAccepted","escapeHtml","formatMetric","evaluatedEditEvidenceHtml","$","currentUnsafeStopFixes","acceptedChangeCanBeUndone",
+  `${repairCode};return renderRepair;`)(
+  {workspace:{issue:{summary:"Saved disruption"},accepted_plan_pointer:{decision_id:"kept-original",
+    original_plan_id:originalBaseline.plan_id,accepted_plan_content_hash:originalBaseline.content_hash}},session:{proposal:null}},
+  () => originalBaseline,() => originalBaseline,() => ({certificateId:"failed-original-certificate"}),
+  () => false,String,String,() => "",() => panel,() => [],() => false);
+keepOriginal();
+assert.ok(!panel.innerHTML.includes("Accepted repair is displayed"),"An independently evaluated original remains the original after Keep original");
+
 const toastStart = source.indexOf("function toast(");
 const startup = source.indexOf("\nensureHostedLogin()", toastStart);
 assert.ok(toastStart >= 0 && startup > toastStart);
@@ -106,4 +117,28 @@ for (const route of ["/app/compare","/app/evidence","/app/itinerary","/app/map",
   assert.equal(metricsStrip.dataset.planId,acceptedPlan.plan_id);
   assert.equal(metricsStrip.dataset.planContentHash,acceptedPlan.content_hash);
   assert.equal(metricsStrip.dataset.evaluationId,metricsFacts.certificateId);
+}
+
+// Controlled accepted snapshot: retention/cost remain relative to its saved
+// parent through navigation, even though the active proposal is now cleared.
+metricsFacts.assessment = {plan_id: acceptedPlan.plan_id, parent_plan_id: "previous-accepted-child",
+  content_hash: "6666666666666666",
+  weather: {state: "complete", mean: 0.1975, total: 1.58, known_stop_count: 8, stop_count: 8,
+    missing_stop_ids: [], reference_mean: 0.2825, mean_change: -0.085, comparable: true},
+  preservation: {preserved_stop_count: 7, reference_stop_count: 8, rate: 0.875,
+    unchanged_day_count: 6, reference_day_count: 7},
+  edit_cost: {weighted: 6, change_count: 3, components: [{kind: "road", count: 3, cost: 6}]}};
+metricsFacts.certificate = {evaluation_status:"PASSED_WITH_WARNINGS",comparison_eligibility:"eligible",
+  failure_count:0,warning_count:1,failures:[],warnings:[{code:"opening_window_evidence_missing",message:"Opening hours are missing for one stop."}]};
+for (const route of ["/app/itinerary", "/app/compare", "/app/evidence", "/app/map", "/app/itinerary"]) {
+  metricsState.route = route;
+  renderSummary();
+  assert.equal(metricsStrip.dataset.assessmentHash, "6666666666666666");
+  assert.match(metricsStrip.innerHTML, /Mean change: -0\.085/);
+  assert.match(metricsStrip.innerHTML, /7\/8 parent stops retained/);
+  assert.match(metricsStrip.innerHTML, /6 points/);
+  assert.match(metricsStrip.innerHTML, /Passed with warnings/);
+  assert.match(metricsStrip.innerHTML, /0 failures · 1 warnings/);
+  assert.match(metricsStrip.innerHTML, /Opening hours are missing for one stop/);
+  assert.doesNotMatch(metricsStrip.innerHTML, /own comparison baseline/);
 }

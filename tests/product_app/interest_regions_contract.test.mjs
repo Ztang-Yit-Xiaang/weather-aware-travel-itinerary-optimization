@@ -32,7 +32,7 @@ test("nearby responses are bound to the focus and radius and reject distant or m
   assert.throws(()=>normalizeInterestResponse(misleading,nearby),/distance/);
 });
 
-test("the selected stop survives automatic route selection and the chosen radius is sent",async()=>{
+test("automatic Interest Region context leaves the selected stop and revision intact",async()=>{
   const app=readFileSync(new URL("../../src/itinerary_system/product_app/static/js/app.js",import.meta.url),"utf8");
   const body=app.slice(app.indexOf("async function fetchInterestRegions("),app.indexOf("function prepareReplacementDiscovery("));
   const state={session:{session_id:"session_test",revision:2,accepted_plan_id:"plan_test",selected_day:1,selected_stop_id:"stop2",selected_segment_id:null},
@@ -44,10 +44,13 @@ test("the selected stop survives automatic route selection and the chosen radius
   const payload=example();Object.assign(payload.search_context,{stop_id:"stop2",radius_km:2});
   const explore=new Function("state","pendingSelection","activeGeography","acceptedPlan","toast","renderMap","api","normalizeInterestResponse","activeRenderPlan","selectRouteLeg",("let interestRefreshRunning=false, interestRefreshTimer=null; const scheduleInterestRefresh=()=>{}, saveInterestPreferences=()=>{};"+body)+";return fetchInterestRegions;")(
     state,null,()=>({}),()=>plan,message=>assert.fail(message),()=>{},async url=>{request=url;return payload;},normalizeInterestResponse,()=>plan,
-    async value=>{state.session.selected_stop_id=null;state.session.selected_segment_id=value.route_leg_id;state.mapInteraction.selectedRouteLeg=value;return true;});
+    ()=>assert.fail("The interest request must not change the selected stop or route"));
   assert.equal(await explore(),true);
   assert.match(request,/focus_stop_id=stop2/);assert.match(request,/radius_km=2/);
   assert.equal(state.interestRegions.focusStopId,"stop2");
+  assert.equal(state.session.selected_stop_id,"stop2");
+  assert.equal(state.session.selected_segment_id,null);
+  assert.equal(state.session.revision,2);
 });
 
 test("rejects stale revision, accepted parent, route, day, and preference",()=>{
@@ -164,7 +167,7 @@ test("interest exploration works in Select mode without staging or acceptance",a
 test("map summary makes loading, failure and empty results visible without scrolling",()=>{
   const app=readFileSync(new URL("../../src/itinerary_system/product_app/static/js/app.js",import.meta.url),"utf8");
   const body=app.slice(app.indexOf("function interestMapSummaryHtml("),app.indexOf("function interestExplorerHtml("));
-  const state={route:"/app/map",interestRegions:{enabled:false,status:"idle",error:null,selectedId:null}};
+  const state={route:"/app/map",mapInteraction:{selectionKind:null},interestRegions:{enabled:false,status:"idle",error:null,selectedId:null}};
   const visible=()=>state.interestRegions.enabled&&state.route==="/app/map";
   const render=new Function("state","escapeHtml","interestLayerVisible",body+";return interestMapSummaryHtml;")(
     state,s=>String(s).replaceAll("<","&lt;"),visible);
@@ -188,6 +191,10 @@ test("map summary makes loading, failure and empty results visible without scrol
   const ready=render(example());
   assert.match(ready,/Optional place/);
   assert.match(ready,/90% interval 10%–80%/);
+  state.mapInteraction.selectionKind="exploratory";
+  assert.equal(render(example()),"","The point inspector must own its hit area while checking a place");
+  state.mapInteraction.selectionKind=null;
+  assert.equal(render(example()),ready,"Cancelling the point restores the same interest summary");
   const unavailable=example();unavailable.surface.status="unavailable";
   assert.match(render(unavailable),/Continuous shading is unavailable for this route/);
   state.interestRegions.error="<untrusted>";
@@ -223,17 +230,17 @@ test("Interest region selects the displayed 14-day preview route without accepti
   const plan={plan_id:"preview14",content_hash:"preview-hash",validated_legs:{features:[{properties:{route_leg_id:"preview-leg14",day:14}}]}};
   const state={session:{session_id:"session_test",revision:2,accepted_plan_id:"plan_test",selected_day:14,selected_segment_id:null},
     mapInteraction:{mode:"edit",selectedRouteLeg:null},interestRegions:{naturePreference:0,generation:0},poiDiscovery:{replacementTargetId:null,maxDetourMinutes:60}};
-  Object.assign(value,{session_revision:3,exploration_plan_id:plan.plan_id,exploration_plan_content_hash:plan.content_hash,plan_scope:"evaluated_preview"});
+  Object.assign(value,{exploration_plan_id:plan.plan_id,exploration_plan_content_hash:plan.content_hash,plan_scope:"evaluated_preview"});
   Object.assign(value.context,{day:14,route_leg_id:"preview-leg14"});
   const explore=new Function("state","pendingSelection","activeGeography","acceptedPlan","activeRenderPlan","selectRouteLeg","toast","renderMap","api","normalizeInterestResponse",("let interestRefreshRunning=false, interestRefreshTimer=null; const scheduleInterestRefresh=()=>{}, saveInterestPreferences=()=>{};"+body)+";return fetchInterestRegions;")(
     state,null,()=>({}),()=>({plan_id:"plan_test",content_hash:"abc"}),()=>plan,
     async route=>{selections.push(route);state.mapInteraction.selectedRouteLeg=route;state.session.selected_segment_id=route.route_leg_id;state.session.revision++;return true;},
     message=>assert.fail(message),()=>{},async url=>{requests.push(url);return value;},normalizeInterestResponse);
   assert.equal(await explore(),true);
-  assert.equal(selections.length,1);
-  assert.equal(selections[0].plan_id,"preview14");
+  assert.equal(selections.length,0);
   assert.match(requests[0],/plan_id=preview14/);
   assert.match(requests[0],/day=14/);
+  assert.match(requests[0],/route_leg_id=preview-leg14/);
   assert.equal(state.session.accepted_plan_id,"plan_test");
   assert.equal(state.interestRegions.response.plan_scope,"evaluated_preview");
 });
@@ -284,12 +291,14 @@ test("place source shows live, cached and offline freshness without pretending a
 test("interest layer UI is limited to the Map view, where its refresh can run",()=>{
   const app=readFileSync(new URL("../../src/itinerary_system/product_app/static/js/app.js",import.meta.url),"utf8");
   const body=app.slice(app.indexOf("function interestLayerVisible("),app.indexOf("function interestExplorerHtml("));
-  const state={route:"/app/itinerary",interestRegions:{enabled:true,status:"idle",error:null,selectedId:null}};
+  const state={route:"/app/itinerary",mapInteraction:{selectionKind:null},interestRegions:{enabled:true,status:"idle",error:null,selectedId:null}};
   const render=new Function("state","escapeHtml",body+";return interestMapSummaryHtml;")(state,s=>String(s));
   // The Itinerary view shares the map but never requests estimates; an enabled
   // layer there must not show a loading card that can never finish.
   assert.equal(render(null),"");
   state.route="/app/map";
+  assert.match(render(null),/Interest region not loaded/);
+  state.interestRegions.status="loading";
   assert.match(render(null),/Loading interest region/);
   const refresh=app.slice(app.indexOf("function scheduleInterestRefresh("),app.indexOf("const $ ="));
   assert.match(refresh,/state\.route !== "\/app\/map"/);

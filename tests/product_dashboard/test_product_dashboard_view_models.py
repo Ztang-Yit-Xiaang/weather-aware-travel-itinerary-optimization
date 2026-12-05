@@ -1,7 +1,12 @@
 from __future__ import annotations
 
+from types import SimpleNamespace
+
+import pytest
+
 from itinerary_system.product_dashboard_adapter import load_product_dashboard_source
 from itinerary_system.product_dashboard_view_models import (
+    _repair_summary,
     build_product_dashboard_view_model,
 )
 
@@ -68,3 +73,43 @@ def test_missing_evaluator_metric_remains_unavailable_not_zero(
     assert metrics["utility_retained"]["child"]["value"] is None
     assert metrics["utility_retained"]["child"]["state"] == "unavailable"
     assert {"null_metric", "unavailable_metric"} <= {state["id"] for state in model["truth_states"]}
+
+
+@pytest.mark.parametrize(
+    ("added", "removed", "expected"),
+    [
+        (["point_lobos_state_natural_reserve"], [], "Added Point Lobos State Natural Reserve."),
+        ([], ["bixby_creek_bridge_viewpoint"], "Removed Bixby Creek Bridge Viewpoint."),
+        (
+            ["pfeiffer_big_sur_state_park"],
+            ["bixby_creek_bridge_viewpoint"],
+            "Replaced Bixby Creek Bridge Viewpoint with Pfeiffer Big Sur State Park.",
+        ),
+        ([], [], "No stop changed."),
+    ],
+)
+def test_repair_summary_uses_actual_added_and_removed_stops(added, removed, expected) -> None:
+    bundle = SimpleNamespace(
+        diff={
+            "added_stops": [{"stop_id": stop, "day": 5} for stop in added],
+            "deleted_stops": [{"stop_id": stop, "day": 5} for stop in removed],
+        },
+        certificate={"eligible": True},
+        metrics={},
+    )
+    summary = _repair_summary(bundle)
+    assert summary["result"] == expected
+    assert summary["status"] == "Eligible repair"
+    assert len(summary["changed"]["added"]) == len(added)
+    assert len(summary["changed"]["removed"]) == len(removed)
+
+
+def test_repair_summary_describes_day_moves_without_membership_changes() -> None:
+    bundle = SimpleNamespace(
+        diff={"day_moves": [{"stop_id": "golden_gate_bridge", "from_day": 1, "to_day": 2}]},
+        certificate={"eligible": True},
+        metrics={},
+    )
+    summary = _repair_summary(bundle)
+    assert summary["result"] == "Moved Golden Gate Bridge from Day 1 to Day 2."
+    assert summary["changed"]["added"] == summary["changed"]["removed"] == []

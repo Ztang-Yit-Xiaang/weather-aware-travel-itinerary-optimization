@@ -99,7 +99,12 @@ if (["plan-diff-v5", "plan-diff-v7"].includes(actual.preview.proposal.runtime_ex
     ["different cost policy", e => { e.ownership_policy.change_type_weights.duration_change = 0; }],
     ["invented permission grant", e => { e.semantic_scope.permission_claim = "granted"; }],
     ["invented feasibility verdict", e => { e.semantic_scope.feasibility_claim = "eligible"; }],
-    ["altered before value", e => { e.changes[0].before_value.existence = true; }],
+    // Flip the value: under rule A the first row may be the deletion, whose before value is already true.
+    ["altered before value", e => {
+      const row = e.changes.find(change => "existence" in change.before_value) ?? e.changes[0];
+      const [key] = Object.keys(row.before_value);
+      row.before_value[key] = key === "existence" ? !row.before_value[key] : "altered";
+    }],
     ["dropped cost row", e => { e.changes.pop(); }],
   ];
   for (const [name, mutate] of ownedMutations) {

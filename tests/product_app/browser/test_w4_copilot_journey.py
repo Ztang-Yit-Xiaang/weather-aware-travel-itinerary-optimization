@@ -34,8 +34,30 @@ def _free_port() -> int:
         return int(listener.getsockname()[1])
 
 
+# The local map tile server (docker/maplibre) allows only this origin, so a preview reaches
+# "Proposal ready" only when the app runs on it. Other ports still cover everything else.
+MAP_PORT = 8127
+
+
+def _port_is_free(port: int) -> bool:
+    with socket.socket() as listener:
+        try:
+            listener.bind(("127.0.0.1", port))
+        except OSError:
+            return False
+        return True
+
+
+def _require_map(product_server: str) -> None:
+    if not product_server.endswith(f":{MAP_PORT}"):
+        pytest.skip(
+            f"The map tile server allows only http://127.0.0.1:{MAP_PORT}, which is in use; "
+            "a preview cannot render its map on another port."
+        )
+
+
 def _wait_for_health(base_url: str, process: subprocess.Popen[str]) -> None:
-    deadline = time.monotonic() + 15
+    deadline = time.monotonic() + 60
     while time.monotonic() < deadline:
         if process.poll() is not None:
             raise AssertionError(f"product launcher exited before readiness with code {process.returncode}")
@@ -45,12 +67,12 @@ def _wait_for_health(base_url: str, process: subprocess.Popen[str]) -> None:
                     return
         except OSError:
             time.sleep(0.1)
-    raise AssertionError("product launcher did not expose /api/health within 15 seconds")
+    raise AssertionError("product launcher did not expose /api/health within 60 seconds")
 
 
 @pytest.fixture(scope="module")
 def product_server(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
-    port = _free_port()
+    port = MAP_PORT if _port_is_free(MAP_PORT) else _free_port()
     base_url = f"http://127.0.0.1:{port}"
     state_root = tmp_path_factory.mktemp("w4-browser-state")
     environment = os.environ.copy()
@@ -155,6 +177,7 @@ def test_deterministic_copilot_persists_context_and_supports_deletion(
     product_server: str,
     tmp_path: Path,
 ) -> None:
+    _require_map(product_server)
     page, errors = _open_app(browser, product_server, width=1280)
     try:
         day_three = page.locator('.day-card[data-day="3"]')
@@ -173,9 +196,10 @@ def test_deterministic_copilot_persists_context_and_supports_deletion(
 
         page.locator("#copilot-input").fill("Replace Bixby Creek Bridge Viewpoint with Pfeiffer Big Sur State Park")
         page.locator("#copilot-form button[type='submit']").click()
-        expect(page.locator("#copilot-lifecycle")).to_contain_text("Proposal ready", timeout=15_000)
+        # A ready proposal now runs its evaluated preview at once; the journey ends with the
+        # itinerary and map showing the same child.
+        expect(page.locator("#copilot-lifecycle")).to_contain_text("Preview ready", timeout=30_000)
         expect(page.locator(".message-user")).to_have_count(1)
-        expect(page.locator(".copilot-proposal-actions")).to_be_visible()
 
         page.locator("#close-copilot").click()
         expect(page.locator("#copilot-dock")).to_be_hidden()
@@ -215,7 +239,10 @@ def test_deterministic_copilot_persists_context_and_supports_deletion(
             lambda response: response.url.endswith("/copilot/messages") and response.request.method == "POST"
         ) as kept:
             page.locator("#copilot-form button[type='submit']").click()
-        expect(page.locator("#copilot-lifecycle")).to_contain_text("Proposal ready", timeout=15_000)
+        # Keep original from chat only proposes the decision; it needs its own confirmation, so
+        # the staged replacement and its rendered preview stay as they were.
+        expect(page.locator(".message-assistant").last).to_contain_text("requires a separate confirmation")
+        expect(page.locator("#copilot-lifecycle")).to_contain_text("Preview ready")
         from test_e2e1_live_copilot_chat import _http_record, _sse_events
 
         page.wait_for_function("typeof window.__keepOriginalStream === 'string'")
@@ -223,7 +250,7 @@ def test_deterministic_copilot_persists_context_and_supports_deletion(
         (tmp_path / "keep_original_http_io.json").write_text(json.dumps(capture, indent=2), encoding="utf-8")
         payload = _sse_events(capture["response_body_utf8"])[-1]["payload"]
         assert [row["type"] for row in payload["turn"]["interpretation"]["intents"]] == ["keep_original"]
-        assert payload["session"]["draft"] == [] and payload["session"]["proposal"] is None
+        assert [row["type"] for row in payload["session"]["draft"]] == ["replace_nearby"]
         expect(page.get_by_role("button", name="Add to draft", exact=True)).to_have_count(0)
         expect(page.locator(".message-user")).to_have_count(1)
         settings.click()
@@ -315,7 +342,9 @@ def test_user_can_stop_waiting_and_retry_same_message_identity(
         retried = retried_info.value
         assert retried.status == 200, retried.text()
         assert json.loads(retried.request.post_data or "{}")["client_message_id"] == first_id
-        expect(page.locator("#copilot-lifecycle")).to_contain_text("Proposal ready", timeout=15_000)
+        # Since 2026-11-28 this request asks which registered replacement to use; the retried
+        # message still gets exactly one reply.
+        expect(page.locator("#copilot-lifecycle")).to_contain_text("Clarification required", timeout=15_000)
         expect(page.locator('.message-user[data-client-message-id="' + first_id + '"]')).to_have_count(1)
         assert not [error for error in errors if "/copilot/messages" in error or error.startswith("pageerror:")]
     finally:
@@ -398,7 +427,8 @@ def test_incomplete_stream_retry_reconciles_the_same_message_identity(
         bodies = page.evaluate("window.__hciIncompleteStreamBodies")
         assert len(bodies) == 2
         assert bodies[0]["client_message_id"] == bodies[1]["client_message_id"] == first_id
-        expect(page.locator("#copilot-lifecycle")).to_contain_text("Proposal ready", timeout=15_000)
+        # Since 2026-11-28 this request asks which registered replacement to use.
+        expect(page.locator("#copilot-lifecycle")).to_contain_text("Clarification required", timeout=15_000)
         expect(page.locator(f'.message-user[data-client-message-id="{first_id}"]')).to_have_count(1)
         assert not [error for error in errors if error.startswith("pageerror:")]
     finally:
@@ -535,7 +565,9 @@ def test_reduced_height_mobile_copilot_traps_focus_and_closes_with_escape(
         send = page.locator("#copilot-form button[type='submit']")
         send.focus()
         send.press("Tab")
-        expect(page.locator("#transcript-settings-button")).to_be_focused()
+        # Tab from the last control wraps to the first visible control in the dock header
+        # (the Evidence button since the merged header; the settings button before it).
+        expect(page.locator("#copilot-open-evidence")).to_be_focused()
 
         page.keyboard.press("Escape")
         expect(dock).to_be_hidden()

@@ -351,6 +351,10 @@ def test_raw_request_universe_rejects_orphans_failures_and_unfinished_attempts(f
     requests = [
         {
             "sequence": 1,
+            "resource_type": "fetch",
+            "is_navigation_request": False,
+            "is_main_frame_navigation": False,
+            "network_record": None,
             "phase": "generation_b",
             "method": "POST",
             "url": url,
@@ -392,6 +396,62 @@ def test_raw_request_universe_rejects_orphans_failures_and_unfinished_attempts(f
             verifier.raw_http_contract(requests, records, witnesses)
     else:
         verifier.raw_http_contract(requests, records, witnesses)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "status200",
+        "navigation",
+        "main_frame",
+        "callback_owner",
+        "missing_callback",
+        "foreign_geometry",
+        "unready_parent",
+        "missing_generation_proof",
+        "late_request",
+        "unfinished_api",
+    ],
+)
+def test_faulty_child_never_substitutes_for_its_own_generation_network_proof(tmp_path, fault):
+    from test_e2e1_network_observations_verifier import BASE, cohort_inputs, cohort_requests, write_cohort
+
+    data, expected, lifecycles = cohort_inputs(tmp_path, generations=True)
+    requests, records = cohort_requests(tmp_path, data)
+    failed = requests[-1]
+    if fault == "status200":
+        failed["status"] = 200
+    elif fault == "navigation":
+        failed["is_navigation_request"] = True
+    elif fault == "main_frame":
+        failed["is_main_frame_navigation"] = True
+    elif fault == "callback_owner":
+        failed["network_record"]["phase"] = "generation_a"
+    elif fault == "missing_callback":
+        failed["network_record"] = None
+    elif fault == "foreign_geometry":
+        data["network/generation_b/network_settled.readiness.json"]["rendered_geometry_hash"] = "faulty-child"
+    elif fault == "unready_parent":
+        data["network/generation_b/map_asset_sources.json"]["map_dataset"]["mapReady"] = "false"
+    elif fault == "missing_generation_proof":
+        data["network_partitions.json"]["domains"] = data["network_partitions.json"]["domains"][1:]
+    elif fault == "late_request":
+        failed["started_at"] = "2026-09-08T16:00:18+00:00"
+    elif fault == "unfinished_api":
+        requests[-2]["finished_at"] = None
+    write_cohort(tmp_path, data)
+
+    def verify():
+        cancelled = core._verify_cohort_map_network(tmp_path, BASE, expected, lifecycles=lifecycles, requests=requests)
+        verifier.raw_http_contract(requests, records, list(lifecycles.values()), cancelled)
+        return cancelled
+
+    if fault:
+        with pytest.raises((core.E2E1VerificationError, KeyError)):
+            verify()
+    else:
+        assert verify() == frozenset({2, 4})
 
 
 def test_geometry_gate_registration_and_missing_receipts_remain_fail_closed():

@@ -1786,14 +1786,6 @@
       "size_bytes": 5089778
     },
     {
-      "blob": "blobs/af1bd902c1e3cc9cca5ec1e2095f02c987df5a238c7a792674060736b543ba4b.gz",
-      "gzip_sha256": "ab65c4d8aa8044cca82467b6d54b1ebba9726953874e6bd0134ccc1bba04d078",
-      "gzip_size_bytes": 11971,
-      "path": "results/e2e/combined_paid_website_20261007_v1/live_copilot_chat/provider_exact_llm_io.json",
-      "sha256": "af1bd902c1e3cc9cca5ec1e2095f02c987df5a238c7a792674060736b543ba4b",
-      "size_bytes": 60947
-    },
-    {
       "blob": "blobs/a149e8e8cf4919193cc229e16822edf5b6184a4204a14f675db137f2d896b3d5.gz",
       "gzip_sha256": "b72cf0f2ec63e40f72f9038a730eaf5e24c1d2061304e9a668373cb88b15ca2b",
       "gzip_size_bytes": 6399,
@@ -2040,6 +2032,86 @@
       "path": "results/e2e/combined_paid_website_20261007_v1/server_log_excerpt.txt",
       "sha256": "65bd2b28d4d5b98038d6278b1d2d33ac53ca61bd03774b60fa5feac00459da27",
       "size_bytes": 148
+    },
+    {
+      "blob": "blobs/952c9b75d717f65655e488418b11a1d9f73a3b55e4b653f7122db145cd0b4f3d.gz",
+      "gzip_sha256": "02713001c484dcb243d92798a3d7341e41cb7881fdf14b01cff1d5769c76586a",
+      "gzip_size_bytes": 1350144,
+      "path": "results/e2e/cua_capture_recovery_20261031_v1/direct_edits/duration/http_0029.json",
+      "sha256": "952c9b75d717f65655e488418b11a1d9f73a3b55e4b653f7122db145cd0b4f3d",
+      "size_bytes": 5088126
+    },
+    {
+      "blob": "blobs/6c22366ca75c2ddb1230aa3049531d9df7ce842411aceeff1e432e1475f92707.gz",
+      "gzip_sha256": "6c6ddef5f028bce61c3bcba46b7f1dbe42223553c54d2135e89d6632acaa52f1",
+      "gzip_size_bytes": 1031,
+      "path": "results/e2e/cua_capture_recovery_20261031_v1/direct_edits/duration/http_0038.json",
+      "sha256": "6c22366ca75c2ddb1230aa3049531d9df7ce842411aceeff1e432e1475f92707",
+      "size_bytes": 2806
+    },
+    {
+      "blob": "blobs/ce364191703fc0987d5e188a8536b0a2d796ad873dd9f1fd7ff5fa6f55fdf421.gz",
+      "gzip_sha256": "1427125533faf214067a529a3f47ce8f232412d1c057fa5b4a33016b97dba80b",
+      "gzip_size_bytes": 681737,
+      "path": "results/e2e/cua_capture_recovery_20261031_v1/direct_edits/duration/http_0040.json",
+      "sha256": "ce364191703fc0987d5e188a8536b0a2d796ad873dd9f1fd7ff5fa6f55fdf421",
+      "size_bytes": 2567762
+    },
+    {
+      "blob": "blobs/e1feb73fc2b46aa8206cc4d2ac7dd910d9e9e673025c48b5552cc50fe7108332.gz",
+      "gzip_sha256": "6e0494dfcf64da217c134cfd2d884858140326c660f0410e89b9053dedf47661",
+      "gzip_size_bytes": 988,
+      "path": "results/e2e/cua_capture_recovery_20261031_v1/direct_edits/role/http_0050.json",
+      "sha256": "e1feb73fc2b46aa8206cc4d2ac7dd910d9e9e673025c48b5552cc50fe7108332",
+      "size_bytes": 2549
+    },
+    {
+      "blob": "blobs/5d97cc6a92a9e51518920286db99ae2c518ed57c9c039c0906d42b9aeba43bb5.gz",
+      "gzip_sha256": "c2c91465f956cd93a03bc912b55ce685c684a0432c5331372ea95b643f30c942",
+      "gzip_size_bytes": 684930,
+      "path": "results/e2e/cua_capture_recovery_20261031_v1/direct_edits/role/http_0052.json",
+      "sha256": "5d97cc6a92a9e51518920286db99ae2c518ed57c9c039c0906d42b9aeba43bb5",
+      "size_bytes": 2604369
+    },
+    {
+      "blob": "blobs/5973015321300baf0f45c5b20dc2df556990891067113c84aa707c0f0c28af65.gz",
+      "gzip_sha256": "47c601b3f34a01e2e523875ef4f99476c46e3354b42b7fe26b886a120d4b2dfd",
+      "gzip_size_bytes": 1014,
+      "path": "results/e2e/cua_capture_recovery_20261031_v1/direct_edits/time_window/http_0044.json",
+      "sha256": "5973015321300baf0f45c5b20dc2df556990891067113c84aa707c0f0c28af65",
+      "size_bytes": 2686
+    },
+    {
+      "blob": "blobs/30293f976714612b23525e09fe07365034db67c07bbc3b023e4fbb3cb1177f15.gz",
+      "gzip_sha256": "c3e481f44f928099bb5bea050f0500b652c8fbe3b25b73c1f7ec6519a537a6f3",
+      "gzip_size_bytes": 684290,
+      "path": "results/e2e/cua_capture_recovery_20261031_v1/direct_edits/time_window/http_0046.json",
+      "sha256": "30293f976714612b23525e09fe07365034db67c07bbc3b023e4fbb3cb1177f15",
+      "size_bytes": 2598829
+    },
+    {
+      "blob": "blobs/89b746ad6f0d1c483c1806aaa4f22907dd1bd272ef4831687a1d56b7ff8fbb52.gz",
+      "gzip_sha256": "9a829b36612ee8a8de2ef939e8b9b6939e552910fdd1eadb68d4356a4f3a70eb",
+      "gzip_size_bytes": 1036,
+      "path": "results/e2e/cua_capture_recovery_20261031_v1/live_copilot_chat/product_draft_http_io.json",
+      "sha256": "89b746ad6f0d1c483c1806aaa4f22907dd1bd272ef4831687a1d56b7ff8fbb52",
+      "size_bytes": 2710
+    },
+    {
+      "blob": "blobs/099e497bfce99244af748818296ae1b46643458ea913032e7e3b0a2f4f798957.gz",
+      "gzip_sha256": "1ef5f99a9525f89f5a94df35dd7664535647a084eead225ff60b437932488466",
+      "gzip_size_bytes": 1012285,
+      "path": "results/e2e/cua_capture_recovery_20261031_v1/live_copilot_chat/product_parent_workspace_http_io.json",
+      "sha256": "099e497bfce99244af748818296ae1b46643458ea913032e7e3b0a2f4f798957",
+      "size_bytes": 3832435
+    },
+    {
+      "blob": "blobs/0021511c0ec1e3389305dbaf6e5cb839d901ebe2cd2ac68142392bc47aee88d6.gz",
+      "gzip_sha256": "76b4dd7cf07dfcdaf4dfa5d13e95d8e10b8bc9a1b10b8460a9e530f11a6614c5",
+      "gzip_size_bytes": 683680,
+      "path": "results/e2e/cua_capture_recovery_20261031_v1/live_copilot_chat/product_preview_http_io.json",
+      "sha256": "0021511c0ec1e3389305dbaf6e5cb839d901ebe2cd2ac68142392bc47aee88d6",
+      "size_bytes": 2568521
     },
     {
       "blob": "blobs/901f13712c87eab4edfb363e02aa9b01cedab32dae8669726deba6e739fadc01.gz",
@@ -2904,14 +2976,6 @@
       "path": "results/e2e/runtime_optimizer_repair_replay_20260905_v5/live_copilot_chat/product_reload_http_io.json",
       "sha256": "cc86145620117093f794932c2f127f6f2307e7aaed69cb7bd39e2fe2ed9b6dc3",
       "size_bytes": 5037541
-    },
-    {
-      "blob": "blobs/dd506cb2978773be7ed9ab009bcf87e25dd3491762d2bfbe65f08c8b22ff785b.gz",
-      "gzip_sha256": "7a023ec7bfabc9c9cfaea2db6c493f0f2debba17584468d049def3d87e00bf4f",
-      "gzip_size_bytes": 8102,
-      "path": "results/e2e/runtime_optimizer_repair_replay_20260905_v5/live_copilot_chat/provider_exact_llm_io.json",
-      "sha256": "dd506cb2978773be7ed9ab009bcf87e25dd3491762d2bfbe65f08c8b22ff785b",
-      "size_bytes": 40835
     },
     {
       "blob": "blobs/66dc234f8f8b28e31ab3797d1bf975d1aa794f1e6ac833fb6780bf23731d7593.gz",

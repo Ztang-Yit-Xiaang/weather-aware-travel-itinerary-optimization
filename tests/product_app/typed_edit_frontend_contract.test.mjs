@@ -31,7 +31,7 @@ const state = {
 };
 const buildForState = (runtimeState) => new Function(
   "state",
-  `${contractCode}\n${routeMetricCode}\n${parameterCode}\nreturn {normalizeTypedEditCapabilities, normalizeDraftImpactPreview, typedOperationParameters, routeDurationLabel, routeDistanceLabel, draftCombinationBlocker};`,
+  `${contractCode}\n${routeMetricCode}\n${parameterCode}\nreturn {normalizeTypedEditCapabilities, normalizeDraftImpactPreview, typedOperationParameters, routeDurationLabel, routeDistanceLabel, draftCombinationBlocker, canonicalDurationConstraint, durationContainsMinutes, durationRuleSatisfaction, normalizeEvaluatedPreviewResponse, computedStableContentHash, draftStopOrderByDay, draftEndpointRoles, endpointRoleEdit, acceptedScheduleGeography, normalizeTimeWindowPlanDiff, timeWindowConstraintFromParameters};`,
 )(runtimeState);
 const { normalizeTypedEditCapabilities, normalizeDraftImpactPreview, typedOperationParameters } = buildForState(state);
 const { routeDurationLabel, routeDistanceLabel } = buildForState(state);
@@ -72,8 +72,8 @@ const capabilities = {
   operations: {
     set_stop_role: {
       ...common("conditional", true, true, null),
-      supported_evaluated_roles: ["attraction", "activity", "meal", "rest_stop", "scenic_stop"],
-      draft_only_roles: ["lodging", "transport_hub", "route_waypoint", "origin", "destination"],
+      supported_evaluated_roles: ["attraction", "activity", "meal", "rest_stop", "scenic_stop", "origin", "destination"],
+      draft_only_roles: ["lodging", "transport_hub", "route_waypoint"],
       unsupported_role_blocking_code: "stop_role_evaluation_not_supported",
       typed_plan_field: "itinerary_role",
       typed_source_field: "itinerary_role_source",
@@ -88,8 +88,8 @@ const capabilities = {
     },
     set_stop_duration: {
       ...common("conditional", true, true, null),
-      supported_evaluated_modes: ["exact"],
-      draft_only_modes: ["preferred", "minimum", "maximum", "range"],
+      supported_evaluated_modes: ["exact", "preferred", "minimum", "maximum", "range"],
+      draft_only_modes: [],
       unsupported_mode_blocking_code: "duration_mode_evaluation_not_supported",
       scalar_plan_field: "visit_duration_minutes",
       typed_plan_field: "duration_constraint",
@@ -113,6 +113,112 @@ state.workspace = {
   draft_capabilities: { operations: {} },
   map_edit_capabilities: { operations: {} },
 };
+const durationRequests = {
+  exact: {mode: "exact", preferred_minutes: 60, minimum_minutes: 60, maximum_minutes: 60},
+  preferred: {mode: "preferred", preferred_minutes: 90, minimum_minutes: null, maximum_minutes: null},
+  minimum: {mode: "minimum", preferred_minutes: null, minimum_minutes: 30, maximum_minutes: null},
+  maximum: {mode: "maximum", preferred_minutes: null, minimum_minutes: null, maximum_minutes: 90},
+  range: {mode: "range", preferred_minutes: null, minimum_minutes: 30, maximum_minutes: 90},
+};
+const durationChecks = buildForState(state);
+test("all five duration requests preserve their mode and separate bounded choice from preference", () => {
+  for (const request of Object.values(durationRequests)) {
+    assert.deepEqual(durationChecks.canonicalDurationConstraint(request), request);
+    assert.equal(durationChecks.durationContainsMinutes(request, 60), true);
+    for (const invalid of [null, true, "60", 60.5, 0, 481]) {
+      assert.equal(durationChecks.durationContainsMinutes(request, invalid), false);
+    }
+  }
+  assert.equal(durationChecks.durationContainsMinutes(durationRequests.preferred, 15), true);
+  assert.equal(durationChecks.durationContainsMinutes(durationRequests.preferred, 480), true);
+  assert.equal(durationChecks.durationContainsMinutes(durationRequests.minimum, 15), false);
+  assert.equal(durationChecks.durationContainsMinutes(durationRequests.maximum, 105), false);
+  assert.equal(durationChecks.durationContainsMinutes(durationRequests.range, 30), true);
+  assert.equal(durationChecks.durationContainsMinutes(durationRequests.range, 90), true);
+  for (const patch of [{preferred_minutes: 60}, {minimum_minutes: 100}, {maximum_minutes: null},
+    {mode: "unknown"}, {minimum_minutes: true}, {extra: true}]) {
+    assert.equal(durationChecks.canonicalDurationConstraint({...durationRequests.range, ...patch}), null);
+  }
+});
+test("duration ownership compares selected exact observations against bounds and treats missing observations as unavailable", () => {
+  for (const required of Object.values(durationRequests)) {
+    assert.equal(durationChecks.durationRuleSatisfaction(durationRequests.exact, required), "satisfied");
+  }
+  assert.equal(durationChecks.durationRuleSatisfaction(durationRequests.exact, {...durationRequests.minimum, minimum_minutes: 90}), "unsatisfied");
+  assert.equal(durationChecks.durationRuleSatisfaction(null, durationRequests.range), "unavailable");
+  assert.equal(durationChecks.durationRuleSatisfaction(durationRequests.range, durationRequests.range), "unavailable");
+});
+test("advertised duration modes can mix with each other and registered edits without admitting unknown modes", () => {
+  assert.equal(durationChecks.draftCombinationBlocker([op("set_stop_duration", "exact"), op("set_stop_duration", "range")]), null);
+  const scoped = buildForState({...state, workspace: {...state.workspace,
+    draft_capabilities: {executable_combinations: [{cardinality: 3, operations: ["set_stop_duration", "set_stop_day"]}]},
+  }});
+  assert.equal(scoped.draftCombinationBlocker([op("set_stop_duration", "range"), op("set_stop_day")]), null);
+  assert.equal(scoped.draftCombinationBlocker([op("set_stop_duration", "unknown"), op("set_stop_day")]), "draft_evaluated_operation_combination_unsupported");
+  assert.equal(scoped.draftCombinationBlocker([op("set_stop_duration", "range"), op("set_stop_role")]), "draft_evaluated_operation_combination_unsupported");
+});
+const endpointRole = (target, role) => ({type: "set_stop_role", target, parameters: {role}});
+function endpointChecks(origin = false) {
+  return buildForState({session: {accepted_plan_id: "parent"}, workspace: {
+    timeline: [1, 2, 3].map(day => ({day})),
+    geography: {plans: [{plan_id: "parent", stops: {features: [["a", 1], ["b", 1], ["c", 2]]
+      .map(([stop_id, day], index) => ({properties: {stop_id, day, sequence_index: index + 1,
+        itinerary_role: origin && stop_id === "a" ? "origin" : "activity"}}))}}]},
+  }});
+}
+test("global endpoints use first and last declared days and preserve all other relative order", () => {
+  const checks = endpointChecks();
+  assert.deepEqual([...checks.draftStopOrderByDay([endpointRole("c", "origin"), endpointRole("a", "destination")])],
+    [[1, ["c", "b"]], [2, []], [3, ["a"]]]);
+  assert.equal(checks.endpointRoleEdit([endpointRole("c", "origin")]), true);
+  assert.equal(checks.endpointRoleEdit([endpointRole("c", "scenic_stop")]), false);
+});
+test("accepted endpoints are preserved and cannot be replaced implicitly or contradicted by day/order", () => {
+  const checks = endpointChecks(true);
+  assert.equal(checks.draftStopOrderByDay([endpointRole("c", "origin")]), null);
+  assert.deepEqual([...checks.draftStopOrderByDay([endpointRole("a", "activity"), endpointRole("c", "origin")])],
+    [[1, ["c", "a", "b"]], [2, []], [3, []]]);
+  assert.deepEqual([...checks.draftStopOrderByDay([{type: "set_stop_duration", target: "b", parameters: {duration: durationRequests.range}}])],
+    [[1, ["a", "b"]], [2, ["c"]], [3, []]]);
+  assert.equal(checks.endpointRoleEdit([endpointRole("a", "activity")]), true);
+  assert.equal(checks.draftStopOrderByDay([{type: "set_stop_order", target: "b", parameters: {day: 1, sequence_index: 0}}]), null);
+  assert.equal(checks.draftStopOrderByDay([endpointRole("c", "origin"), {type: "move_day", target: "c", parameters: {day: 3}}]), null);
+});
+test("time-window diffs use the hash-bound accepted day and retain an empty day from road evidence", async () => {
+  const parent = `plan_${"b".repeat(16)}`, hash = "a".repeat(16), child = `plan_${"c".repeat(16)}`;
+  const runtime = {session: {accepted_plan_id: parent}, workspace: {timeline: [{day: 1, stops: [{id: "g"}]}],
+    geography: {plans: [{plan_id: parent, content_hash: hash, stops: {features: [
+      {properties: {stop_id: "g", day: 2, ownership_strength: ""}},
+    ]}, validated_legs: {features: [{properties: {day: 1}}, {properties: {day: 2}}]}}]},
+  }};
+  const checks = buildForState(runtime);
+  const proposal = {parent_plan_id: parent, parent_plan_content_hash: hash, child_plan_id: child, diff_id: `diff_${"d".repeat(16)}`};
+  const parameters = {earliest_arrival: "09:00", latest_departure: "17:00"};
+  const diff = {schema_version: "plan-diff-v3", diff_id: proposal.diff_id, parent_plan_id: parent, child_plan_id: child,
+    added_stops: [], deleted_stops: [], day_moves: [], time_shifts: [], reorder_changes: [], lodging_changes: [], road_changes: [],
+    unchanged_days: [1], weighted_edit_cost: 0.25, time_window_changes: [{stop_id: "g", day: 2,
+      from_constraint: null, to_constraint: checks.timeWindowConstraintFromParameters(parameters),
+      from_earliest_arrival: null, from_latest_departure: null, to_earliest_arrival: "09:00", to_latest_departure: "17:00",
+      owner_strength: "", cost: 0.25}],
+  };
+  const bindHash = async value => {
+    proposal.diff_content_hash = await checks.computedStableContentHash(value);
+    proposal.diff_identity = {content_hash: proposal.diff_content_hash};
+  };
+  const draft = [{type: "set_stop_time_window", target: "g", parameters}];
+  await bindHash(diff);
+  assert.deepEqual(checks.acceptedScheduleGeography(proposal).days, [1, 2]);
+  assert.ok(await checks.normalizeTimeWindowPlanDiff(diff, proposal, draft));
+  runtime.workspace.timeline = [];
+  assert.ok(await checks.normalizeTimeWindowPlanDiff(diff, proposal, draft), "stale template membership is not accepted-plan authority");
+  for (const mutate of [value => { value.time_window_changes[0].day = 1; }, value => { value.unchanged_days = []; }]) {
+    const forged = structuredClone(diff);
+    mutate(forged);
+    await bindHash(forged);
+    assert.equal(await checks.normalizeTimeWindowPlanDiff(forged, proposal, draft), null);
+  }
+  assert.equal(checks.acceptedScheduleGeography({...proposal, parent_plan_content_hash: "0".repeat(16)}), null);
+});
 assert.equal(normalizeTypedEditCapabilities(structuredClone(capabilities)).schema_version, capabilities.schema_version);
 for (const mutate of [
   (value) => { value.extra = true; },
@@ -376,8 +482,8 @@ test("same-revision recheck disables Preview until the current impact finishes",
   assert.equal(h.functions.canRunEvaluatedPreview(), true);
 });
 
-for (const interruption of ["none", "undo_then_resolve", "undo_then_reject"]) {
-  test(`preview post-impact completion respects the installed child ownership: ${interruption}`, async () => {
+for (const interruption of ["none", "same_revision_recheck", "undo_then_resolve", "undo_then_reject"]) {
+  test(`the evaluated child renders before draft impact settles: ${interruption}`, async () => {
     const h = stagedImpactHarness("map");
     h.runtime.session.draft = structuredClone(h.committed.draft);
     const proposal = { schema_version: "draft-preview-v1", state: "eligible", child_plan_id: "child",
@@ -394,16 +500,23 @@ for (const interruption of ["none", "undo_then_resolve", "undo_then_reject"]) {
       renderAll: () => { renders++; }, copilot: { previewStateChanged() {} },
       previewExpectedContext: expectedContext, api: async () => normalized,
       normalizeEvaluatedPreviewResponse: async () => normalized, apiErrorMessage: value => value,
-      ...guards, loadDraftImpactPreview: h.functions.loadDraftImpactPreview,
-      draftImpactRequestIsCurrent: h.functions.draftImpactRequestIsCurrent,
+      ...guards, resetInterestRegions() {}, loadDraftImpactPreview: h.functions.loadDraftImpactPreview,
       $: () => ({ close() { closes++; } }) };
     const preview = new Function(...Object.keys(dependencies),
       `${productionSection("async function previewDraft(", "function setupDockResize(")}\nreturn previewDraft;`)(...Object.values(dependencies));
     const pending = preview();
     await new Promise(setImmediate);
+    assert.equal(await pending, true);
     assert.equal(h.runtime.session, normalized.session);
     assert.equal(h.runtime.previewRuntime.status, "PREVIEW_DATA_READY");
-    if (interruption !== "none") {
+    assert.equal(closes, 1);
+    assert.equal(renders, 2);
+    assert.ok(notices.some(message => message.startsWith("Preview evaluated.")));
+    if (interruption === "same_revision_recheck") {
+      const recheck = h.functions.loadDraftImpactPreview();
+      h.impactRequests[1].resolve(h.impactResponse);
+      await recheck;
+    } else if (interruption !== "none") {
       h.committed.revision = 8;
       h.committed.draft = [];
       const undo = h.functions.undoDraft();
@@ -416,14 +529,14 @@ for (const interruption of ["none", "undo_then_resolve", "undo_then_reject"]) {
     const before = { closes, renders, notices: [...notices], session: h.runtime.session };
     if (interruption === "undo_then_reject") h.rejectImpact(new Error("old preview impact failed"));
     else h.releaseImpact(h.impactResponse);
-    const completed = await pending;
+    await new Promise(setImmediate);
     if (interruption === "none") {
-      assert.equal(completed, true);
-      assert.equal(closes, 1);
       assert.equal(renders, 2);
-      assert.ok(notices.some(message => message.startsWith("Preview evaluated.")));
+      assert.equal(h.runtime.typedImpact.status, "ready");
+    } else if (interruption === "same_revision_recheck") {
+      assert.deepEqual({ closes, renders, notices, session: h.runtime.session }, before);
+      assert.equal(h.runtime.session, normalized.session);
     } else {
-      assert.equal(completed, false);
       assert.deepEqual({ closes, renders, notices, session: h.runtime.session }, before);
       assert.equal(h.runtime.session.revision, 8);
       assert.equal(h.runtime.session.proposal, null);
@@ -477,4 +590,146 @@ for (const action of ["map", "copilot", "undo"]) {
     assert.deepEqual(h.runtime.session.draft, h.before.session.draft);
     assert.deepEqual(h.messages, [{ message: "stale_session_revision", error: true }]);
   });
+}
+
+test("actual duration evidence renderer distinguishes the request from the solver-selected scalar", () => {
+  const helpers = source.slice(source.indexOf("function escapeHtml("), source.indexOf("const TYPED_EDIT_OPERATIONS"));
+  const formatting = source.slice(source.indexOf("function formatDurationConstraint("), source.indexOf("function stopDraftOperations("));
+  const renderer = source.slice(source.indexOf("function evaluatedEditEvidenceHtml("), source.indexOf("function tripPlanningEvidenceHtml("));
+  const render = new Function("state", "stopNameForId", "acceptedPlan", "activeGeography", "operationDisplayName", "humanLabel", "formatMetric",
+    `${contractCode}\n${helpers}\n${formatting}\n${renderer}\nreturn evaluatedEditEvidenceHtml;`)(
+    state, () => "<stop>", () => ({}), () => ({}), type => type, value => value, String,
+  );
+  for (const request of [durationRequests.range, durationRequests.preferred]) {
+    const html = render({schema_version: "draft-preview-v1", state: "eligible",
+      compiled_request: {operations: [{type: "set_stop_duration", target: "a", parameters: {duration: request}}]},
+      plan_diff: {duration_changes: [{stop_id: "a", to_constraint: request, to_minutes: 60, delta_minutes: 15}]},
+    });
+    assert.match(html, /60 min solver-selected visit/);
+    assert.match(html, /90 min (?:preferred|maximum)/);
+    assert.match(html, /&lt;stop&gt;/);
+    assert.doesNotMatch(html, /null min|60 min exact|exact visit duration|<stop>/);
+  }
+});
+
+const durationModesPath = process.env.ACTUAL_EVALUATED_DURATION_MODES_CONTRACT_PATH;
+if (durationModesPath) {
+  const actual = JSON.parse(fs.readFileSync(durationModesPath, "utf8"));
+  for (const [index, row] of (Array.isArray(actual) ? actual : actual.cases || [actual]).entries()) {
+    const runtime = {workspace: row.workspace || actual.workspace, session: row.before_session};
+    const checks = buildForState(runtime);
+    test(`actual duration mode case ${index}: complete production API normalization`, async () => {
+      const before = structuredClone(runtime.session);
+      assert.ok(checks.normalizeTypedEditCapabilities(runtime.workspace.typed_edit_capabilities));
+      if (row.impact) assert.ok(checks.normalizeDraftImpactPreview(row.impact));
+      assert.ok(await checks.normalizeEvaluatedPreviewResponse(row.preview, row.expected));
+      assert.deepEqual(runtime.session, before);
+    });
+    if (row.preview.proposal.child_plan_id) test(`actual duration mode case ${index} rejects foreign accepted geography, day, owner or inherited digest`, async () => {
+      const id = row.expected.draft.find(op => op.type === "set_stop_duration").target;
+      const diff = row.preview.proposal.plan_diff || row.preview.proposal.runtime_execution.plan_diff;
+      const owned = ["plan-diff-v5", "plan-diff-v7"].includes(diff.schema_version);
+      for (const [label, mutate] of [
+        ["accepted content hash", workspace => { workspace.geography.plans.find(plan => plan.plan_id === row.expected.accepted_plan_id).content_hash = "0".repeat(16); }],
+        ["accepted plan ID", workspace => { workspace.geography.plans.find(plan => plan.plan_id === row.expected.accepted_plan_id).plan_id = `plan_${"0".repeat(16)}`; }],
+        ["accepted stop day", workspace => {
+          const stop = workspace.geography.plans.find(plan => plan.plan_id === row.expected.accepted_plan_id).stops.features.find(f => f.properties.stop_id === id);
+          stop.properties.day = stop.properties.day === 1 ? 2 : 1;
+        }],
+        ...(owned
+          ? [["canonical ownership", workspace => { workspace.attribute_diff_context.content_hash = "0".repeat(16); }]]
+          : [["accepted fallback owner", workspace => { workspace.geography.plans.find(plan => plan.plan_id === row.expected.accepted_plan_id).stops.features.find(f => f.properties.stop_id === id).properties.ownership_strength = "forged_owner"; }]]),
+        ...((row.preview.proposal.execution_mode === "typed_direct_edit_independent_evaluation"
+          && checks.draftEndpointRoles(row.expected.draft)?.size === 0
+          && row.preview.proposal.route_validation.matrix_id.startsWith("route_matrix_edit_")
+          && row.preview.proposal.geography_plan.validated_legs.features.some(leg => ["runtime_osrm_geojson", "runtime_ors_geojson"].includes(leg.properties.geometry_source)))
+          || (row.preview.proposal.execution_mode === "atomic_combined_independent_evaluation"
+            && !checks.endpointRoleEdit(row.expected.draft)
+            && row.expected.draft.every(op => ["set_stop_duration", "set_stop_time_window", "set_stop_role"].includes(op.type)))
+          ? [["accepted inherited digest", workspace => { workspace.plan_assessments[row.expected.accepted_plan_id].certificate.route_validation.source_content_sha256 = "0".repeat(64); }]] : []),
+      ]) {
+        const workspace = structuredClone(runtime.workspace);
+        mutate(workspace);
+        const result = await buildForState({...runtime, workspace}).normalizeEvaluatedPreviewResponse(row.preview, row.expected);
+        assert.ok(result === null, label);
+      }
+      if (owned) {
+        const workspace = structuredClone(runtime.workspace);
+        workspace.geography.plans.find(plan => plan.plan_id === row.expected.accepted_plan_id).stops.features.find(f => f.properties.stop_id === id).properties.ownership_strength = "legacy_map_only";
+        assert.ok(await buildForState({...runtime, workspace}).normalizeEvaluatedPreviewResponse(row.preview, row.expected), "Canonical ownership remains authoritative");
+      }
+    });
+    const mutations = [
+      ["foreign parent", p => { p.parent_plan_content_hash = "0".repeat(16); }],
+      ["foreign certificate", p => { p.certificate_identity.plan_id = "plan_1111111111111111"; }],
+      ["foreign diff", p => { p.diff_identity.parent_plan_id = "plan_1111111111111111"; }],
+      ["changed requested mode", p => { p.compiled_request.operations.find(op => op.type === "set_stop_duration").parameters.duration.mode = "unknown"; }],
+    ];
+    if (row.preview.proposal.child_plan_id) mutations.push(
+      ["out-of-bounds chosen scalar", p => { (p.plan_diff || p.runtime_execution.plan_diff).duration_changes[0].to_minutes = 481; }],
+      ["inconsistent accounting choice", p => { (p.plan_diff || p.runtime_execution.plan_diff).duration_changes[0].accounting_to_minutes += 1; }],
+      ["changed map scalar", p => {
+        const id = row.expected.draft.find(op => op.type === "set_stop_duration").target;
+        p.geography_plan.stops.features.find(f => f.properties.stop_id === id).properties.visit_duration_minutes = 481;
+      }],
+      ["foreign map content hash", p => { p.geography_plan.content_hash = "0".repeat(16); }],
+      ["changed route duration", p => { p.geography_plan.validated_legs.features[0].properties.duration_s += 1; }],
+      ["fallback road", p => { p.geography_plan.validated_legs.features[0].properties.fallback_used = true; }],
+    );
+    for (const [name, mutate] of mutations) test(`actual duration mode case ${index} rejects ${name}`, async () => {
+      const forged = structuredClone(row.preview);
+      mutate(forged.proposal);
+      forged.session.proposal = structuredClone(forged.proposal);
+      assert.ok((await checks.normalizeEvaluatedPreviewResponse(forged, row.expected)) === null, name);
+    });
+  }
+}
+
+const endpointPath = process.env.ACTUAL_EVALUATED_ENDPOINT_CONTRACT_PATH;
+if (endpointPath) {
+  const actual = JSON.parse(fs.readFileSync(endpointPath, "utf8"));
+  for (const [index, row] of (Array.isArray(actual) ? actual : actual.cases || [actual]).entries()) {
+    const runtime = {workspace: row.workspace || actual.workspace, session: row.before_session};
+    const checks = buildForState(runtime);
+    test(`actual endpoint case ${index}: complete child, diff, certificate and route normalization`, async () => {
+      assert.ok(checks.normalizeTypedEditCapabilities(runtime.workspace.typed_edit_capabilities));
+      if (row.impact) assert.ok(checks.normalizeDraftImpactPreview(row.impact));
+      assert.equal(row.preview.proposal.execution_mode, "atomic_combined_independent_evaluation");
+      assert.ok(await checks.normalizeEvaluatedPreviewResponse(row.preview, row.expected));
+    });
+    const mutations = [
+      ["direct visit-role execution", p => { p.execution_mode = "typed_direct_edit_independent_evaluation"; }],
+      ["foreign certificate", p => { p.certificate_identity.plan_id = "plan_1111111111111111"; }],
+      ["foreign diff", p => { p.diff_identity.parent_plan_id = "plan_1111111111111111"; }],
+    ];
+    if (row.preview.proposal.child_plan_id) {
+      mutations.push(
+        ["undeclared second endpoint", p => {
+          const child = p.runtime_execution.child_plan;
+          child.selected_stops.find(stop => !["origin", "destination"].includes(stop.itinerary_role)).itinerary_role = "origin";
+        }],
+        ["wrong day assignments", p => {
+          const child = p.runtime_execution.child_plan;
+          child.day_assignments[child.sequence[0]] = 21;
+        }],
+        ["fallback road", p => { p.geography_plan.validated_legs.features[0].properties.fallback_used = true; }],
+      );
+      const endpoints = checks.draftEndpointRoles(row.expected.draft);
+      for (const [role] of endpoints) mutations.push([`wrong global ${role} despite coherent path labels`, p => {
+        const first = role === "origin";
+        const path = [...p.geography_plan.route_path.features].sort((a, b) => a.properties.occurrence_index - b.properties.occurrence_index);
+        const legs = [...p.geography_plan.validated_legs.features].sort((a, b) => a.properties.leg_index - b.properties.leg_index);
+        const node = first ? path[0] : path.at(-1), leg = first ? legs[0] : legs.at(-1);
+        node.properties.node_id = "wrong_endpoint";
+        leg.properties[first ? "origin_id" : "destination_id"] = "wrong_endpoint";
+        leg.properties.route_leg_id = `leg_${leg.properties.origin_id}_${leg.properties.destination_id}`;
+      }]);
+    }
+    for (const [name, mutate] of mutations) test(`actual endpoint case ${index} rejects ${name}`, async () => {
+      const forged = structuredClone(row.preview);
+      mutate(forged.proposal);
+      forged.session.proposal = structuredClone(forged.proposal);
+      assert.ok((await checks.normalizeEvaluatedPreviewResponse(forged, row.expected)) === null, name);
+    });
+  }
 }

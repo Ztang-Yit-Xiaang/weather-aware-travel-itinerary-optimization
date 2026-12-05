@@ -59,6 +59,27 @@ def needs_place_translation(context: Any, message: str, named: set[str], local_g
     return bool(CJK.search(message)) and not named and local_gap and bool(editable_places(context))
 
 
+# Chinese words of the request itself: verbs, numbers, days, times and particles. What is left
+# after removing them (and all English text) may be a place name in Chinese.
+_REQUEST_WORDS = re.compile(
+    r"第\s*[\d零一二三四五六七八九十两兩]+\s*[天日站个個]|[\d零一二三四五六七八九十百两兩半]+\s*(?:个|個)?\s*"
+    r"(?:分鐘|分钟|小時|小时|鐘頭|钟头)|請|请|把|将|將|換成|换成|改成|改为|改為|設為|设为|設成|设成|替換|替换|"
+    r"刪除|删除|去掉|移到|挪到|放到|排在|安排|停留|時間|时间|鎖定|锁定|固定|保留|然後|然后|並且|并且|而且|還有|还有|"
+    r"之前|之後|之后|以前|以後|以后|前面|後面|后面|最後|最后|一下|其他|其它|不要|不用|別|别|動|动|行程|景點|景点|"
+    r"分鐘|分钟|小時|小时|鐘頭|钟头|地方|上午|下午|早上|晚上|中午|這裡|这里|那裡|那里|[並并再和與与及在到從从的了吧嗎吗呢就也都只想要我你它這这那天先換换移挪刪删鎖锁設设改留去]"
+)
+
+
+def has_unnamed_chinese(message: str) -> bool:
+    """True when the message has Chinese words that are not request words, so it may name a place.
+
+    "請把 Bixby Creek Bridge 換成 Pfeiffer Big Sur State Park" needs no translation call;
+    "把 Sequoia 移到第六天，然后在國王峽谷停留" does, though it also names a place in English.
+    """
+    rest = _REQUEST_WORDS.sub(" ", re.sub(r"[\x00-\x7f]+", " ", message))
+    return bool(re.search(r"[㐀-鿿]{2,}", rest))
+
+
 def translation_input(context: Any, message: str) -> str:
     places = [{"id": place_id, "name": name} for place_id, name in sorted(editable_places(context).items())]
     return (
@@ -67,6 +88,37 @@ def translation_input(context: Any, message: str) -> str:
         + "\n</trip_places>\n<message>\n"
         + json.dumps(message, ensure_ascii=False)
         + "\n</message>"
+    )
+
+
+# Words that are never part of a place name here: negations, and "and" joining two places.
+_NEGATION = re.compile(r"不要|不用|不必|不想|別|别|勿|沒|没|和|與|与|及|\b(?:not|no|don't|never)\b", re.IGNORECASE)
+
+
+def _only_a_name(span: str) -> bool:
+    """A span names a place only: no edit verb, negation, clause break, day, time or duration.
+
+    Replacing the span erases what it contains, so "國王峽谷停留九十分鐘" as one span would drop
+    the 90 minutes and "不要動國王峽谷" would drop the "don't". Numbers alone are allowed, since
+    some names contain them.
+    """
+    from .copilot_fidelity import (
+        _ACTION_VERB,
+        _CLAUSE_BREAK,
+        _days,
+        _durations,
+        _numbers_as_digits,
+        _times,
+    )
+
+    digits = _numbers_as_digits(span)
+    return not (
+        _ACTION_VERB.search(span)
+        or _NEGATION.search(span)
+        or _CLAUSE_BREAK.search(span)
+        or _durations(digits)
+        or _times(digits)
+        or _days(digits, 99)
     )
 
 
@@ -80,6 +132,8 @@ def apply_place_mentions(context: Any, message: str, parsed: PlaceTranslationSch
         # (English names already reach the local checks).
         if len(span) < 2 or span not in message or mention.place_id not in places or not CJK.search(span):
             return message
+        if not _only_a_name(span):
+            return message  # The span would swallow an action, a negation or a value.
         if accepted.get(span, mention.place_id) != mention.place_id:
             return message  # The same words cannot name two places.
         accepted[span] = mention.place_id

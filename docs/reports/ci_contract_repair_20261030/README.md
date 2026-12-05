@@ -24,6 +24,13 @@ All three affected test files passed locally: **249 passed**. See
 providers. The updated GitHub quality run is the authority for the full suite;
 this focused result is not substituted for it.
 
+October 31 follow-up: the full Linux quality run
+[41078458006](https://github.com/Ztang-Yit-Xiaang/weather-aware-travel-itinerary-optimization/actions/runs/41078458006)
+at `4a687d1860bd8bc79ab2bf8a7dcfc6f0673415fd` completed successfully:
+**5,175 passed, 40 skipped**, with Ruff format/lint and coverage also passing.
+The pytest step took 4,716.08 seconds. Browser acceptance, the independent
+product gate and live hosting remain separate requirements.
+
 GitHub Pages stays on its existing version. Supabase/ORS setup and eventual
 Railway acceptance remain separate from these CI fixes. No provider migration,
 production deployment or paid resource is part of this repair.

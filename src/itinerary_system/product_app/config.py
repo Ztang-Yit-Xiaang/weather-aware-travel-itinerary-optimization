@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
+from decimal import Decimal
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -83,6 +84,10 @@ class ProductRuntimeConfig:
     openai_timeout_seconds: int = 30
     openai_history_messages: int = 12
     openai_history_characters: int = 12_000
+    # A rolling 7-day cap on paid model spend in USD; None means no cap (local use).
+    openai_weekly_budget_usd: Decimal | None = None
+    # Public trial: each new session gets its own trip instead of the run's shared one.
+    isolate_session_trips: bool = False
     enable_legacy: bool = False
     additional_allowed_authorities: tuple[str, ...] = ()
 

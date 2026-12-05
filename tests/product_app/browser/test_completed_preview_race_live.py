@@ -18,6 +18,7 @@ from test_e2e1_live_copilot_chat import (
     _http_record,
     _independent_geometry_hash,
     _map_ack,
+    _open_visit_details,
     _preserve_browser_evidence,
     _write_json,
     expect,
@@ -111,6 +112,7 @@ def test_completed_older_child_response_cannot_replace_distinct_newer_child(tmp_
             def stage_replacement(candidate):
                 page.locator('.day-card[data-day="5"]').click()
                 page.locator("#map-edit-button").click()
+                _open_visit_details(page)
                 page.locator("#inspect-edit-stop").click()
                 expect(page.locator("#map-edit-dialog")).to_be_visible()
                 if not page.locator("#registered-candidate").is_visible():

@@ -1,4 +1,4 @@
-"""Explicit owner-only hosting; the ordinary launcher remains loopback-only."""
+"""Authenticated hosting with isolated PostgreSQL workspaces."""
 
 from __future__ import annotations
 
@@ -12,8 +12,9 @@ import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
-from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from contextlib import AsyncExitStack, asynccontextmanager
+from dataclasses import dataclass, field, replace
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -21,9 +22,17 @@ from uuid import UUID
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
+from starlette.datastructures import MutableHeaders
 
 from .config import ProductConfigError, ProductRuntimeConfig
 from .models import ComponentHealthV1
+from .preview_diagnostics import (
+    PREVIEW_CODE_HEADER,
+    PREVIEW_ID_HEADER,
+    PREVIEW_STAGE_HEADER,
+    PreviewDiagnostic,
+    is_preview_request,
+)
 from .runtime import PRODUCT_ID, ProductRuntime
 
 MAX_HOSTED_RESPONSE_BYTES = 16 * 1024 * 1024
@@ -74,6 +83,12 @@ class HostedSettings:
     copilot_adapter: str = "deterministic"
     openai_api_key: str | None = field(default=None, repr=False)
     openai_model: str = "gpt-5.6-terra"
+    # A public trial skips the owner sign-in so anyone with the link can use the app.
+    public_trial: bool = False
+    # Paid model spend over any 7 days, shared by the owner and every visitor.
+    openai_weekly_budget_usd: Decimal = Decimal("50")
+    allow_signup: bool = False
+    allow_password_recovery: bool = False
 
     @classmethod
     def from_environment(cls) -> HostedSettings:
@@ -97,6 +112,12 @@ class HostedSettings:
             raise ProductConfigError("invalid_copilot_adapter")
         if adapter == "openai" and os.environ.get("HOSTED_ENABLE_PAID_OPENAI") != "true":
             raise ProductConfigError("paid_openai_not_enabled")
+        try:
+            weekly_budget = Decimal(os.environ.get("HOSTED_OPENAI_WEEKLY_BUDGET_USD", "50").strip())
+        except ArithmeticError:
+            raise ProductConfigError("hosted_openai_weekly_budget_invalid") from None
+        if not weekly_budget.is_finite() or not Decimal(0) < weekly_budget <= Decimal(1000):
+            raise ProductConfigError("hosted_openai_weekly_budget_invalid")
         return cls(
             api_origin=api,
             frontend_origin=frontend,
@@ -108,6 +129,10 @@ class HostedSettings:
             copilot_adapter=adapter,
             openai_api_key=required("OPENAI_API_KEY") if adapter == "openai" else None,
             openai_model=os.environ.get("OPENAI_COPILOT_MODEL", "gpt-5.6-terra"),
+            public_trial=os.environ.get("HOSTED_PUBLIC_TRIAL") == "true",
+            openai_weekly_budget_usd=weekly_budget,
+            allow_signup=os.environ.get("HOSTED_ALLOW_SIGNUP") == "true",
+            allow_password_recovery=os.environ.get("HOSTED_ALLOW_PASSWORD_RECOVERY") == "true",
         )
 
 
@@ -171,14 +196,14 @@ class HostedProductRuntime(ProductRuntime):
 
 
 class SupabaseOwnerAuth:
-    """Resolve the token through Supabase Auth, then enforce the configured owner."""
+    """Resolve verified identities through Supabase Auth."""
 
     def __init__(self, settings: HostedSettings) -> None:
         self.settings = settings
 
-    def verify(self, authorization: str) -> bool:
+    def _user(self, authorization: str) -> dict[str, Any] | None:
         if not authorization.startswith("Bearer ") or not 8 <= len(authorization) <= 8192:
-            return False
+            return None
         request = urllib.request.Request(
             self.settings.supabase_url + "/auth/v1/user",
             headers={
@@ -196,24 +221,72 @@ class SupabaseOwnerAuth:
             with urllib.request.build_opener(RejectRedirect()).open(request, timeout=5) as response:
                 payload = response.read(65_537)
                 if response.status != 200 or len(payload) > 65_536:
-                    return False
+                    return None
             user = json.loads(payload)
         except urllib.error.HTTPError as exc:
             if exc.code in {401, 403}:
-                return False
+                return None
             raise RuntimeError("hosted_auth_unavailable") from None
         except (OSError, ValueError, http.client.HTTPException):
             raise RuntimeError("hosted_auth_unavailable") from None
-        return isinstance(user, dict) and user.get("id") == self.settings.owner_id
+        return user if isinstance(user, dict) else None
+
+    def verify(self, authorization: str) -> bool:
+        return (self._user(authorization) or {}).get("id") == self.settings.owner_id
+
+    def verified_uid(self, authorization: str) -> str | None:
+        user = self._user(authorization) or {}
+        uid = user.get("id")
+        if not isinstance(uid, str) or (uid != self.settings.owner_id and not user.get("email_confirmed_at")):
+            return None
+        try:
+            return str(UUID(uid))
+        except ValueError:
+            return None
 
 
 class HostedBoundary:
     """Authenticate and durably commit state before acknowledging an API result."""
 
-    def __init__(self, app: Any, *, settings: HostedSettings, store: Any, auth: Any, lock: asyncio.Lock) -> None:
+    def __init__(
+        self,
+        app: Any,
+        *,
+        settings: HostedSettings,
+        store: Any,
+        auth: Any,
+        lock: asyncio.Lock,
+        build: str,
+        guest_workspace=None,
+    ) -> None:
         self.app, self.settings, self.store, self.auth, self.lock = app, settings, store, auth, lock
+        self.guest_workspace = guest_workspace
+        self.build = build
 
     async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] == "http" and is_preview_request(scope["method"], scope["path"]):
+            diagnostic = PreviewDiagnostic(self.build, "authentication")
+            scope["preview_diagnostic"] = diagnostic
+
+            async def record_send(message):
+                if message["type"] == "http.response.start":
+                    status = message["status"]
+                    if status >= 400 and not diagnostic.code:
+                        diagnostic.error("preview_request_rejected")
+                    diagnostic.attach(MutableHeaders(scope=message))
+                    diagnostic.log(status)
+                await send(message)
+
+            try:
+                await self.handle(scope, receive, record_send)
+            except asyncio.CancelledError:
+                diagnostic.error("preview_client_disconnected")
+                diagnostic.log(499)
+                raise
+            return
+        await self.handle(scope, receive, send)
+
+    async def handle(self, scope, receive, send) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
@@ -222,22 +295,44 @@ class HostedBoundary:
         if not path.startswith("/api/"):
             await self.app(scope, receive, send)
             return
+        diagnostic = scope.get("preview_diagnostic")
+
+        async def reject(code, status):
+            if diagnostic and not diagnostic.code:
+                diagnostic.error(code)
+            await JSONResponse({"detail": code}, status)(scope, receive, send)
+
         if headers.get(b"origin") not in {None, self.settings.api_origin, self.settings.frontend_origin}:
-            await JSONResponse({"detail": "origin_not_allowed"}, 403)(scope, receive, send)
+            await reject("origin_not_allowed", 403)
             return
         try:
-            authorized = await asyncio.to_thread(self.auth.verify, headers.get(b"authorization", ""))
+            authorization = headers.get(b"authorization", "")
+            # A public trial serves every visitor from the owner's workspace without sign-in;
+            # each visitor's session has its own trip there. Otherwise sign-in decides the UID.
+            uid = (
+                self.settings.owner_id
+                if self.settings.public_trial
+                else await asyncio.to_thread(self.auth.verified_uid, authorization)
+                if self.guest_workspace is not None
+                else self.settings.owner_id
+                if await asyncio.to_thread(self.auth.verify, authorization)
+                else None
+            )
         except Exception:
-            await JSONResponse({"detail": "hosted_auth_unavailable"}, 503)(scope, receive, send)
+            await reject("hosted_auth_unavailable", 503)
             return
-        if not authorized:
-            await JSONResponse({"detail": "owner_sign_in_required"}, 401)(scope, receive, send)
+        if uid is None:
+            await reject("owner_sign_in_required", 401)
             return
         messages, total = [], 0
+        # Only a timed-out preview can leave a worker still writing its cache. A Copilot timeout
+        # (also 504) cancels the model call and leaves no writer, so it must not take the service
+        # down: anyone could otherwise send a non-streaming chat request that times out.
+        poison_statuses = {499, 500, 504} if path.endswith("/preview") else {499, 500}
 
         async def buffer(message):
             nonlocal total
-            if message.get("type") == "http.response.start" and message.get("status") in {499, 500, 504}:
+            if message.get("type") == "http.response.start" and message.get("status") in poison_statuses:
                 # The core sanitizes exceptions into HTTP 500. A timed-out preview
                 # may also leave an unpublished worker writing its disposable cache.
                 # Discard that runtime instead of committing uncertain local state.
@@ -249,37 +344,30 @@ class HostedBoundary:
 
         async with self.lock:
             try:
-                with self.store.transaction():
-                    await self.app(scope, receive, buffer)
+                if diagnostic:
+                    diagnostic.stage = "workspace_storage"
+                core, store = self.app, self.store
+                if uid != self.settings.owner_id:
+                    core, store = await self.guest_workspace(uid)
+                with store.transaction():
+                    if diagnostic:
+                        diagnostic.stage = "browser_build"
+                    await core(scope, receive, buffer)
             except Exception:
                 # Store transactions poison a failed/stale runtime. Never acknowledge
                 # a mutation whose durable outcome is unknown, or expose DB credentials.
-                await JSONResponse({"detail": "hosted_state_unavailable"}, 503)(scope, receive, send)
+                if diagnostic and not diagnostic.code:
+                    diagnostic.stage = "workspace_storage"
+                elif diagnostic and messages:
+                    diagnostic.stage = "workspace_storage"
+                    diagnostic.error("hosted_state_unavailable")
+                await reject("hosted_state_unavailable", 503)
                 return
         for message in messages:
             await send(message)
 
 
-def create_hosted_app(
-    *,
-    settings: HostedSettings | None = None,
-    repository_root: Path | None = None,
-    state_root: Path | None = None,
-    store: Any = None,
-    auth: Any = None,
-    router: Any = None,
-) -> FastAPI:
-    """One owner, one process, PostgreSQL durability, and explicitly bounded providers."""
-    settings = settings or HostedSettings.from_environment()
-    root = (repository_root or Path(__file__).resolve().parents[3]).resolve()
-    ephemeral = tempfile.TemporaryDirectory(prefix="itinerary-hosted-") if state_root is None else None
-    cache = state_root or Path(ephemeral.name)
-    public_settings = {
-        "api_origin": settings.api_origin,
-        "supabase_url": settings.supabase_url,
-        "supabase_publishable_key": public_supabase_key(settings.supabase_publishable_key),
-        "static_frontend": True,
-    }
+def _hosted_workspace(settings, root, cache, *, store=None, router=None):
     if store is None:
         from .postgres_state import PostgresStateStore
 
@@ -299,13 +387,64 @@ def create_hosted_app(
         copilot_adapter=settings.copilot_adapter,
         openai_api_key=settings.openai_api_key,
         openai_model=settings.openai_model,
+        openai_weekly_budget_usd=settings.openai_weekly_budget_usd,
+        isolate_session_trips=settings.public_trial,
     )
     runtime = HostedProductRuntime(config, router)
     from .api import create_product_app
 
     with store.transaction():
         core = create_product_app(repository_root=root, state_root=cache, runtime=runtime)
+    return core, store, runtime
+
+
+def create_hosted_app(
+    *,
+    settings: HostedSettings | None = None,
+    repository_root: Path | None = None,
+    state_root: Path | None = None,
+    store: Any = None,
+    auth: Any = None,
+    router: Any = None,
+) -> FastAPI:
+    """One worker and one resident guest workspace, with durable state per verified UID."""
+    settings = settings or HostedSettings.from_environment()
+    root = (repository_root or Path(__file__).resolve().parents[3]).resolve()
+    ephemeral = tempfile.TemporaryDirectory(prefix="itinerary-hosted-") if state_root is None else None
+    cache = state_root or Path(ephemeral.name)
+    public_settings = {
+        "api_origin": settings.api_origin,
+        "supabase_url": settings.supabase_url,
+        "supabase_publishable_key": public_supabase_key(settings.supabase_publishable_key),
+        "static_frontend": True,
+    }
+    if settings.allow_signup:
+        public_settings["allow_signup"] = True
+    if settings.allow_password_recovery:
+        public_settings["allow_password_recovery"] = True
+    if settings.public_trial:
+        public_settings["public_trial"] = True
+    core, store, runtime = _hosted_workspace(settings, root, cache, store=store, router=router)
     serial = asyncio.Lock()
+    guest_lifetime = AsyncExitStack()
+    guest = None
+
+    async def guest_workspace(uid):
+        nonlocal guest
+        if guest is not None and guest[0] == uid:
+            return guest[1:]
+        guest = None
+        await guest_lifetime.aclose()
+        # The UID comes from Supabase's verified user endpoint. Each account
+        # receives its own database namespace, disposable disk state and runtime.
+        guest_settings = replace(settings, owner_id=uid, copilot_adapter="deterministic", openai_api_key=None)
+        async with AsyncExitStack() as loading:
+            guest_cache = Path(loading.enter_context(tempfile.TemporaryDirectory(prefix="itinerary-guest-")))
+            guest_core, guest_store, _ = await asyncio.to_thread(_hosted_workspace, guest_settings, root, guest_cache)
+            await loading.enter_async_context(guest_core.router.lifespan_context(guest_core))
+            guest_lifetime.push_async_callback(loading.pop_all().aclose)
+        guest = (uid, guest_core, guest_store)
+        return guest[1:]
 
     @asynccontextmanager
     async def lifespan(_app):
@@ -315,6 +454,7 @@ def create_hosted_app(
                     pass
                 yield
         finally:
+            await guest_lifetime.aclose()
             if ephemeral is not None:
                 ephemeral.cleanup()
 
@@ -382,14 +522,20 @@ def create_hosted_app(
 
     app.mount("/", core)
     app.add_middleware(
-        HostedBoundary, settings=settings, store=store, auth=auth or SupabaseOwnerAuth(settings), lock=serial
+        HostedBoundary,
+        settings=settings,
+        store=store,
+        auth=auth or SupabaseOwnerAuth(settings),
+        lock=serial,
+        build=runtime.build_id,
+        guest_workspace=guest_workspace if settings.allow_signup else None,
     )
     app.add_middleware(
         CORSMiddleware,
         allow_origins=[settings.frontend_origin, settings.api_origin],
         allow_methods=["GET", "HEAD", "POST", "DELETE", "OPTIONS"],
         allow_headers=["Authorization", "Content-Type", "X-Session-Id", "X-Session-Token", "X-Product-Build-Id"],
-        expose_headers=["Content-Disposition"],
+        expose_headers=["Content-Disposition", PREVIEW_ID_HEADER, PREVIEW_STAGE_HEADER, PREVIEW_CODE_HEADER],
         allow_credentials=False,
     )
 

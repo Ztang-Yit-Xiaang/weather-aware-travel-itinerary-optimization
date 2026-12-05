@@ -34,7 +34,7 @@ async function harness(shape) {
     conversation_id:"conversation_fixture",accepted_plan_id:"accepted_parent",revision:0,selected_day:6,selected_stop_id:"wharf",draft:[]},
     registry:{label:"Synthetic trip"},workspace:{interaction:{enabled:true,provider:"deterministic"},timeline:[],
       draft_capabilities:{parent_targets:["wharf","kings","sequoia"],operations:{},executable_combinations:[{operations:["set_stop_order"],cardinality:2}]},
-      typed_edit_capabilities:{operations:{set_stop_role:{enabled:true,preview_executable:true},set_stop_order:{enabled:true,preview_executable:true}}}}};
+      typed_edit_capabilities:{operations:{set_stop_role:{enabled:true,preview_executable:true,supported_evaluated_roles:["attraction","activity","meal","rest_stop","scenic_stop","origin","destination"]},set_stop_order:{enabled:true,preview_executable:true}}}}};
   const conversation={schema_version:"product-conversation-v1",session_id:"session_fixture",trip_id:"trip_fixture",run_id:"run_fixture",
     conversation_id:"conversation_fixture",revision:1,turns:[{client_message_id:"initial",context_revision:0,state:"completed",
       user_message:"Prepare the edit.",assistant_message:"Review the proposed edit.",interpretation:{state:"proposal_ready",

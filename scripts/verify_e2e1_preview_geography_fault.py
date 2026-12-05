@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from copy import deepcopy
 from pathlib import Path
 
@@ -15,7 +16,10 @@ CASES = ("missing", "foreign")
 TEST = "test_real_eligible_child_with_bad_geography_is_blocked_without_parent_or_draft_loss"
 BASE_URL = "http://127.0.0.1:8127"
 RELATIVE = "src/itinerary_system/product_app/api.py"
-ANCHOR = "            return await asyncio.to_thread(publish_result)"
+ANCHOR = """                return {"proposal": proposal, "session": session.public_dict()}
+
+        try:
+            response = await asyncio.to_thread(publish_result)"""
 
 
 def require(condition, reason):
@@ -41,7 +45,10 @@ def patch_contract(value, original):
         ),
         "patch_scope_invalid",
     )
-    replacement = """            canonical = await asyncio.to_thread(publish_result)
+    replacement = """                return {"proposal": proposal, "session": session.public_dict()}
+
+        try:
+            canonical = await asyncio.to_thread(publish_result)
             # Declared disposable response-only fault AFTER real publication.
             from pathlib import Path as FaultPath
             wire = json.loads(json.dumps(canonical, allow_nan=False))
@@ -53,7 +60,7 @@ def patch_contract(value, original):
             FaultPath(__file__).resolve().parents[3].joinpath("geography_fault_boundary.json").write_text(
                 json.dumps({"canonical": canonical, "wire": wire}, ensure_ascii=False, allow_nan=False, sort_keys=True),
                 encoding="utf-8")
-            return wire"""
+            response = wire"""
     expression = (
         "None"
         if kind == "missing"
@@ -62,9 +69,14 @@ def patch_contract(value, original):
             'if plan["plan_id"] == canonical["proposal"]["parent_plan_id"])'
         )
     )
+    # An autocrlf checkout stores the same source with CRLF; the patch keeps its line endings.
+    text = original.decode()
+    newline = "\r\n" if "\r\n" in text else "\n"
+    anchor = ANCHOR.replace("\n", newline)
+    patched = replacement.replace("FAULT_GEOMETRY", expression).replace("\n", newline)
     require(
-        original.decode().count(ANCHOR) == 1
-        and value["after_utf8"] == original.decode().replace(ANCHOR, replacement.replace("FAULT_GEOMETRY", expression))
+        text.count(anchor) == 1
+        and value["after_utf8"] == text.replace(anchor, patched)
         and value["before_sha256"] == hashlib.sha256(original).hexdigest()
         and value["after_sha256"] == hashlib.sha256(value["after_utf8"].encode()).hexdigest(),
         "patch_not_exact",
@@ -152,6 +164,57 @@ def semantic_contract(value, boundary, records, persisted):
     stored = json.loads(persisted["utf8"])
     session = stored["session"]
     public = {key: item for key, item in canonical["session"].items() if key != "schema_version"}
+    mutation_receipts = []
+    for row in records:
+        if not row["url"].endswith(("/selection", "/draft/operations")):
+            continue
+        payload = json.loads(row["request_body_utf8"])
+        response = json.loads(row["response_body_utf8"])
+        if "mutation_id" not in payload:
+            require(response.get("mutation_receipt") is None, "mutation_receipt_unbound")
+            continue
+        identity, revision = payload["mutation_id"], payload["expected_revision"]
+        action = "selection" if row["url"].endswith("/selection") else "operations"
+        receipt = {
+            "mutation_id": identity,
+            "action": action,
+            "request_sha256": hashlib.sha256(
+                json.dumps(
+                    {"action": action, "payload": payload},
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    ensure_ascii=False,
+                    allow_nan=False,
+                ).encode()
+            ).hexdigest(),
+            "expected_revision": revision,
+            "committed_revision": response["session"]["revision"],
+        }
+        require(
+            row["method"] == "POST"
+            and row["response_status_code"] == 200
+            and row["url"]
+            == BASE_URL
+            + "/api/sessions/"
+            + session["session_id"]
+            + ("/selection" if action == "selection" else "/draft/operations")
+            and isinstance(identity, str)
+            and re.fullmatch(r"mutation_[0-9a-f]{32}", identity)
+            and all(item["mutation_id"] != identity for item in mutation_receipts)
+            and type(revision) is int
+            and revision >= 0
+            and type(receipt["committed_revision"]) is int
+            and revision + 1 == receipt["committed_revision"] <= staged["revision"]
+            and (not mutation_receipts or mutation_receipts[-1]["committed_revision"] < receipt["committed_revision"])
+            and response.get("mutation_receipt") == receipt
+            and all(
+                type(response["mutation_receipt"][key]) is int for key in ("expected_revision", "committed_revision")
+            ),
+            "mutation_receipt_unbound",
+        )
+        mutation_receipts.append(
+            {**receipt, "result": {} if action == "selection" else {"operation": response["operation"]}}
+        )
     require(
         hashlib.sha256(persisted["utf8"].encode()).hexdigest() == persisted["sha256"]
         and persisted["body_capture"] == "credential_redacted"
@@ -160,9 +223,17 @@ def semantic_contract(value, boundary, records, persisted):
         and set(persisted["original_sha256"]) <= set("0123456789abcdef")
         and persisted["original_sha256"] != persisted["sha256"]
         and persisted["plaintext_credentials_persisted"] is False
-        and set(stored) == {"schema_version", "session", "token_verifier"}
+        and set(stored)
+        == {"schema_version", "session", "token_verifier"} | ({"mutation_receipts"} if mutation_receipts else set())
         and stored["token_verifier"] == "OMITTED_SECRET"
-        and stored["schema_version"] == "product-session-snapshot-v1"
+        and stored["schema_version"]
+        == ("product-session-snapshot-v2" if mutation_receipts else "product-session-snapshot-v1")
+        and stored.get("mutation_receipts", []) == mutation_receipts
+        and all(
+            type(row[key]) is int
+            for row in stored.get("mutation_receipts", [])
+            for key in ("expected_revision", "committed_revision")
+        )
         and set(session) == set(public) | {"created_at", "last_accessed_at"}
         and all(session[key] == item for key, item in public.items())
         and stamp(session["created_at"]) <= stamp(session["last_accessed_at"]),
@@ -195,7 +266,12 @@ def semantic_contract(value, boundary, records, persisted):
         "source": "map",
     }
     require(
-        stage_request == {**expected_operation, "expected_revision": staged["revision"] - 1}
+        stage_request
+        == {
+            **expected_operation,
+            "expected_revision": staged["revision"] - 1,
+            **({"mutation_id": mutation_receipts[-1]["mutation_id"]} if mutation_receipts else {}),
+        }
         and all(operation.get(key) == item for key, item in expected_operation.items())
         and set(operation) == set(expected_operation) | {"operation_id", "created_at", "evidence_refs"}
         and isinstance(operation["operation_id"], str)
@@ -262,23 +338,79 @@ def semantic_contract(value, boundary, records, persisted):
     }
 
 
-def raw_http_contract(requests, records, witnesses):
+def raw_http_contract(requests, records, witnesses, cancelled=frozenset()):
     indexed = {row["request_sequence"]: row for row in records}
     require(
         len(indexed) == len(records) and [row["sequence"] for row in requests] == list(range(1, len(requests) + 1)),
         "request_universe_invalid",
     )
     seen = set()
+    require(
+        isinstance(cancelled, frozenset)
+        and all(type(n) is int and n > 0 for n in cancelled)
+        and cancelled <= {row["sequence"] for row in requests},
+        "cancelled_ids_unbound",
+    )
     for request in requests:
+        require(
+            set(request)
+            == {
+                "sequence",
+                "phase",
+                "method",
+                "url",
+                "request_body_sha256",
+                "started_at",
+                "response_at",
+                "finished_at",
+                "failed_at",
+                "status",
+                "failure",
+                "http_file",
+                "resource_type",
+                "is_navigation_request",
+                "is_main_frame_navigation",
+                "network_record",
+            }
+            and isinstance(request["resource_type"], str)
+            and request["resource_type"]
+            and type(request["is_navigation_request"]) is bool
+            and type(request["is_main_frame_navigation"]) is bool
+            and (
+                not request["is_main_frame_navigation"]
+                or request["is_navigation_request"]
+                and request["resource_type"] == "document"
+            ),
+            "request_metadata_invalid",
+        )
         require(request["phase"] in {"generation_a", "generation_b"}, "request_phase_invalid")
         witness = witnesses[0 if request["phase"] == "generation_a" else 1]
+        if request["sequence"] in cancelled:
+            require(
+                request["method"] == "GET"
+                and request["status"] == 206
+                and request["resource_type"] in {"fetch", "xhr"}
+                and request["is_navigation_request"] is request["is_main_frame_navigation"] is False
+                and request["http_file"] is request["finished_at"] is None
+                and request["failure"] == "net::ERR_ABORTED"
+                and isinstance(request["network_record"], dict),
+                "cancelled_request_invalid",
+            )
+            terminal = request["failed_at"]
+        else:
+            require(
+                request["failed_at"] is request["failure"] is request["network_record"] is None,
+                "unclassified_request_failure",
+            )
+            terminal = request["finished_at"]
         require(
-            request["failed_at"] is request["failure"] is None
+            type(request["sequence"]) is int
+            and type(request["status"]) is int
             and 200 <= request["status"] < 400
             and stamp(witness["installed_at"])
             <= stamp(request["started_at"])
             <= stamp(request["response_at"])
-            <= stamp(request["finished_at"])
+            <= stamp(terminal)
             <= stamp(witness["finalized_at"]),
             "request_incomplete_or_failed",
         )
@@ -415,7 +547,26 @@ def verify_scenarios(root, run_id, process, nodes):
             and stamp(case_witnesses[0]["finalized_at"]) <= stamp(case_witnesses[1]["installed_at"]),
             "generation_order_invalid",
         )
-        raw_http_contract(load(base / "browser_requests.json"), records, case_witnesses)
+        requests = load(base / "browser_requests.json")
+        cancelled = core._verify_cohort_map_network(
+            base,
+            BASE_URL,
+            {
+                "generation_a": value["checkpoints"]["staged_parent"],
+                "generation_b": value["checkpoints"]["blocked_parent"],
+            },
+            lifecycles=dict(zip(("generation_a", "generation_b"), case_witnesses, strict=True)),
+            requests=requests,
+        )
+        raw_http_contract(requests, records, case_witnesses, cancelled)
+        require(
+            load(base / "network_failures.json")
+            == [
+                next(row for row in requests if row["failed_at"] is not None and row["network_record"] == event)
+                for event in load(base / "network_observations.json")
+            ],
+            "raw_failures_unbound",
+        )
         events, staging = load(base / "control_inputs.json"), load(base / "staging_inputs.json")
         require(
             len(events) == 1
@@ -439,7 +590,7 @@ def verify_scenarios(root, run_id, process, nodes):
             type(llm["provider_call_count"]) is int
             and llm["provider_call_count"] == 0
             and llm["llm_input"] is llm["llm_output"] is None
-            and load(base / "console_errors.json") == load(base / "network_failures.json") == [],
+            and load(base / "console_errors.json") == [],
             "provider_or_browser_errors",
         )
         witnesses.extend(case_witnesses)

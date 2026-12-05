@@ -202,7 +202,10 @@ def test_real_replace_accept_restart_duration_accept_restart(tmp_path):
         compiler_c = service.compiler_for_session(service.workspace.get(session["session_id"]))
         assert compiler_c is not compiler_b
         assert compiler_b.parent_plan_id == b
-        assert set(service._accepted_compilers) == {(RUN_ID, c, proposal["child_plan_content_hash"])}
+        # The cache keeps a few accepted baselines per run (trial visitors each have their own trip);
+        # the session's current baseline is the cached compiler for c.
+        assert service._accepted_compilers[(RUN_ID, c, proposal["child_plan_content_hash"])] is compiler_c
+        assert len([key for key in service._accepted_compilers if key[0] == RUN_ID]) <= 8
         assert service.acceptance.load_snapshot(snapshot_b["decision_id"]) == snapshot_b
         snapshot_c = service.acceptance.load_snapshot(accepted_c["result"]["decision"]["decision_id"])
         assert snapshot_c["certificate"] == proposal["certificate_schedule_evidence"]["certificate_record"]

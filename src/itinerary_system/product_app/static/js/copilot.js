@@ -37,7 +37,9 @@ export function copilotDraftability(intent, workspace) {
   const capabilities = workspace?.draft_capabilities;
   const typed = TYPED_EDIT_INTENT_TYPES.has(intent?.type);
   const operation = (typed ? workspace?.typed_edit_capabilities : capabilities)?.operations?.[intent?.type];
-  if (typed && (operation?.preview_executable !== true || !typedEditParameters(intent))) {
+  if (typed && (operation?.preview_executable !== true || !typedEditParameters(intent)
+      || intent.type === "set_stop_duration" && !operation.supported_evaluated_modes?.includes(intent.parameters.duration.mode)
+      || intent.type === "set_stop_role" && !operation.supported_evaluated_roles?.includes(intent.parameters.role))) {
     return { allowed: false, reason: "This typed stop edit has invalid parameters or is not enabled for evaluated preview." };
   }
   if (intent?.type === "add_candidate" && Array.isArray(operation?.candidate_day_readiness)) {
@@ -98,6 +100,9 @@ export function copilotTurnIsCurrent(turn, session) {
 export function copilotOperationForIntent(intent, selectedStopId = null, selectedDay = null) {
   if (intent?.type === "replan_trip") return { type: "replan_trip", target: "trip", parameters: intent.parameters };
   const target = intent?.target_stop_id || selectedStopId;
+  if (intent?.type === "remove_stop") {
+    return intent.target_stop_id ? {type: intent.type, target: intent.target_stop_id, parameters: {}} : null;
+  }
   if (TYPED_EDIT_INTENT_TYPES.has(intent?.type)) {
     const parameters = typedEditParameters(intent);
     return target && parameters ? { type: intent.type, target, parameters } : null;
@@ -135,9 +140,15 @@ function typedEditParameters(intent) {
   if (intent.type === "set_stop_duration") {
     const duration = parameters?.duration;
     if (!fields(parameters, ["duration"]) || !fields(duration, ["mode", "preferred_minutes", "minimum_minutes", "maximum_minutes"])
-        || duration.mode !== "exact" || !Number.isInteger(duration.preferred_minutes)
-        || duration.preferred_minutes < 15 || duration.preferred_minutes > 480
-        || duration.minimum_minutes !== duration.preferred_minutes || duration.maximum_minutes !== duration.preferred_minutes) return null;
+    ) return null;
+    const {mode, preferred_minutes: preferred, minimum_minutes: minimum, maximum_minutes: maximum} = duration;
+    const minutes = value => Number.isInteger(value) && value >= 15 && value <= 480;
+    const valid = mode === "exact" ? minutes(preferred) && minimum === preferred && maximum === preferred
+      : mode === "preferred" ? minutes(preferred) && minimum === null && maximum === null
+        : mode === "minimum" ? preferred === null && minutes(minimum) && maximum === null
+          : mode === "maximum" ? preferred === null && minimum === null && minutes(maximum)
+            : mode === "range" && preferred === null && minutes(minimum) && minutes(maximum) && minimum <= maximum;
+    if (!valid) return null;
   } else if (intent.type === "set_stop_order") {
     if (!fields(parameters, ["day", "sequence_index"]) || !Number.isInteger(parameters.day)
         || parameters.day < 1 || parameters.day > 21 || !Number.isInteger(parameters.sequence_index)
@@ -147,7 +158,7 @@ function typedEditParameters(intent) {
     if (!fields(parameters, ["earliest_arrival", "latest_departure"]) || !time(parameters.earliest_arrival)
         || !time(parameters.latest_departure) || parameters.earliest_arrival === null && parameters.latest_departure === null
         || parameters.earliest_arrival !== null && parameters.latest_departure !== null && parameters.earliest_arrival > parameters.latest_departure) return null;
-  } else if (!fields(parameters, ["role"]) || !["attraction", "activity", "meal", "rest_stop", "scenic_stop"].includes(parameters.role)) return null;
+  } else if (!fields(parameters, ["role"]) || !["attraction", "activity", "meal", "rest_stop", "scenic_stop", "origin", "destination"].includes(parameters.role)) return null;
   return JSON.parse(JSON.stringify(parameters));
 }
 
@@ -216,6 +227,24 @@ export function copilotCombinedEligibility(intents, workspace, session) {
     : blocked("Review the existing draft first. A combined suggestion must not silently include unrelated or partial changes.");
 }
 
+// "Undo that" acts on what the page shows now (the staged draft, then the last
+// accepted change), so the page handles it and never sends it to the model.
+// Only a message that is nothing but an undo request matches.
+const UNDO_REQUEST = new RegExp(
+  String.raw`^\s*(?:please\s+)?(?:undo|revert|reverse|take\s+back|roll\s*back|cancel)`
+  + String.raw`(?:\s+(?:that|it|this|(?:the|my)\s+(?:last|latest|previous)(?:\s+(?:change|edit|one|step))?`
+  + String.raw`|(?:the|my)\s+(?:change|edit|move)|(?:last|latest)\s+(?:change|edit|step)))?`
+  + String.raw`(?:\s+please)?\s*[.!]*\s*$`
+  + String.raw`|^\s*(?:请)?(?:撤销|撤回|撤消|复原|還原|还原|取消)(?:一下)?(?:刚才|剛才|上一步|那个|那個|最后一个|最後一個)`
+  + String.raw`(?:的)?(?:修改|改动|改動|更改|操作)?\s*[。！!]*\s*$`
+  + String.raw`|^\s*(?:请)?(?:撤销|撤回|撤消)(?:一下)?\s*[。！!]*\s*$`,
+  "i",
+);
+
+export function isUndoRequest(message) {
+  return UNDO_REQUEST.test(String(message || ""));
+}
+
 const LIFECYCLE_COPY = {
   sending: "Sending",
   interpreting: "Interpreting",
@@ -224,6 +253,7 @@ const LIFECYCLE_COPY = {
   blocked: "Message blocked",
   preview_running: "Preview running",
   preview_rendering: "Rendering preview",
+  preview_map_unavailable: "Map unavailable",
   preview_rendered: "Preview ready",
   preview_ineligible: "Preview not eligible",
   clarification_required: "Clarification required",
@@ -242,6 +272,7 @@ export function createCopilotController({
   selectContext,
   addDraft,
   clearCopilotDraft = null,
+  undoLastChange = null,
   settleSelection = null,
   previewDraft,
   getPreviewState,
@@ -254,10 +285,13 @@ export function createCopilotController({
 }) {
   let requestActive = false;
   let dockOpener = null;
+  const dockBackgroundInert = new Map();
   let settingsOpener = null;
   let lastInterpretation = null;
   let lastConversation = null;
   let ephemeralTurn = null;
+  const localNotes = [];
+  let renderedTurnCount = 0;
   let activeRequest = null;
   let requestEpoch = 0;
   let restoreEpoch = 0;
@@ -267,6 +301,8 @@ export function createCopilotController({
   let pendingConversationReset = null;
   let previewActionActive = false;
   let pendingAutoPreview = null;
+  let lastMutationBlocked = Boolean(getState().mutationRecovery?.blocked);
+  let lastRenderedRevision = getState().session?.revision;
   let stagedLifecycle = null;
 
   const $ = (selector, root = document) => root.querySelector(selector);
@@ -324,6 +360,7 @@ export function createCopilotController({
     activeRequest?.controller.abort(); // Stop this browser's wait, not provider processing.
     activeRequest = null;
     pendingConversationReset = null;
+    previewActionActive = false;
     ephemeralTurn = null;
     lastConversation = null;
     lastInterpretation = null;
@@ -386,7 +423,6 @@ export function createCopilotController({
       submit.disabled = previewActionActive || !available() || Boolean(pendingConversationReset) || (!active && Boolean((getState().undoPending || getState().mutationRecovery?.blocked || getState().workspaceConflict || getState().workspaceSyncPending)));
       submit.dataset.mode = active ? "stop" : "send";
       submit.setAttribute("aria-label", active ? "Stop waiting for Copilot" : "Send message");
-      submit.textContent = active ? "■" : "→";
     }
     const input = $("#copilot-input");
     if (input) input.setAttribute("aria-busy", String(active || previewActionActive || Boolean(pendingConversationReset) || Boolean((getState().undoPending || getState().mutationRecovery?.blocked || getState().workspaceConflict || getState().workspaceSyncPending))));
@@ -457,8 +493,8 @@ export function createCopilotController({
       actions.className = "copilot-recovery-actions";
       actions.setAttribute("aria-label", "Conversation capacity actions");
       actions.append(
-        button("Conversation settings", () => openSettings($("#transcript-settings-button"))),
-        button("Edit message", () => editMessage(turn.user_message)),
+        button("settings", "Conversation settings", () => openSettings($("#transcript-settings-button"))),
+        button("edit", "Edit message", () => editMessage(turn.user_message)),
       );
       copy.append(actions);
     }
@@ -490,7 +526,18 @@ export function createCopilotController({
         break;
       }
     }
+    // Page-handled turns (chat "undo") stay after the turns that preceded them.
+    const conversationId = conversation?.conversation_id ?? null;
+    const notes = localNotes.filter(note => note.conversationId === conversationId);
+    // The last call also takes notes made before turns that are no longer listed.
+    const appendNotes = (afterTurns) => notes.filter(note => (afterTurns === turns.length
+      ? note.afterTurns >= afterTurns : note.afterTurns === afterTurns)).forEach((note) => {
+      appendMessage("user", note.user_message, "You", null);
+      appendMessage("assistant", note.assistant_message, "This page", null, { pending: note.pending });
+    });
+    appendNotes(0);
     turns.forEach((turn, index) => {
+      if (index > 0) appendNotes(index);
       appendMessage("user", turn.user_message, "You", turn);
       appendMessage(
         "assistant",
@@ -501,6 +548,7 @@ export function createCopilotController({
       );
       if (turn.interpretation) lastInterpretation = turn.interpretation;
     });
+    if (turns.length) appendNotes(turns.length);
     if (ephemeralTurn) {
       appendMessage("user", ephemeralTurn.user_message, "You", ephemeralTurn, { pending: true });
       appendMessage(
@@ -511,13 +559,19 @@ export function createCopilotController({
         { interactive: true, pending: true },
       );
     }
-    if (!turns.length && !ephemeralTurn) renderEmptyConversation();
-    container.scrollTop = wasNearBottom ? container.scrollHeight : previousScrollTop;
+    if (!turns.length && !ephemeralTurn && !notes.length) renderEmptyConversation();
+    // A new turn, or a dock that was hidden, always shows the newest message.
+    const turnCount = turns.length + (ephemeralTurn ? 1 : 0) + notes.length;
+    const grew = turnCount > renderedTurnCount;
+    renderedTurnCount = turnCount;
+    container.scrollTop = wasNearBottom || grew || !container.clientHeight ? container.scrollHeight : previousScrollTop;
+    lastRenderedRevision = getState().session?.revision;
   }
 
-  function button(label, action, disabled = false) {
+  function button(icon, label, action, disabled = false) {
     const control = document.createElement("button");
     control.type = "button";
+    control.setAttribute("data-icon", icon);
     control.textContent = label;
     control.disabled = disabled || Boolean(getState().mutationRecovery?.blocked);
     control.addEventListener("click", action);
@@ -532,10 +586,10 @@ export function createCopilotController({
     actions.className = "copilot-recovery-actions";
     actions.setAttribute("aria-label", "Message recovery actions");
     actions.append(
-      button("Retry", guarded(() => startMessage(turn.user_message, {
+      button("retry", "Retry", guarded(() => startMessage(turn.user_message, {
         clientMessageId: turn.client_message_id,
       }))),
-      button("Edit message", guarded(() => editMessage(turn.user_message))),
+      button("edit", "Edit message", guarded(() => editMessage(turn.user_message))),
     );
     return actions;
   }
@@ -559,6 +613,9 @@ export function createCopilotController({
   }
 
   function intentDescription(intent) {
+    if (intent.type === "remove_stop") {
+      return `Skip ${stopName(intent.target_stop_id)} and check the road between the remaining stops.`;
+    }
     if (intent.type === "replace_nearby") {
       return `Replace ${stopName(intent.target_stop_id)} with ${candidateName(intent.candidate_id)}.`;
     }
@@ -573,12 +630,21 @@ export function createCopilotController({
     if (intent.type === "lock_stop") return `Preserve ${stopName(intent.target_stop_id)} as a locked commitment.`;
     if (intent.type === "mark_flexible") return `Mark ${stopName(intent.target_stop_id)} as flexible.`;
     if (intent.type === "set_stop_duration") {
-      return `Set ${stopName(intent.target_stop_id)} to exactly ${intent.parameters.duration.preferred_minutes} minutes.`;
+      const duration = typedEditParameters(intent)?.duration;
+      const name = stopName(intent.target_stop_id);
+      if (!duration) return `Review the visit-duration request for ${name}.`;
+      if (duration.mode === "exact") return `Set ${name} to exactly ${duration.preferred_minutes} minutes.`;
+      if (duration.mode === "preferred") return `Prefer ${duration.preferred_minutes} minutes at ${name}; the evaluated plan may select a different duration.`;
+      if (duration.mode === "minimum") return `Spend at least ${duration.minimum_minutes} minutes at ${name}.`;
+      if (duration.mode === "maximum") return `Spend at most ${duration.maximum_minutes} minutes at ${name}.`;
+      return `Spend between ${duration.minimum_minutes} and ${duration.maximum_minutes} minutes at ${name}.`;
     }
     if (intent.type === "set_stop_order") {
       return `Place ${stopName(intent.target_stop_id)} at position ${intent.parameters.sequence_index + 1} on Day ${intent.parameters.day}.`;
     }
     if (intent.type === "set_stop_role") {
+      if (intent.parameters.role === "origin") return `Use ${stopName(intent.target_stop_id)} as the trip origin on the first day.`;
+      if (intent.parameters.role === "destination") return `Use ${stopName(intent.target_stop_id)} as the trip destination on the last day.`;
       return `Use ${stopName(intent.target_stop_id)} as a ${intent.parameters.role.replaceAll("_", " ")}.`;
     }
     if (intent.type === "set_stop_time_window") {
@@ -588,6 +654,7 @@ export function createCopilotController({
     }
     if (intent.type === "replan_trip") {
       const p = intent.parameters;
+      if (p?.start_date) return `Check the fixed seven-day route from ${p.start_date}. Preview compares arrival and visit times with official access hours.`;
       if (Number.isInteger(p?.total_days)) {
         const updates = p.profile_updates || [];
         const pace = updates.includes("pace") ? p.pace : "keep accepted pace (balanced for the first plan)";
@@ -730,7 +797,7 @@ export function createCopilotController({
     const highlights = interpretation.highlights || {};
     const hasHighlights = ["day_ids", "stop_ids", "segment_ids", "candidate_ids"]
       .some((field) => Array.isArray(highlights[field]) && highlights[field].length > 0);
-    if (hasHighlights) actions.append(button("Show on map", guarded(() => showOnMap(highlights)), previewActionActive || !current()));
+    if (hasHighlights) actions.append(button("map", "Show on map", guarded(() => showOnMap(highlights)), previewActionActive || !current()));
 
     const editIntents = (interpretation.intents || [])
       .map((intent, index) => ({
@@ -743,12 +810,13 @@ export function createCopilotController({
       const intents = interpretation.intents;
       const eligibility = copilotCombinedEligibility(intents, getState().workspace, getState().session);
       const canUse = current() || eligibility.alreadyStaged;
-      const preview = button("Preview combined repair", () => {
+      const preview = button("preview", "Preview combined repair", () => {
         if (!originIsCurrent(origin) || (!current() && !copilotCombinedEligibility(intents, getState().workspace, getState().session).alreadyStaged)) return toast(staleReason, true);
         return previewIntentFromCopilot(intents);
       }, previewActionActive || !canUse || !eligibility.allowed);
       preview.classList.add("copilot-primary-action");
-      const add = button(eligibility.alreadyStaged ? "All changes added to draft" : "Add all to draft",
+      const add = button(eligibility.alreadyStaged ? "done" : "add",
+        eligibility.alreadyStaged ? "All changes added to draft" : "Add all to draft",
         guarded(() => addIntentToDraft(intents)), previewActionActive || !current() || !eligibility.allowed || eligibility.alreadyStaged);
       actions.append(preview, add);
       const note = document.createElement("p");
@@ -773,7 +841,7 @@ export function createCopilotController({
       // draft; it does not replay a stale suggestion or authorize another Add.
       if (actionability.allowed && (current() || (previewEligibility.allowed && previewEligibility.alreadyStaged))) {
         const preview = button(
-          "Preview this repair",
+          "preview", "Preview this repair",
           (event) => {
             if (!originIsCurrent(origin)) return toast(staleReason, true);
             const latest = copilotOneClickEligibility(intent, getState().workspace, getState().session);
@@ -787,7 +855,7 @@ export function createCopilotController({
         row.append(preview);
         const alreadyAdded = intentAlreadyDrafted(intent);
         const add = button(
-          alreadyAdded ? "Added to draft" : "Add to draft",
+          alreadyAdded ? "done" : "add", alreadyAdded ? "Added to draft" : "Add to draft",
           guarded(() => addIntentToDraft(intent)),
           previewActionActive || alreadyAdded || !current(),
         );
@@ -805,7 +873,7 @@ export function createCopilotController({
           row.append(note);
         }
       } else {
-        const unavailable = button("Cannot add to draft", () => {}, true);
+        const unavailable = button("blocked", "Cannot add to draft", () => {}, true);
         unavailable.setAttribute("aria-label", `Cannot add to draft: ${actionContext}`);
         row.append(unavailable);
         const note = document.createElement("p");
@@ -816,10 +884,12 @@ export function createCopilotController({
       actions.append(row);
     });
 
-    actions.append(
-      button("Compare", () => navigate("/app/compare"), previewActionActive),
-      button("Review evidence", () => navigate("/app/evidence"), previewActionActive),
-    );
+    const evidence = button("evidence", "Review evidence", openEvidence);
+    evidence.dataset.copilotAction = "evidence";
+    // Evidence is read-only, so it stays usable while a draft save or evaluation is
+    // pending; like every other control it still follows the mutation-recovery block
+    // that button() applies (app.js and update() disable it there too).
+    actions.append(button("compare", "Compare", () => navigate("/app/compare"), previewActionActive), evidence);
     const unrelatedTrip = editIntents.some(({intent}) => intent.type === "replan_trip" && !intentAlreadyDrafted(intent));
     const previewCard = unrelatedTrip ? null : buildPreviewResult();
     if (previewCard) actions.append(previewCard);
@@ -881,7 +951,7 @@ export function createCopilotController({
       description.textContent = "The accepted itinerary remains active while the repair is generated and checked.";
     } else if (preview.status === "PREVIEW_DATA_READY") {
       title.textContent = "Evaluation complete";
-      description.textContent = "The eligible child itinerary is ready. Waiting for the map to acknowledge the same plan.";
+      description.textContent = "You can review the evaluated itinerary and scores while the map loads.";
     } else if (preview.status === "PREVIEW_RENDERED" && preview.planId === preview.mapPlanId) {
       title.textContent = "Preview ready";
       description.textContent = "The itinerary and map are displaying the same independently evaluated child plan. Nothing has been applied.";
@@ -891,12 +961,30 @@ export function createCopilotController({
     } else if (["PREVIEW_BLOCKED", "PREVIEW_NOT_EVALUATED"].includes(preview.status)) {
       title.textContent = preview.status === "PREVIEW_BLOCKED" ? "Preview blocked — not evaluated" : "No evaluated preview";
       description.textContent = preview.message || "No child was evaluated. The accepted itinerary remains active.";
+    } else if (preview.planId && ["MAP_IDENTITY_FAILED", "MAP_RENDER_FAILED"].includes(preview.status)) {
+      title.textContent = "Evaluation complete · Map unavailable";
+      description.textContent = preview.message;
+      card.append(title, description, button("map", "Review itinerary", () => {
+        navigate("/app/itinerary");
+        close();
+      }));
+      return card;
     } else {
       title.textContent = "Preview could not be verified";
       description.textContent = preview.message || "The accepted itinerary remains authoritative. Review the visible error before retrying.";
       card.classList.add("is-error");
     }
     card.append(title, description);
+    if (preview.status === "PREVIEW_INELIGIBLE" && preview.fixLabel) {
+      // app.js owns the click: it stages the replacement and re-runs the preview.
+      const fix = document.createElement("button");
+      fix.type = "button";
+      fix.className = "primary";
+      fix.dataset.unsafeStopFix = "";
+      fix.textContent = preview.fixLabel;
+      fix.disabled = requestActive || previewActionActive;
+      card.append(fix);
+    }
     return card;
   }
 
@@ -934,13 +1022,15 @@ export function createCopilotController({
     } else if (preview.status === "PREVIEW_RUNNING") {
       setLifecycle("preview_running", "Generating and independently evaluating the child itinerary");
     } else if (preview.status === "PREVIEW_DATA_READY") {
-      setLifecycle("preview_rendering", "Waiting for matching itinerary and map acknowledgement");
+      setLifecycle("preview_rendering", "The evaluated itinerary is available while the map loads");
     } else if (preview.status === "PREVIEW_RENDERED" && preview.planId === preview.mapPlanId) {
       setLifecycle("preview_rendered", "The itinerary and map show the same evaluated child");
     } else if (preview.status === "PREVIEW_INELIGIBLE") {
       setLifecycle("preview_ineligible", preview.message || "The accepted itinerary remains active");
     } else if (["PREVIEW_BLOCKED", "PREVIEW_NOT_EVALUATED"].includes(preview.status)) {
       setLifecycle("failed", preview.message || "No child was evaluated; the accepted itinerary remains active");
+    } else if (preview.planId && ["MAP_IDENTITY_FAILED", "MAP_RENDER_FAILED"].includes(preview.status)) {
+      setLifecycle("preview_map_unavailable", preview.message);
     } else if (["PREVIEW_FAILED", "MAP_IDENTITY_FAILED", "MAP_RENDER_FAILED"].includes(preview.status)) {
       setLifecycle("failed", preview.message || "The preview could not be verified; the accepted itinerary remains authoritative");
     }
@@ -986,10 +1076,12 @@ export function createCopilotController({
         else setLifecycle("failed", "The suggestion was not staged");
       }
     } finally {
-      previewActionActive = false;
-      setSubmitting(requestActive);
-      renderConversation(lastConversation);
-      syncPreviewLifecycle();
+      if (origin.epoch === conversationEpoch) {
+        previewActionActive = false;
+        setSubmitting(requestActive);
+        renderConversation(lastConversation);
+        syncPreviewLifecycle();
+      }
     }
   }
 
@@ -997,6 +1089,7 @@ export function createCopilotController({
     if (previewActionActive || requestActive) return;
     if ((getState().undoPending || getState().mutationRecovery?.blocked || getState().workspaceConflict || getState().workspaceSyncPending)) return;
     const origin = conversationOrigin();
+    const navigationRevision = getState().navigationRevision;
     const eligibility = () => Array.isArray(intent)
       ? copilotCombinedEligibility(intent, getState().workspace, getState().session)
       : copilotOneClickEligibility(intent, getState().workspace, getState().session);
@@ -1005,7 +1098,7 @@ export function createCopilotController({
     previewActionActive = true;
     setSubmitting(requestActive);
     $$(".copilot-proposal-actions button").forEach((buttonControl) => {
-      buttonControl.disabled = true;
+      if (buttonControl.dataset.copilotAction !== "evidence") buttonControl.disabled = true;
     });
     setLifecycle("preview_running", initial.alreadyStaged
       ? "Running the exact staged suggestion"
@@ -1034,16 +1127,46 @@ export function createCopilotController({
       ) });
       if (!originIsCurrent(origin)) return;
       if (!previewed) {
-        setLifecycle("failed", "The draft remains staged, but preview did not complete");
+        setLifecycle("failed", getPreviewState()?.message || "The draft remains staged, but preview did not complete");
         return;
       }
-      await restore({ announce: false });
+      const completed = getState();
+      const handoff = {
+        epoch: completed.previewRuntime?.epoch,
+        revision: completed.session.revision,
+        childPlanId: completed.session.proposal?.child_plan_id,
+        contentHash: completed.session.proposal?.child_plan_content_hash,
+        draft: canonicalParameters({ draft: completed.session.draft }),
+      };
+      const restored = await restore({ announce: false });
       if (!originIsCurrent(origin)) return;
       syncPreviewLifecycle();
+      if (restored && !$("#copilot-dock").hidden && getState().navigationRevision === navigationRevision
+          && window.matchMedia?.("(max-width: 820px)")?.matches) {
+        const state = getState();
+        const proposal = state.session.proposal;
+        const preview = getPreviewState?.();
+        if (proposal?.schema_version === "draft-preview-v1" && proposal.state === "eligible"
+            && handoff.childPlanId && handoff.contentHash
+            && Number.isSafeInteger(handoff.epoch) && state.previewRuntime?.epoch === handoff.epoch
+            && state.session.revision === handoff.revision
+            && canonicalParameters({ draft: state.session.draft }) === handoff.draft
+            && proposal.child_plan_id === handoff.childPlanId
+            && proposal.child_plan_content_hash === handoff.contentHash
+            && preview?.planId === handoff.childPlanId && preview.contentHash === handoff.contentHash
+            && (preview.status === "PREVIEW_DATA_READY"
+              || preview.status === "PREVIEW_RENDERED" && preview.mapPlanId === handoff.childPlanId)
+            && !(state.undoPending || state.mutationRecovery?.blocked || state.workspaceConflict || state.workspaceSyncPending)) {
+          navigate("/app/map");
+          close();
+        }
+      }
     } finally {
-      previewActionActive = false;
-      setSubmitting(requestActive);
-      renderConversation(lastConversation);
+      if (origin.epoch === conversationEpoch) {
+        previewActionActive = false;
+        setSubmitting(requestActive);
+        renderConversation(lastConversation);
+      }
     }
   }
 
@@ -1179,6 +1302,35 @@ export function createCopilotController({
     renderConversation(lastConversation);
   }
 
+  // Chat "undo that" runs on this page and is kept only in this tab.
+  async function runLocalUndo(message) {
+    const input = $("#copilot-input");
+    input.value = "";
+    resizeInput();
+    const note = {
+      conversationId: lastConversation?.conversation_id ?? null,
+      afterTurns: (lastConversation?.turns || []).length,
+      user_message: message,
+      assistant_message: "Undoing your last change…",
+      pending: true,
+    };
+    localNotes.push(note);
+    previewActionActive = true;
+    update();
+    renderConversation(lastConversation);
+    try {
+      note.assistant_message = await undoLastChange();
+    } catch (error) {
+      note.assistant_message = `Nothing was undone (${error?.message || "error"}). Your accepted trip stays as it is.`;
+    } finally {
+      note.pending = false;
+      previewActionActive = false;
+      setLifecycle("answered", note.assistant_message);
+      renderConversation(lastConversation);
+      update();
+    }
+  }
+
   async function startMessage(rawMessage, { clientMessageId = null } = {}) {
     const origin = conversationOrigin();
     if (previewActionActive || (getState().undoPending || getState().mutationRecovery?.blocked || getState().workspaceConflict || getState().workspaceSyncPending)) return toast("Wait for the draft action to finish. Your message has not been sent.", true);
@@ -1186,6 +1338,7 @@ export function createCopilotController({
     if (requestActive || !available()) return;
     const message = rawMessage.trim();
     if (!message) return;
+    if (!clientMessageId && undoLastChange && isUndoRequest(message)) return runLocalUndo(message);
     // A map/day click may still be saving; its revision must land first, or the
     // message is sent at a stale revision and rejected.
     if (settleSelection) {
@@ -1320,34 +1473,68 @@ export function createCopilotController({
     const dock = $("#copilot-dock");
     dock.hidden = false;
     updateDockSemantics();
-    $("#copilot-input").focus();
+    const conversation = $("#conversation");
+    conversation.scrollTop = conversation.scrollHeight;
+    if (window.matchMedia("(max-width: 820px)").matches) $("#close-copilot").focus({ preventScroll: true });
+    else $("#copilot-input").focus();
   }
 
   function close() {
     const dock = $("#copilot-dock");
     dock.hidden = true;
-    dock.setAttribute("role", "complementary");
-    dock.removeAttribute("aria-modal");
-    dockOpener?.focus();
+    updateDockSemantics();
+    dockOpener?.focus({ preventScroll: true });
+  }
+
+  function openEvidence() {
+    if (window.matchMedia?.("(max-width: 820px)")?.matches) close();
+    navigate("/app/evidence");
+  }
+
+  function updateDockViewport() {
+    const dock = $("#copilot-dock");
+    const viewport = window.visualViewport;
+    if (!viewport || dock.hidden || !window.matchMedia("(max-width: 820px)").matches) return;
+    const bottom = Math.max(0, window.innerHeight - viewport.height - viewport.offsetTop);
+    dock.style.setProperty("--copilot-viewport-top", `${Math.max(0, viewport.offsetTop)}px`);
+    dock.style.setProperty("--copilot-viewport-bottom", `${bottom}px`);
+    dock.classList.toggle("has-keyboard", window.innerHeight - viewport.height > 120);
   }
 
   function updateDockSemantics() {
     const dock = $("#copilot-dock");
-    const mobile = window.matchMedia("(max-width: 820px)").matches;
+    const mobile = !dock.hidden && window.matchMedia("(max-width: 820px)").matches;
     dock.setAttribute("role", mobile ? "dialog" : "complementary");
     if (mobile) dock.setAttribute("aria-modal", "true");
     else dock.removeAttribute("aria-modal");
+    if (mobile) {
+      for (const sibling of dock.parentElement.children) {
+        if (sibling === dock) continue;
+        if (!dockBackgroundInert.has(sibling)) dockBackgroundInert.set(sibling, sibling.inert);
+        sibling.inert = true;
+      }
+      if (!dock.contains(document.activeElement) && !document.querySelector("dialog[open]")) {
+        $("#close-copilot").focus({ preventScroll: true });
+      }
+    } else {
+      for (const [sibling, inert] of dockBackgroundInert) sibling.inert = inert;
+      dockBackgroundInert.clear();
+    }
+    updateDockViewport();
   }
 
   function handleDockKeydown(event) {
     const dock = $("#copilot-dock");
-    if (dock.hidden) return;
+    if (dock.hidden || document.querySelector("dialog[open]")) return;
+    const mobile = window.matchMedia("(max-width: 820px)").matches;
+    if (!mobile && !dock.contains(event.target)) return;
     if (event.key === "Escape") {
       event.preventDefault();
+      event.stopPropagation();
       close();
       return;
     }
-    if (event.key !== "Tab" || !window.matchMedia("(max-width: 820px)").matches) return;
+    if (event.key !== "Tab" || !mobile) return;
     const focusable = $$(
       "button:not([disabled]), textarea:not([disabled]), [href], [tabindex]:not([tabindex='-1'])",
       dock,
@@ -1355,10 +1542,11 @@ export function createCopilotController({
     if (!focusable.length) return;
     const first = focusable[0];
     const last = focusable.at(-1);
-    if (event.shiftKey && document.activeElement === first) {
+    const outsideDock = !dock.contains(document.activeElement);
+    if (event.shiftKey && (outsideDock || document.activeElement === first)) {
       event.preventDefault();
       last.focus();
-    } else if (!event.shiftKey && document.activeElement === last) {
+    } else if (!event.shiftKey && (outsideDock || document.activeElement === last)) {
       event.preventDefault();
       first.focus();
     }
@@ -1415,10 +1603,11 @@ export function createCopilotController({
   function bind() {
     $("#open-copilot").addEventListener("click", (event) => open(event.currentTarget));
     $("#close-copilot").addEventListener("click", close);
-    $("#copilot-dock").addEventListener("keydown", handleDockKeydown);
-    window.addEventListener("resize", () => {
-      if (!$("#copilot-dock").hidden) updateDockSemantics();
-    });
+    $("#copilot-open-evidence").addEventListener("click", openEvidence);
+    window.addEventListener("keydown", handleDockKeydown, true);
+    window.addEventListener("resize", updateDockSemantics);
+    window.visualViewport?.addEventListener("resize", updateDockViewport);
+    window.visualViewport?.addEventListener("scroll", updateDockViewport);
     $("#copilot-form").addEventListener("submit", submit);
     $("#copilot-input").addEventListener("input", resizeInput);
     $("#copilot-input").addEventListener("keydown", (event) => {
@@ -1454,8 +1643,13 @@ export function createCopilotController({
     $$(".quick-prompts button").forEach((control) => {
       control.disabled = requestActive || previewActionActive || !available() || Boolean(pendingConversationReset) || Boolean((getState().undoPending || getState().mutationRecovery?.blocked || getState().workspaceConflict || getState().workspaceSyncPending));
     });
-    if (getState().mutationRecovery?.blocked) {
+    const mutationBlocked = Boolean(getState().mutationRecovery?.blocked);
+    const mutationRecovered = lastMutationBlocked && !mutationBlocked;
+    lastMutationBlocked = mutationBlocked;
+    if (mutationBlocked) {
       $$(".copilot-proposal-actions button").forEach(control => { control.disabled = true; });
+    } else if (mutationRecovered || getState().session?.revision !== lastRenderedRevision) {
+      renderConversation(lastConversation);
     }
     if (getState().mutationRecovery?.blocked || getPreviewState()?.status === "PARENT_RENDERED") syncPreviewLifecycle();
   }

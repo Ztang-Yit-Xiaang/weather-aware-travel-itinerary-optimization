@@ -17,12 +17,24 @@ from ..plans.diff import PlanDiffBuilder
 from ..research_artifacts import PlanArtifactV2, PlannerRun, stable_content_hash
 from ..routing import RouteLegRequest, RouteMatrix, RouteMatrixCell, RouteMatrixRequest
 from .island_excursion import CHANNEL_ISLANDS, CHANNEL_URLS, EXCURSION, NOTICE, PORT
-from .official_travel import OFFICIAL_URLS, REDWOOD_URLS, read_official_sources
+from .official_travel import OFFICIAL_URLS, REDWOOD_URLS, VISITOR_ACCESS_URLS, read_official_sources
+from .official_visit_hours import (
+    GOLDEN_GATE_PARKING,
+    GOLDEN_GATE_PARKING_URL,
+    GRANT_GROVE_PARKING,
+    GRANT_GROVE_VISIT,
+    VISIT_SOURCES,
+    california_visit_access,
+)
 from .persistence import LocalStateLayout
-from .routing_runtime import RuntimeRoutingService
+from .routing_runtime import RuntimeRoutingError, RuntimeRoutingService
 from .trip_planning import (
+    BIXBY,
     CITY_ANCHORS,
+    POINT_LOBOS,
+    DatedBigSurParameters,
     IndividualizedTripParameters,
+    TripPlanParameters,
     resolve_trip_profile,
     trip_day_count,
     validate_trip_parameters,
@@ -41,6 +53,32 @@ INLAND = {
     "comfort_inn_sequoia_kings_canyon",
 }
 MAX_EVIDENCE_AGE_SECONDS = 1800
+STEARNS_PARKING_URL = "https://santabarbaraca.gov/getting-around/parking/maps-parking-lots"
+GRIFFITH_ACCESS_URL = "https://griffithobservatory.lacity.gov/visit/getting-here/"
+LAX_PARKING_URL = "https://www.lawa.org/transforminglax/projects/lax-economy-parking"
+STEARNS_ACCESS = "Drive to the Garden Street public parking lot, then walk to Stearns Wharf."
+GRIFFITH_ACCESS = "Drive to the public parking area near the Greek Theatre, then take DASH or walk uphill to the Observatory. Check event parking restrictions."
+LAX_ACCESS = "The driving route ends at the LAX Economy Parking entrance on W 94th Street. Take the airport shuttle to the terminal."
+DATED_ACCESS_POINTS = {"golden_gate_bridge": GOLDEN_GATE_PARKING, "kings_canyon_national_park": GRANT_GROVE_PARKING}
+GRANT_GROVE_DISPLAY = (36.7399374, -118.9633894)
+GRANT_GROVE_NAME = "Kings Canyon National Park (Grant Grove)"
+
+
+def _fixed_replacement(parameters, parent):
+    """Keep the parent's daily visit order for a single explicit Big Sur substitution."""
+    sequence = set(parent["sequence"])
+    if (
+        type(parameters) in {TripPlanParameters, DatedBigSurParameters}
+        and parameters.avoid_regions == ["big_sur"]
+        and not parameters.coastal
+        and parameters.start_city is None
+        and parameters.excluded_place_ids == [BIXBY]
+        and BIXBY in sequence
+        and POINT_LOBOS not in sequence
+        and set(parameters.required_place_ids) == (sequence - {BIXBY}) | {POINT_LOBOS}
+    ):
+        return [[POINT_LOBOS if stop == BIXBY else stop for stop in day["stop_ids"]] for day in parent["ordered_days"]]
+    return None
 
 
 def _hash(value):
@@ -102,6 +140,37 @@ def _catalog(compiler, parameters):
     stops.update(
         {str(p.get("poi_id") or p.get("stop_id")): deepcopy(p) for p in compiler.parent_plan["selected_stops"]}
     )
+    access_sources = {}
+    if isinstance(parameters, DatedBigSurParameters) and DATED_ACCESS_POINTS.keys() <= stops.keys():
+        # OSM ways 91814413 (visitor lot aisle) and 112654674 (village parking).
+        points.update(DATED_ACCESS_POINTS)
+        access_sources.update(golden_gate_bridge=GOLDEN_GATE_PARKING_URL, kings_canyon_national_park=GRANT_GROVE_VISIT)
+        stops["golden_gate_bridge"].update(
+            access_note="Drive to the southeast visitor parking lot by the Welcome Center, then walk to the east sidewalk.",
+            official_url=GOLDEN_GATE_PARKING_URL,
+        )
+        names["kings_canyon_national_park"] = GRANT_GROVE_NAME
+        stops["kings_canyon_national_park"].update(
+            attraction_name=GRANT_GROVE_NAME,
+            latitude=GRANT_GROVE_DISPLAY[0],
+            longitude=GRANT_GROVE_DISPLAY[1],
+            access_note="Use Grant Grove Village parking for the Kings Canyon Visitor Center on Highway 180.",
+            official_url=GRANT_GROVE_VISIT,
+        )
+    if "stearns_wharf" in stops:
+        # City of Santa Barbara GIS layer 353, public lot OBJECTID 57.
+        points["stearns_wharf"] = (34.41433, -119.68766)
+        stops["stearns_wharf"].update(access_note=STEARNS_ACCESS, official_url=STEARNS_PARKING_URL)
+        access_sources["stearns_wharf"] = STEARNS_PARKING_URL
+    if _fixed_replacement(parameters, compiler.parent_plan) is not None:
+        if "griffith_observatory" in stops:
+            # Public parking polygon OpenStreetMap way 721668058.
+            points["griffith_observatory"] = (34.120747, -118.296812)
+            stops["griffith_observatory"].update(access_note=GRIFFITH_ACCESS, official_url=GRIFFITH_ACCESS_URL)
+            access_sources["griffith_observatory"] = GRIFFITH_ACCESS_URL
+        # Use the public 94th Street approach instead of the restricted terminal loop.
+        points["los_angeles_international_airport"] = (33.951264, -118.390012)
+        access_sources["los_angeles_international_airport"] = LAX_PARKING_URL
     for item in compiler._build_candidates(compiler._bundles_by_plan).values():
         stops.setdefault(
             item.candidate_id,
@@ -304,12 +373,42 @@ def _catalog(compiler, parameters):
         | set(compiler.parent_plan["lodging_assignments"].values())
     )
     routing_points = entities | comparison
-    return stops, hotels, {p: points[p] for p in sorted(routing_points)}, required, excluded, start, end, names
+    return (
+        stops,
+        hotels,
+        {p: points[p] for p in sorted(routing_points)},
+        required,
+        excluded,
+        start,
+        end,
+        names,
+        access_sources,
+    )
+
+
+def _routing_preview_failure(error: RuntimeRoutingError) -> WorkspaceError:
+    # These provider errors leave the workspace transaction safe to commit.
+    # Keep the provider's sanitized budget, availability and timeout codes.
+    statuses = {
+        "routing_daily_budget_exceeded": 429,
+        "routing_minute_budget_exceeded": 429,
+        "routing_rate_limited": 429,
+        "routing_timeout": 503,
+        "routing_unavailable": 503,
+        "routing_forbidden_or_quota_exceeded": 503,
+        "routing_cache_busy": 503,
+    }
+    if error.code in statuses:
+        return WorkspaceError(error.code, statuses[error.code])
+    return WorkspaceError("trip_planning_road_connection_unavailable", 409)
 
 
 def _road_leg(routing, origin, destination, points, avoid_big_sur):
     def route(u, v, locations):
-        return routing.route(RouteLegRequest(u, v, locations[u], locations[v]))
+        try:
+            return routing.route(RouteLegRequest(u, v, locations[u], locations[v]))
+        except RuntimeRoutingError as error:
+            raise _routing_preview_failure(error) from None
 
     leg = route(origin, destination, points)
     if not avoid_big_sur or not _crosses_big_sur(leg.geometry):
@@ -391,7 +490,8 @@ def validate_planning_bundle(parent, bundle, *, check_age=True):
         ):
             raise WorkspaceError("trip_planning_request_requirements_mismatch", 409)
     sources = bundle["official_sources"]
-    expected_sources = {"big_sur_park", "highway_1", "hearst_castle"}
+    dated = isinstance(parameters, DatedBigSurParameters)
+    expected_sources = {"highway_1", *VISITOR_ACCESS_URLS} if dated else {"big_sur_park", "highway_1", "hearst_castle"}
     if CHANNEL_ISLANDS in bundle["plan"]["sequence"]:
         expected_sources |= set(CHANNEL_URLS)
     if "redwood_national_park" in bundle["plan"]["sequence"]:
@@ -404,6 +504,8 @@ def validate_planning_bundle(parent, bundle, *, check_age=True):
         or any(OFFICIAL_URLS[row["source_id"]] != row["url"] or row["status"] != "retrieved" for row in sources)
     ):
         raise WorkspaceError("trip_planning_official_evidence_mismatch", 409)
+    if dated and next(row["park_access"] for row in sources if row["source_id"] == "grant_grove_roads") != "open":
+        raise WorkspaceError("trip_planning_official_access_unresolved", 409)
     user_avoid = bundle["user_avoid_regions"]
     if (
         not set(parameters.avoid_regions) <= set(user_avoid)
@@ -421,6 +523,34 @@ def validate_planning_bundle(parent, bundle, *, check_age=True):
         if age < 0 or check_age and age > MAX_EVIDENCE_AGE_SECONDS:
             raise WorkspaceError("trip_planning_evidence_expired", 409)
     plan = _plan_artifact(bundle["plan"])
+    fixed_stops = _fixed_replacement(parameters, parent)
+    if (
+        isinstance(requested, DatedBigSurParameters) != dated
+        or dated
+        and (
+            requested.start_date != parameters.start_date
+            or fixed_stops is None
+            or set(plan.sequence) != set(VISIT_SOURCES)
+            or bundle.get("official_visit_access")
+            != california_visit_access(parameters.start_date, plan.day_assignments, place_points=DATED_ACCESS_POINTS)
+        )
+    ):
+        raise WorkspaceError("trip_planning_visit_hours_mismatch", 409)
+    if dated:
+        place_points = {
+            p["entity_id"]: (p["latitude"], p["longitude"])
+            for p in bundle["place_sources"]
+            if p["entity_id"] in DATED_ACCESS_POINTS
+        }
+        if place_points != DATED_ACCESS_POINTS:
+            raise WorkspaceError("trip_planning_visit_access_point_mismatch", 409)
+    if fixed_stops is not None and (
+        [day["stop_ids"] for day in bundle["days"]] != fixed_stops
+        or list(plan.sequence) != [stop for day in fixed_stops for stop in day]
+        or plan.lodging_assignments != parent["lodging_assignments"]
+        or any(day["end_anchor_id"] != parent["lodging_assignments"][str(day["day"])] for day in bundle["days"][:-1])
+    ):
+        raise WorkspaceError("trip_planning_request_requirements_mismatch", 409)
     if (
         plan.parent_plan_id != parent["plan_id"]
         or not set(parameters.required_place_ids) <= set(bundle["required_stop_ids"])
@@ -467,6 +597,7 @@ def validate_planning_bundle(parent, bundle, *, check_age=True):
         excluded_stop_ids=tuple(bundle["excluded_stop_ids"]),
         require_lodging_assignments=True,
         include_schedule_metrics=True,
+        official_visit_access=bundle["official_visit_access"] if dated else {},
     )
     expected_days = trip_day_count(parameters, parent)
     if [d["day"] for d in bundle["days"]] != list(range(1, expected_days + 1)) or config.start_anchor_by_day[
@@ -491,6 +622,11 @@ def validate_planning_bundle(parent, bundle, *, check_age=True):
             cell.require_publication_eligible()
             if len(cell.geometry) < 2 or bundle["enforced_avoid_big_sur"] and _crosses_big_sur(cell.geometry):
                 raise WorkspaceError("trip_planning_route_requirements_mismatch", 409)
+            if dated and any(
+                entity in DATED_ACCESS_POINTS and math.dist(point, DATED_ACCESS_POINTS[entity]) > 0.00025
+                for entity, point in ((u, cell.geometry[0]), (v, cell.geometry[-1]))
+            ):
+                raise WorkspaceError("trip_planning_visit_access_point_mismatch", 409)
             travel += cell.require_duration_s() / 60
         if travel > parameters.max_daily_drive_minutes + 1e-6:
             raise WorkspaceError("trip_planning_driving_limit_exceeded", 409)
@@ -512,7 +648,13 @@ def compile_trip_replan(compiler, operations, *, read_only=False, refresh_expire
         raise WorkspaceError("trip_planning_refresh_read_only", 409)
     requested = validate_trip_parameters(operations[0]["parameters"])
     parameters = resolve_trip_profile(requested, compiler._planning_baseline_bundle or {}, parent=compiler.parent_plan)
-    identity = stable_content_hash({"parent": compiler.parent_plan["content_hash"], "operation": operations[0]})
+    identity = stable_content_hash(
+        {
+            "parent": compiler.parent_plan["content_hash"],
+            "operation": operations[0],
+            **({"visitor_access": DATED_ACCESS_POINTS} if isinstance(parameters, DatedBigSurParameters) else {}),
+        }
+    )
     cache = compiler.planning_state_root / (identity + ".json")
     with compiler._runtime_cache_lock:
         bundle = None
@@ -536,14 +678,38 @@ def compile_trip_replan(compiler, operations, *, read_only=False, refresh_expire
         if bundle is None:
             if read_only:
                 raise WorkspaceError("interest_preview_unavailable", 409)
-            stops, hotels, points, required, excluded, start, end, names = _catalog(compiler, parameters)
+            stops, hotels, points, required, excluded, start, end, names, access_sources = _catalog(
+                compiler, parameters
+            )
+            fixed_stops = _fixed_replacement(parameters, compiler.parent_plan)
+            dated = isinstance(parameters, DatedBigSurParameters)
+            if dated and (fixed_stops is None or required != set(VISIT_SOURCES)):
+                raise WorkspaceError("trip_planning_dated_route_unsupported", 409)
+            fixed_days = None
+            if fixed_stops is not None:
+                _, parent_config, _ = compiler._runtime_inputs()
+                fixed_days = [
+                    {
+                        "day": day,
+                        "start_anchor_id": parent_config.start_anchor_by_day[day],
+                        "end_anchor_id": parent_config.end_anchor_by_day[day],
+                        "stop_ids": stop_ids,
+                    }
+                    for day, stop_ids in enumerate(fixed_stops, 1)
+                ]
             official = read_official_sources(
-                big_sur=True,
-                hearst=True,
+                big_sur=not dated,
+                hearst=not dated,
                 channel_islands=CHANNEL_ISLANDS in required,
                 redwood="redwood_national_park" in required,
                 yosemite=bool(getattr(parameters, "additional_yosemite_days", 0)),
+                **({"visitor_access": True} if dated else {}),
             )
+            if (
+                dated
+                and next(row["park_access"] for row in official if row["source_id"] == "grant_grove_roads") != "open"
+            ):
+                raise WorkspaceError("trip_planning_official_access_unresolved", 409)
             if (
                 getattr(parameters, "additional_yosemite_days", 0)
                 and next(r["park_access"] for r in official if r["source_id"] == "yosemite_conditions")
@@ -559,7 +725,7 @@ def compile_trip_replan(compiler, operations, *, read_only=False, refresh_expire
                 | set((compiler._planning_baseline_bundle or {}).get("user_avoid_regions", []))
             )
             avoid_big_sur = bool(user_avoid) or any(row["big_sur_highway_closure"] for row in official)
-            park_status = next(row["park_access"] for row in official if row["source_id"] == "big_sur_park")
+            park_status = next((row["park_access"] for row in official if row["source_id"] == "big_sur_park"), None)
             if park_status != "open" or avoid_big_sur:
                 if "pfeiffer_big_sur_state_park" in parameters.required_place_ids:
                     raise WorkspaceError("trip_planning_official_access_unresolved", 409)
@@ -577,8 +743,15 @@ def compile_trip_replan(compiler, operations, *, read_only=False, refresh_expire
                 base_url=compiler.planning_routing_url
                 or os.environ.get("PRODUCT_ROUTING_BASE_URL", "http://127.0.0.1:5000")
             )
+
+            def road_table(entity_points):
+                try:
+                    return routing.table(RouteMatrixRequest(context, entity_points))
+                except RuntimeRoutingError as error:
+                    raise _routing_preview_failure(error) from None
+
             if len(points) <= 25:
-                matrix = routing.table(RouteMatrixRequest(context, points))
+                matrix = road_table(points)
             else:
                 # Keep each router request within its 25-point bound while
                 # retaining a complete directed matrix for the longer trip.
@@ -588,7 +761,7 @@ def compile_trip_replan(compiler, operations, *, read_only=False, refresh_expire
                 for i, group in enumerate(groups):
                     for other in groups[i:]:
                         subset = {key: points[key] for key in set(group + other)}
-                        cells.update(routing.table(RouteMatrixRequest(context, subset)).cells)
+                        cells.update(road_table(subset).cells)
                 matrix = RouteMatrix("route_matrix_" + stable_content_hash(points), context, tuple(ids), cells)
             cells = dict(matrix.cells)
             # Retain verified original geometry for comparison; new child legs below are fetched afresh.
@@ -620,6 +793,7 @@ def compile_trip_replan(compiler, operations, *, read_only=False, refresh_expire
                     else None,
                     max_drive=parameters.max_daily_drive_minutes,
                     time_limit=8,
+                    fixed_days=fixed_days,
                 )
                 if getattr(parameters, "additional_yosemite_days", 0):
                     solution = extend_yosemite_solution(solution, matrix, parameters.max_daily_drive_minutes)
@@ -730,20 +904,32 @@ def compile_trip_replan(compiler, operations, *, read_only=False, refresh_expire
                 "enforced_avoid_big_sur": avoid_big_sur,
                 "user_avoid_regions": user_avoid,
                 "solver": solution,
+                **(
+                    {
+                        "official_visit_access": california_visit_access(
+                            parameters.start_date, plan.day_assignments, place_points=points
+                        )
+                    }
+                    if dated
+                    else {}
+                ),
                 "place_sources": [
                     {
                         "entity_id": p,
                         "latitude": v[0],
                         "longitude": v[1],
                         "name": names.get(p, p),
-                        "source_ref": "california_statewide_gateway_coordinates_v1; city-center planning base, hotel not selected"
-                        if p == "arcata_overnight_area"
-                        else "trip_planning_catalog_v1",
+                        "source_ref": access_sources.get(p, "trip_planning_catalog_v1")
+                        if p != "arcata_overnight_area"
+                        else "california_statewide_gateway_coordinates_v1; city-center planning base, hotel not selected",
                     }
                     for p, v in points.items()
                 ],
                 "notices": [
                     "Road times exclude live traffic. Hotel availability is not booked or verified.",
+                    *([STEARNS_ACCESS] if "stearns_wharf" in plan.sequence else []),
+                    *([GRIFFITH_ACCESS] if "griffith_observatory" in access_sources else []),
+                    *([LAX_ACCESS] if end in access_sources and end == "los_angeles_international_airport" else []),
                     *(
                         [
                             f"Personalized profile: {parameters.total_days} days, {parameters.pace} pace, {parameters.max_daily_drive_minutes} driving minutes/day maximum; interests: {', '.join(parameters.interests) or 'existing trip'}. Each day has at least one distinct visit; free time is not filled with duplicate visits."
@@ -808,6 +994,15 @@ def compile_trip_replan(compiler, operations, *, read_only=False, refresh_expire
         "solver": bundle["solver"],
         "official_sources": bundle["official_sources"],
         "notices": bundle["notices"],
+        **(
+            {
+                "official_visit_schedule": PlanEvaluator(
+                    route_matrix=matrix, config=config
+                ).evaluate_time_window_schedule_accounting(plan)
+            }
+            if config.official_visit_access
+            else {}
+        ),
         "snapshot_transition": {
             "parent_catalog": compiler.parent_plan["catalog_snapshot_id"],
             "child_catalog": plan.catalog_snapshot_id,

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import sys
 from pathlib import Path
@@ -19,8 +20,8 @@ SOURCE_ROOT = REPOSITORY_ROOT / "src"
 if str(SOURCE_ROOT) not in sys.path:
     sys.path.insert(0, str(SOURCE_ROOT))
 
-from itinerary_system.product_app.copilot import validate_copilot_interpretation  # noqa: E402
-from itinerary_system.product_app.copilot_prompt import prompt_sha256  # noqa: E402
+from itinerary_system.product_app.copilot import request_semantic_guard, validate_copilot_interpretation  # noqa: E402
+from itinerary_system.product_app.copilot_prompt import PROMPT_VERSION, prompt_sha256  # noqa: E402
 from itinerary_system.product_app.models import (  # noqa: E402
     CopilotContextV1,
     CopilotHighlightsV1,
@@ -29,6 +30,8 @@ from itinerary_system.product_app.models import (  # noqa: E402
 )
 
 DEFAULT_CORPUS = REPOSITORY_ROOT / "tests" / "product_app" / "fixtures" / "copilot_prompt_cases_v1.json"
+LOCAL_GUARD_RECORD_SCHEMA = "copilot-local-guard-case-evidence-record-v1"
+PROVIDER_REJECTION_RECORD_SCHEMA = "copilot-provider-contract-rejection-record-v1"
 _RESULT_FIELDS = frozenset(
     {
         "case_id",
@@ -139,6 +142,7 @@ def evaluate_results(corpus: dict[str, Any], results: list[dict[str, Any]], *, m
                 model=model,
                 intents=intents,
                 context_fixture=corpus["context_fixtures"][case["context_fixture"]],
+                message=case["input"],
             )
         if not isinstance(intents, list) or not all(isinstance(value, str) for value in intents):
             raise ValueError("invalid_result_intents")
@@ -188,7 +192,7 @@ def evaluate_results(corpus: dict[str, Any], results: list[dict[str, Any]], *, m
         raise ValueError("live_source_snapshot_mismatch")
     summary = {
         "schema_version": "copilot-prompt-evaluation-summary-v1",
-        "prompt_version": "copilot-prompt-v1",
+        "prompt_version": PROMPT_VERSION,
         "prompt_sha256": prompt_sha256(),
         "model": model,
         "evaluation_scope": "offline_full_72" if model == "offline-fake" else "live_fixed_24",
@@ -207,6 +211,7 @@ def evaluate_results(corpus: dict[str, Any], results: list[dict[str, Any]], *, m
         "input_tokens_total": sum(record["input_tokens"] for record in records),
         "output_tokens_total": sum(record["output_tokens"] for record in records),
         "provider_attempts_total": sum(record["attempt_count"] for record in records),
+        "local_guard_cases": sum(result.get("case_evidence_schema") == LOCAL_GUARD_RECORD_SCHEMA for result in results),
         "source_snapshot_sha256": (next(iter(live_source_hashes)) if live_source_hashes else None),
         "by_category": by_category,
     }
@@ -229,13 +234,27 @@ def _validate_live_record(
     model: str,
     intents: Any,
     context_fixture: dict[str, Any],
+    message: str,
 ) -> None:
     _safe_model_label(model)
-    if result.get("case_evidence_schema") != "copilot-live-case-evidence-record-v1":
+    local_guard = result.get("case_evidence_schema") == LOCAL_GUARD_RECORD_SCHEMA
+    provider_rejection = result.get("case_evidence_schema") == PROVIDER_REJECTION_RECORD_SCHEMA
+    if (
+        not local_guard
+        and not provider_rejection
+        and result.get("case_evidence_schema") != "copilot-live-case-evidence-record-v1"
+    ):
         raise ValueError("invalid_live_case_evidence_schema")
     structured_valid = result.get("structured_valid") is True
     if result.get("contract_valid") is not structured_valid:
         raise ValueError("invalid_live_contract_result")
+    if provider_rejection and (
+        result.get("structured_valid") is not False
+        or result.get("safe_failure_code") != "copilot_interpretation_invalid"
+        or result.get("automatic_action_observed") is not False
+        or any(type(result.get(field)) is not int or result[field] < 0 for field in ("input_tokens", "output_tokens"))
+    ):
+        raise ValueError("invalid_provider_rejection_metadata")
     typed_intents = result.get("typed_intents")
     if not isinstance(typed_intents, list) or not all(isinstance(item, dict) for item in typed_intents):
         raise ValueError("invalid_live_typed_intents")
@@ -253,12 +272,35 @@ def _validate_live_record(
         raise ValueError("live_intent_projection_mismatch")
     highlights = result.get("highlights")
     highlight_fields = {"day_ids", "stop_ids", "segment_ids", "candidate_ids"}
-    if not isinstance(highlights, dict) or set(highlights) != highlight_fields:
+    if (
+        not isinstance(highlights, dict)
+        or set(highlights) != highlight_fields
+        or any(type(values) not in {list, tuple} for values in highlights.values())
+    ):
         raise ValueError("invalid_live_highlights")
     if result.get("permission") not in {None, "external_booking_change"}:
         raise ValueError("invalid_live_permission")
     provider_model = result.get("provider_model")
-    if not isinstance(provider_model, str) or re.fullmatch(r"[A-Za-z0-9._:-]{1,100}", provider_model) is None:
+    if local_guard:
+        if (
+            not structured_valid
+            or result.get("automatic_action_observed") is not False
+            or any(
+                type(result.get(field)) is not int or result[field] != 0
+                for field in ("attempt_count", "input_tokens", "output_tokens")
+            )
+            or any(
+                result.get(field) is not None
+                for field in (
+                    "provider_model",
+                    "provider_created_at",
+                    "provider_response_id_sha256",
+                    "safe_failure_code",
+                )
+            )
+        ):
+            raise ValueError("invalid_local_guard_metadata")
+    elif not isinstance(provider_model, str) or re.fullmatch(r"[A-Za-z0-9._:-]{1,100}", provider_model) is None:
         raise ValueError("invalid_live_provider_model")
     if result.get("prompt_sha256") != prompt_sha256():
         raise ValueError("live_prompt_hash_mismatch")
@@ -266,14 +308,20 @@ def _validate_live_record(
         if not isinstance(result.get(field), str) or re.fullmatch(r"[0-9a-f]{64}", result[field]) is None:
             raise ValueError(f"invalid_live_{field}")
     attempt_count = result.get("attempt_count")
-    if attempt_count not in {1, 2}:
+    if not local_guard and attempt_count not in {1, 2}:
         raise ValueError("invalid_live_attempt_count")
-    if structured_valid:
-        if not isinstance(result.get("provider_created_at"), (int, float)):
+    if structured_valid or provider_rejection:
+        created_at = result.get("provider_created_at")
+        if not local_guard and (
+            not isinstance(created_at, (int, float)) or isinstance(created_at, bool) or not math.isfinite(created_at)
+        ):
             raise ValueError("invalid_live_provider_created_at")
         response_hash = result.get("provider_response_id_sha256")
-        if not isinstance(response_hash, str) or re.fullmatch(r"[0-9a-f]{64}", response_hash) is None:
+        if not local_guard and (
+            not isinstance(response_hash, str) or re.fullmatch(r"[0-9a-f]{64}", response_hash) is None
+        ):
             raise ValueError("invalid_live_provider_response_id_sha256")
+    if structured_valid:
         if result.get("safe_failure_code") is not None:
             raise ValueError("unexpected_live_failure_code")
         try:
@@ -294,17 +342,45 @@ def _validate_live_record(
                 "allowed_alternative_ids",
             ):
                 context_values[field] = tuple(context_values.get(field, ()))
+            context = CopilotContextV1(**context_values)
             validate_copilot_interpretation(
-                context=CopilotContextV1(**context_values),
+                context=context,
                 interpretation=interpretation,
             )
         except (TypeError, ValueError) as exc:
             raise ValueError("invalid_live_typed_contract") from exc
         if _referenced_ids(interpretation) != result.get("referenced_ids"):
             raise ValueError("live_reference_projection_mismatch")
+        if local_guard:
+            expected = request_semantic_guard(context, message)
+            if expected is None or (expected.state == "proposal_ready" and len(expected.intents) > 1):
+                raise ValueError("local_guard_not_reproducible")
+            expected = validate_copilot_interpretation(context=context, interpretation=expected)
+            if (
+                interpretation.state != expected.state
+                or interpretation.intents != expected.intents
+                or interpretation.permission != expected.permission
+                or interpretation.highlights != expected.highlights
+            ):
+                raise ValueError("local_guard_projection_mismatch")
     else:
-        if result.get("provider_created_at") is not None or result.get("provider_response_id_sha256") is not None:
+        if (
+            result.get("state") != "failed"
+            or intents != []
+            or typed_intents != []
+            or result.get("referenced_ids") != []
+            or result.get("permission") is not None
+            or any(values != [] for values in highlights.values())
+        ):
+            raise ValueError("invalid_failed_live_projection")
+        if not provider_rejection and (
+            result.get("provider_created_at") is not None or result.get("provider_response_id_sha256") is not None
+        ):
             raise ValueError("failed_live_provider_metadata_present")
+        if not provider_rejection and any(
+            type(result.get(field)) is not int or result[field] != 0 for field in ("input_tokens", "output_tokens")
+        ):
+            raise ValueError("failed_live_usage_without_response")
         failure_code = result.get("safe_failure_code")
         if not isinstance(failure_code, str) or re.fullmatch(r"[a-z0-9_]{1,80}", failure_code) is None:
             raise ValueError("invalid_live_failure_code")

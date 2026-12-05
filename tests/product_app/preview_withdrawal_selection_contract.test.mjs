@@ -9,6 +9,40 @@ function section(start, end) {
   return source.slice(first, last);
 }
 
+test("a road-access result for a changed map point cannot replace the current view", async () => {
+  const pin = { intent: "explore_only", longitude: -121.89, latitude: 37.34 };
+  const state = {
+    route: "/app/map",
+    session: { session_id: "session", revision: 1, selected_day: 2, selected_segment_id: "unrelated-leg" },
+    mapInteraction: { mode: "edit", exploratoryPin: pin, snapState: "idle", snapPreview: null },
+  };
+  let resolve, request, renders = 0;
+  const result = { schema_version: "map-snap-preview-v1", persisted: false, validation_state: "snap_only" };
+  const sourceSection = section("function snapOperationIntent(", "function durationFromConfirmationForm(");
+  const check = new Function("state", "api", "renderMap", "toast",
+    `${sourceSection}\nreturn requestExploratorySnapPreview;`)(state, (_url, options) => {
+      request = options.body;
+      return new Promise(done => { resolve = done; });
+    }, () => { renders++; }, () => {});
+
+  const obsolete = check();
+  assert.equal(request.selected_route_segment_id, null);
+  state.mapInteraction.exploratoryPin = { ...pin, intent: "possible_stop" };
+  state.mapInteraction.snapState = "idle";
+  resolve(result);
+  await obsolete;
+  assert.equal(state.mapInteraction.snapPreview, null);
+  assert.equal(state.mapInteraction.snapState, "idle");
+
+  state.mapInteraction.exploratoryPin = pin;
+  const current = check();
+  state.route = "/app/evidence";
+  resolve(result);
+  await current;
+  assert.equal(state.mapInteraction.snapPreview, result);
+  assert.equal(renders, 2, "The background road check cannot redraw over Evidence");
+});
+
 function harness(action, { stop = "shared", segment = null, proposal = "eligible", waypoint = false, failure = false } = {}) {
   const parent = { plan_id: "parent", content_hash: "parent-hash",
     stops: { features: [{ properties: { stop_id: "shared", name: "Accepted stop", day: 2, plan_id: "parent" } }] },

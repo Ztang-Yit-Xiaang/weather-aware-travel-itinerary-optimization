@@ -802,7 +802,17 @@ class WorkspaceStore:
         parent_operations = {"keep_stop", "lock_stop", "mark_flexible", "move_day", "replace_nearby", "remove_stop"}
         if operation_type in parent_operations and target not in parent_targets:
             raise WorkspaceError("invalid_draft_target", 422)
-        if operation_type in {"keep_stop", "lock_stop", "mark_flexible", "remove_stop"}:
+        if operation_type == "remove_stop":
+            if parameters:
+                raise WorkspaceError("invalid_draft_parameters", 422)
+            if (
+                target in protected_stop_ids
+                or parent_role_by_stop.get(target, {}).get("itinerary_role") in {"origin", "destination", "lodging"}
+                or len(parent_targets) == 1
+            ):
+                raise WorkspaceError("stop_removal_protected", 409)
+            return
+        if operation_type in {"keep_stop", "lock_stop", "mark_flexible"}:
             if parameters:
                 raise WorkspaceError("invalid_draft_parameters", 422)
             return
@@ -1461,13 +1471,21 @@ class WorkspaceStore:
         text = str(value or "").strip()
         return text or None
 
-    @staticmethod
-    def _is_expired(session: ProductSession, *, lifetime: timedelta | None = None) -> bool:
+    def _is_expired(self, session: ProductSession, *, lifetime: timedelta | None = None) -> bool:
+        # An instance may shorten SESSION_TTL (public-trial visitors); the class value is the default.
         try:
             last_accessed = datetime.fromisoformat(session.last_accessed_at)
         except ValueError:
             return True
-        return datetime.now(UTC) - last_accessed > (WorkspaceStore.SESSION_TTL if lifetime is None else lifetime)
+        return datetime.now(UTC) - last_accessed > (self.SESSION_TTL if lifetime is None else lifetime)
+
+    def live_trip_ids(self) -> set[str]:
+        """Trips of the sessions that have not expired."""
+        with self._lock:
+            with self._snapshots.locked():
+                self._refresh_locked()
+                self._purge_expired_locked()
+                return {session.trip_id for session in self._sessions.values() if not self._is_expired(session)}
 
     def _evict_idle_session_locked(self) -> None:
         # The caller holds the shared layout lock and has just refreshed every
@@ -1666,8 +1684,6 @@ class WorkspaceStore:
                             self._sync_session(session, current)
                             self._sessions[current.session_id] = session
                             return deepcopy(receipt)
-                        if len(current.mutation_receipts) >= self.MAX_MUTATION_RECEIPTS:
-                            raise WorkspaceError("mutation_receipt_limit_reached", 409)
                     self.expect_revision(current, expected_revision)
                     result = mutation(current)
                     current.revision += 1
@@ -1682,6 +1698,12 @@ class WorkspaceStore:
                             "committed_revision": current.revision,
                             "result": deepcopy(result or {}),
                         }
+                        # Keep the newest receipts. A retry old enough to lose its receipt carries a
+                        # stale expected revision, so the revision check rejects it instead of
+                        # applying it twice; a full list no longer blocks every later edit.
+                        overflow = len(current.mutation_receipts) + 1 - self.MAX_MUTATION_RECEIPTS
+                        if overflow > 0:
+                            del current.mutation_receipts[:overflow]
                         current.mutation_receipts.append(receipt)
                     self._snapshots.save(current)
                     self._sync_session(session, current)

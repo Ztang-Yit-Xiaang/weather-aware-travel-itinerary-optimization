@@ -16,7 +16,16 @@ from itinerary_system.product_app.runtime import PRODUCT_ID, product_build_id
 
 
 def export_pages(
-    *, root: Path, output: Path, api_origin: str, supabase_url: str, publishable_key: str, opener=None
+    *,
+    root: Path,
+    output: Path,
+    api_origin: str,
+    supabase_url: str,
+    publishable_key: str,
+    opener=None,
+    allow_signup: bool = False,
+    allow_password_recovery: bool = False,
+    public_trial: bool = False,
 ) -> dict:
     api = _https_origin(api_origin, "hosted_api_origin_invalid")
     auth = _https_origin(supabase_url, "supabase_url_invalid")
@@ -50,6 +59,13 @@ def export_pages(
     static = root / "src/itinerary_system/product_app/static"
     shutil.copytree(static, output / "static")
     config = {"api_origin": api, "supabase_url": auth, "supabase_publishable_key": key, "static_frontend": True}
+    if allow_signup:
+        config["allow_signup"] = True
+    if allow_password_recovery:
+        config["allow_password_recovery"] = True
+    if public_trial:
+        # Must match a backend started with HOSTED_PUBLIC_TRIAL=true: visitors skip sign-in.
+        config["public_trial"] = True
     (output / "static/js/deployment.js").write_text(
         "window.PRODUCT_DEPLOYMENT = " + json.dumps(config) + ";\n", encoding="utf-8"
     )
@@ -88,6 +104,9 @@ def main() -> int:
     parser.add_argument("--supabase-url", required=True)
     parser.add_argument("--publishable-key", required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--allow-signup", action="store_true")
+    parser.add_argument("--allow-password-recovery", action="store_true")
+    parser.add_argument("--public-trial", action="store_true")
     args = parser.parse_args()
     try:
         receipt = export_pages(
@@ -96,6 +115,9 @@ def main() -> int:
             api_origin=args.api_origin,
             supabase_url=args.supabase_url,
             publishable_key=args.publishable_key,
+            allow_signup=args.allow_signup,
+            allow_password_recovery=args.allow_password_recovery,
+            public_trial=args.public_trial,
         )
     except Exception:
         print(

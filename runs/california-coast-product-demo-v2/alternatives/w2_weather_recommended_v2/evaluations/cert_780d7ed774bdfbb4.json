@@ -1,12 +1,12 @@
 {
   "artifact_grounding_status": "PASSED",
   "blocking_warning_count": 0,
-  "certificate_id": "cert_22c4b9fb2dcbbe54",
+  "certificate_id": "cert_780d7ed774bdfbb4",
   "comparison_eligibility": "eligible",
-  "content_hash": "50a4fb33ca7c5c2a",
+  "content_hash": "4fca83bf74355a15",
   "eligible": true,
   "evaluated_at": "2026-08-04T00:00:00+00:00",
-  "evaluation_id": "cert_22c4b9fb2dcbbe54",
+  "evaluation_id": "cert_780d7ed774bdfbb4",
   "evaluation_status": "PASSED",
   "evaluator_version": "verify-001-plan-evaluator-v3",
   "failure_count": 0,
@@ -24,7 +24,7 @@
     "sequence_stop_count": 9.0
   },
   "nonblocking_warning_count": 0,
-  "plan_content_hash": "c7c4d4d9dfb93bc2",
+  "plan_content_hash": "9641e0dd64dea3fc",
   "plan_id": "plan_f5ee52459659dcb5",
   "reward_eligibility": true,
   "route_validation": {

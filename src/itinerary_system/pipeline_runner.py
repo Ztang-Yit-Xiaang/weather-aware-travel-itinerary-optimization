@@ -30,8 +30,13 @@ from .repair.context import context_evaluation_requirements, contextualize_plan_
 from .repair.day_route_solver import DayRouteSolverConfig
 from .repair.exact_baselines import (
     ExactBaselinePlanningResult,
+    _budget_limit,
     plan_context_blind_solver,
     plan_full_reoptimization,
+)
+from .repair.exact_preservation_milp import (
+    EXACT_PRESERVATION_FIRST_REPAIR,
+    plan_exact_preservation_first_repair,
 )
 from .repair.lexicographic import ObjectiveTolerances
 from .repair.progressive import repair_progressively
@@ -397,6 +402,83 @@ def run_full_reoptimization_executor(
         day_route_config=config,
         publication_mode=publication_mode,
         max_complete_candidates=max_complete_candidates,
+    )
+    return _exact_baseline_pipeline_result(
+        context,
+        result=result,
+        parent_plan=parent_plan,
+        repair_request=repair_request,
+        route_matrix=route_matrix,
+        day_route_config=config,
+        evaluator_config=evaluator_config,
+    )
+
+
+def build_exact_preservation_first_repair_executor(
+    *,
+    parent_plan: PlanArtifactV2,
+    repair_request: Any,
+    route_matrix: RouteMatrix,
+    day_route_config: DayRouteSolverConfig | None = None,
+    evaluator_config: PlanEvaluatorConfig | None = None,
+    publication_mode: bool = False,
+    time_limit_s: float | None = None,
+    max_no_good_cuts: int = 50,
+) -> PipelineExecutor:
+    """Build exact preservation-first repair with independent candidate evaluation."""
+
+    def executor(context: PipelineRunContext) -> PipelineExecutionResult:
+        return run_exact_preservation_first_repair_executor(
+            context,
+            parent_plan=parent_plan,
+            repair_request=repair_request,
+            route_matrix=route_matrix,
+            day_route_config=day_route_config,
+            evaluator_config=evaluator_config,
+            publication_mode=publication_mode,
+            time_limit_s=time_limit_s,
+            max_no_good_cuts=max_no_good_cuts,
+        )
+
+    return executor
+
+
+def run_exact_preservation_first_repair_executor(
+    context: PipelineRunContext,
+    *,
+    parent_plan: PlanArtifactV2,
+    repair_request: Any,
+    route_matrix: RouteMatrix,
+    day_route_config: DayRouteSolverConfig | None = None,
+    evaluator_config: PlanEvaluatorConfig | None = None,
+    publication_mode: bool = False,
+    time_limit_s: float | None = None,
+    max_no_good_cuts: int = 50,
+) -> PipelineExecutionResult:
+    """Run lexicographic MILP repair with evaluator-driven no-good cuts."""
+
+    config = _day_route_config_for_repair(
+        day_route_config or DayRouteSolverConfig(strict_route_matrix=publication_mode),
+        repair_request,
+    )
+    evaluator = _PipelineRepairEvaluator(
+        route_matrix=route_matrix,
+        config=_evaluator_config_for_repair(
+            evaluator_config or _evaluator_config_from_day_route_config(config, parent_plan=parent_plan),
+            repair_request,
+        ),
+        method_id=EXACT_PRESERVATION_FIRST_REPAIR,
+        reference_plan=contextualize_plan_for_evaluation(parent_plan, repair_request),
+    )
+    result = plan_exact_preservation_first_repair(
+        parent_plan,
+        repair_request,
+        route_matrix,
+        day_route_config=config,
+        publication_mode=publication_mode,
+        evaluator=evaluator,
+        time_limit_s=time_limit_s,
+        max_no_good_cuts=max_no_good_cuts,
     )
     return _exact_baseline_pipeline_result(
         context,
@@ -1261,9 +1343,14 @@ def _evaluator_config_for_repair(config: PlanEvaluatorConfig, request: Any) -> P
     max_day_minutes = config.max_day_minutes
     if requirements.max_day_minutes is not None:
         max_day_minutes = min(max_day_minutes, requirements.max_day_minutes)
+    # The solvers enforce the request budget; the evaluator checks it again on its own.
+    budget_limit = _budget_limit(request)
+    if config.budget_limit is not None:
+        budget_limit = config.budget_limit if budget_limit is None else min(budget_limit, config.budget_limit)
     return replace(
         config,
         max_day_minutes=max_day_minutes,
+        budget_limit=budget_limit,
         required_stop_ids=requirements.required_stop_ids,
         excluded_stop_ids=requirements.excluded_stop_ids,
         closed_route_ids=requirements.closed_route_ids,

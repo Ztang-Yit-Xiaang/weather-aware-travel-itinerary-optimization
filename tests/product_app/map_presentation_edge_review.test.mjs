@@ -25,7 +25,7 @@ test("actual map markup preserves a native details toggle in either direction wh
     assert.notEqual(attributes, undefined);
     details = { open: /\bopen\b/.test(attributes) };
   } };
-  const code = section("function renderMap()", "  $$('[data-geo-stop]')") + "\n}";
+  const code = section("function mapPreviewSummaryHtml(", "  $$('[data-geo-stop]')") + "\n}";
   const render = extract(code, "renderMap", {
     $: selector => selector === ".textual-map-alternative" ? details : selector === "#workspace-content" ? workspace : null,
     $$: () => [],
@@ -55,9 +55,10 @@ function statusHarness() {
     acknowledgedPreviewPlanId: null, previewRuntime: { status: "PREVIEW_DATA_READY", epoch: 1, requestId: "request" } };
   const stage = { dataset: {} }, element = { dataset: {}, classList: { add() {}, remove() {} }, closest: () => stage };
   const code = section("function updateGeographicMapStatus(", "function timeWindowLabel(")
-    + section("function previewCanBeAccepted()", "async function submitAcceptance(");
+    + section("function previewCanBeAccepted()", "async function submitAcceptance(")
+    + section("function copilotPreviewState()", "function activeGeography(");
   const functions = extract(code, "({updateGeographicMapStatus,previewCanBeAccepted})", {
-    state, $: () => element, activeRenderPlan: () => current, activeProposalPlan: () => current,
+    state, pendingSelection: null, $: () => element, activeRenderPlan: () => current, activeProposalPlan: () => current,
     copilot: { previewStateChanged() {} }, toast() {}, renderContextPanel() {},
   });
   const ready = overrides => functions.updateGeographicMapStatus({ state: "ready", activePlanId: current?.plan_id,

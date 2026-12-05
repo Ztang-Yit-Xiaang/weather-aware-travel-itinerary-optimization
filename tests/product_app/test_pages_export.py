@@ -15,7 +15,7 @@ class HealthResponse(io.BytesIO):
     status = 200
 
 
-def export(tmp_path, monkeypatch, *, health=None, key="sb_publishable_test", api="https://api.example.test"):
+def export(tmp_path, monkeypatch, *, health=None, key="sb_publishable_test", api="https://api.example.test", **flags):
     monkeypatch.setattr("scripts.export_product_pages.product_build_id", lambda _: "build-123")
     payload = (
         health
@@ -39,6 +39,7 @@ def export(tmp_path, monkeypatch, *, health=None, key="sb_publishable_test", api
         supabase_url="https://project.supabase.co",
         publishable_key=key,
         opener=opener,
+        **flags,
     )
     return result, requests
 
@@ -93,3 +94,10 @@ def test_existing_export_is_preserved(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="export_directory_must_be_empty"):
         export(tmp_path, monkeypatch)
     assert old.read_text(encoding="utf-8") == "old site"
+
+
+def test_public_trial_export_tells_the_page_to_skip_sign_in(tmp_path, monkeypatch):
+    export(tmp_path, monkeypatch, public_trial=True)
+    config = (tmp_path / "pages/static/js/deployment.js").read_text(encoding="utf-8")
+    settings = json.loads(config.removeprefix("window.PRODUCT_DEPLOYMENT = ").strip().removesuffix(";"))
+    assert settings["public_trial"] is True and settings["static_frontend"] is True

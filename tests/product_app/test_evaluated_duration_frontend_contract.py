@@ -26,12 +26,12 @@ def _duration(mode: str, minutes: int) -> dict[str, object]:
     }
 
 
-def test_duration_editor_is_exact_evaluated_and_other_modes_are_truthfully_draft_only() -> None:
+def test_duration_editor_evaluates_all_five_modes_and_shows_chosen_minutes() -> None:
     source = APP.read_text(encoding="utf-8")
 
-    assert 'supported_evaluated_modes, ["exact"]' in source
-    assert 'draft_only_modes, ["preferred", "minimum", "maximum", "range"]' in source
-    assert "Exact duration is evaluated-preview capable" in source
+    assert "exactStringArray(capability.supported_evaluated_modes, TYPED_EDIT_VOCABULARIES.duration_modes)" in source
+    assert "exactStringArray(capability.draft_only_modes, [])" in source
+    assert "${escapeHtml(humanLabel(mode))} duration is evaluated-preview capable" in source
     assert "This duration mode remains draft only" in source
     assert "duration_mode_evaluation_not_supported" in source
     assert "preferred_minutes: preferred" in source
@@ -40,7 +40,7 @@ def test_duration_editor_is_exact_evaluated_and_other_modes_are_truthfully_draft
     assert "evaluator-owned modeled accounting" in source
     assert "parking/drop-off, walking transfer, queue wait, and service buffer" in source
     assert "Duration changes are ${escapeHtml(diff.schema_version)} evidence" in source
-    assert "Contextual risk delta: ${formatMetric(repair.tradeoffs.weather_risk_delta)}" in source
+    assert "Weather risk change: ${formatMetric(repair.tradeoffs.weather_risk_delta)}" in source
 
 
 def test_actual_api_duration_preview_passes_js_and_forged_variants_fail(

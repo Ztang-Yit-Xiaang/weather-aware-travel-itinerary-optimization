@@ -73,8 +73,10 @@ const durationProposalKeys = [
   "certificate_schedule_evidence", "decision_eligible", "ranking_eligible",
   "acceptance_eligible", "acceptance_blocking_code",
 ];
-assert.ok(normalizers.exactKeys(actualProposal, durationProposalKeys), "proposal exact keys");
-assert.ok(normalizers.exactKeys(actual.preview.session.proposal, durationProposalKeys), "session proposal exact keys");
+// A refused preview may also offer one replacement per weather-unsafe stop.
+const keysFor = (value, keys) => [...keys, ...(value?.state === "ineligible" && Object.hasOwn(value, "unsafe_stop_fixes") ? ["unsafe_stop_fixes"] : [])];
+assert.ok(normalizers.exactKeys(actualProposal, keysFor(actualProposal, durationProposalKeys)), "proposal exact keys");
+assert.ok(normalizers.exactKeys(actual.preview.session.proposal, keysFor(actual.preview.session.proposal, durationProposalKeys)), "session proposal exact keys");
 assert.equal(actualProposal.draft_content_hash, await normalizers.computedDraftContentHash(actual.expected.draft));
 assert.equal(
   normalizers.canonicalJson(actualProposal.compiled_request.operations),
@@ -128,10 +130,10 @@ for (const [name, row] of [
 }
 assert.deepEqual(actual.preferred.impact.summary, {
   operation_count: 1,
-  evaluated_executable_count: 0,
-  draft_only_count: 1,
-  can_run_evaluated_preview: false,
-  blocking_codes: ["duration_mode_evaluation_not_supported"],
+  evaluated_executable_count: 1,
+  draft_only_count: 0,
+  can_run_evaluated_preview: true,
+  blocking_codes: [],
 });
 assert.equal(actual.mixed.impact.summary.can_run_evaluated_preview, true);
 assert.deepEqual(actual.mixed.impact.summary.blocking_codes, []);

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -67,6 +68,28 @@ def test_big_sur_exploration_keeps_only_local_sourced_entries_without_readding_t
             assert [coordinate["longitude"], coordinate["latitude"]] == original["geometry"]["coordinates"]
             assert original["properties"]["PARK_WEB_PG"] in point["source_refs"]
     assert manifest["supplemental_source"]["attribution"] == "California State Parks"
+
+
+def test_new_access_locations_are_discoverable_with_exact_agency_provenance():
+    source = ROOT / "configs/interest_regions/coastal_access_places.json"
+    raw = source.read_bytes()
+    document = json.loads(raw)
+    assert len(document["places"]) == 17
+    for expected in document["places"]:
+        places, manifest = _exploration_places(
+            ROOT,
+            {},
+            {"selected_stops": []},
+            {},
+            None,
+            {"coordinate": expected["display_coordinate"], "radius_km": 1},
+        )
+        assert next(place for place in places if place["place_id"] == expected["place_id"]) == expected
+        snapshot = next(row for row in manifest["local_sources"] if row["file"] == source.name)
+        assert snapshot["sha256"] == hashlib.sha256(raw).hexdigest()
+        assert all(ref.startswith("https://") for ref in expected["source_refs"])
+        assert expected["coordinate_role"].startswith("agency_mapped_")
+        assert "road_validated" not in expected and "route_leg_id" not in expected
 
 
 @pytest.mark.parametrize(

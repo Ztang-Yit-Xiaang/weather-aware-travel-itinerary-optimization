@@ -386,7 +386,13 @@ def _verify(root, base_url):
         "served_controller_mismatch",
     )
     errors = core._load(base / "browser_errors.json")
-    require(errors["page_errors"] == errors["console_errors"] == errors["request_failures"] == [], "browser_errors")
+    require(errors["page_errors"] == errors["console_errors"] == [], "browser_errors")
+    core._verify_cohort_map_network(base, base_url, {"main": ack})
+    raw = load(base / "network_observations.json")
+    require(
+        errors["request_failures"] == [{key: row[key] for key in ("url", "failure")} for row in raw],
+        "network_projection_unbound",
+    )
     return {
         "verified": True,
         "scenario": SCENARIO,

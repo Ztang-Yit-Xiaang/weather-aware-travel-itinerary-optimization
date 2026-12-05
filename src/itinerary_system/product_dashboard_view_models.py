@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from copy import deepcopy
 from typing import Any
 
 from .product_dashboard_adapter import _is_exact_incomplete
@@ -13,6 +14,7 @@ from .product_dashboard_models import (
     ProductDashboardSourceBundle,
     assert_finite_json,
 )
+from .research_artifacts import stable_content_hash
 
 METHOD_LABELS = {
     "context_blind_solver": "Context-blind exact repair",
@@ -21,6 +23,125 @@ METHOD_LABELS = {
     "full_reoptimization": "Full exact reoptimization",
     "lexicographic_repair": "Lexicographic repair attempt",
 }
+
+
+def build_plan_assessment(
+    parent: dict[str, Any],
+    plan: dict[str, Any],
+    diff: dict[str, Any],
+    certificate: dict[str, Any],
+) -> dict[str, Any]:
+    """Explain one exact plan using its source scores, canonical diff and evaluation."""
+
+    for record in (parent, plan, certificate):
+        payload = {key: value for key, value in record.items() if key != "content_hash"}
+        if not record.get("content_hash") or stable_content_hash(payload) != record["content_hash"]:
+            raise ValueError("plan_assessment_content_hash_mismatch")
+    if (
+        certificate.get("plan_id") != plan.get("plan_id")
+        or certificate.get("plan_content_hash") != plan.get("content_hash")
+        or diff.get("parent_plan_id") != parent.get("plan_id")
+        or diff.get("child_plan_id") != plan.get("plan_id")
+    ):
+        raise ValueError("plan_assessment_lineage_mismatch")
+
+    def exposure(record: dict[str, Any]) -> tuple[dict[str, Any], set[str]]:
+        selected = {_stop_id(stop): stop for stop in record.get("selected_stops") or []}
+        ids = set(record.get("sequence") or [])
+        known = {}
+        for stop_id in ids:
+            value = selected.get(stop_id, {}).get("weather_risk")
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0:
+                known[stop_id] = float(value)
+        complete = bool(ids) and len(known) == len(ids)
+        total = math.fsum(known.values()) if complete else None
+        return {
+            "state": "complete" if complete else "partial" if known else "unavailable",
+            "mean": total / len(ids) if complete else None,
+            "total": total,
+            "known_stop_count": len(known),
+            "stop_count": len(ids),
+            "missing_stop_ids": sorted(ids - known.keys()),
+        }, ids
+
+    weather, selected_ids = exposure(plan)
+    reference_weather, reference_ids = exposure(parent)
+    comparable = (
+        weather["state"] == reference_weather["state"] == "complete"
+        and bool(plan.get("context_snapshot_id"))
+        and plan.get("context_snapshot_id") == parent.get("context_snapshot_id")
+    )
+    weather.update(
+        reference_mean=reference_weather["mean"],
+        reference_known_stop_count=reference_weather["known_stop_count"],
+        reference_stop_count=reference_weather["stop_count"],
+        comparable=comparable,
+        mean_change=weather["mean"] - reference_weather["mean"] if comparable else None,
+    )
+    cost = diff.get("weighted_edit_cost")
+    if isinstance(cost, bool) or not isinstance(cost, (int, float)) or not math.isfinite(cost) or cost < 0:
+        raise ValueError("plan_assessment_edit_cost_invalid")
+    components = []
+    for kind in (
+        "added_stops",
+        "deleted_stops",
+        "day_moves",
+        "time_shifts",
+        "reorder_changes",
+        "lodging_changes",
+        "road_changes",
+        "duration_changes",
+        "time_window_changes",
+        "role_changes",
+    ):
+        changes = diff.get(kind) or []
+        if not changes:
+            continue
+        values = [row.get("cost") for row in changes]
+        if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0 for v in values):
+            raise ValueError("plan_assessment_edit_cost_invalid")
+        components.append({"kind": kind, "count": len(changes), "cost": math.fsum(values)})
+    if not math.isclose(math.fsum(row["cost"] for row in components), cost, rel_tol=0, abs_tol=1e-9):
+        raise ValueError("plan_assessment_edit_cost_mismatch")
+    preserved = len(reference_ids & selected_ids)
+    rate = preserved / len(reference_ids) if reference_ids else None
+    recorded_rate = (certificate.get("metrics") or {}).get("preservation_rate")
+    if (
+        recorded_rate is not None
+        and rate is not None
+        and not math.isclose(recorded_rate, rate, rel_tol=0, abs_tol=1e-9)
+    ):
+        raise ValueError("plan_assessment_preservation_mismatch")
+    payload = {
+        "schema_version": "plan-assessment-v1",
+        "plan_id": plan["plan_id"],
+        "plan_content_hash": plan["content_hash"],
+        "parent_plan_id": parent["plan_id"],
+        "parent_plan_content_hash": parent["content_hash"],
+        "context_snapshot_id": plan.get("context_snapshot_id"),
+        "reference_context_snapshot_id": parent.get("context_snapshot_id"),
+        "certificate_id": certificate["certificate_id"],
+        "certificate_content_hash": certificate["content_hash"],
+        "diff_id": diff["diff_id"],
+        "diff_content_hash": stable_content_hash(diff),
+        "source_scope": "saved_plan_context",
+        "certificate": deepcopy(certificate),
+        "weather": weather,
+        "preservation": {
+            "preserved_stop_count": preserved,
+            "reference_stop_count": len(reference_ids),
+            "rate": rate,
+            "unchanged_day_count": len(diff.get("unchanged_days") or []),
+            "reference_day_count": len(_plan_days(parent)),
+        },
+        "edit_cost": {
+            "weighted": cost,
+            "change_count": sum(row["count"] for row in components),
+            "components": components,
+        },
+    }
+    assert_finite_json(payload)
+    return {**payload, "content_hash": stable_content_hash(payload)}
 
 
 def build_product_dashboard_view_model(bundle: ProductDashboardSourceBundle) -> dict[str, Any]:
@@ -181,10 +302,8 @@ def _repair_summary(bundle: ProductDashboardSourceBundle) -> dict[str, Any]:
     return {
         "status": "Eligible repair" if eligible else "Repair not independently eligible",
         "status_state": "eligible_repair" if eligible else "ineligible_repair",
-        "result": (
-            f"Replaced {', '.join(removed)} with {', '.join(added)}."
-            if added or removed
-            else "The artifact records no stop replacement."
+        "result": _change_summary_text(
+            diff, getattr(bundle, "parent_plan", None) or {}, getattr(bundle, "child_plan", None)
         ),
         "changed": {
             "added": added,
@@ -223,6 +342,68 @@ def _repair_summary(bundle: ProductDashboardSourceBundle) -> dict[str, Any]:
         },
         "primary_action": "Review evidence",
     }
+
+
+def _change_summary_text(diff: dict[str, Any], parent: dict[str, Any], child: dict[str, Any] | None) -> str:
+    """Say in plain words what the diff changes, one sentence per kind of change."""
+
+    names = {**_stop_names(parent), **_stop_names(child or {})}
+
+    def name(stop_id: Any) -> str:
+        return names.get(str(stop_id)) or _titleize(str(stop_id))
+
+    def joined(items: list[str]) -> str:
+        return items[0] if len(items) == 1 else f"{', '.join(items[:-1])} and {items[-1]}"
+
+    def records(key: str) -> list[dict[str, Any]]:
+        return [item for item in diff.get(key) or [] if isinstance(item, dict)]
+
+    added = [name(item.get("stop_id")) for item in records("added_stops")]
+    removed = [name(item.get("stop_id")) for item in records("deleted_stops")]
+    sentences = []
+    if added and removed:
+        sentences.append(f"Replaced {joined(removed)} with {joined(added)}.")
+    elif removed:
+        sentences.append(f"Removed {joined(removed)}.")
+    elif added:
+        sentences.append(f"Added {joined(added)}.")
+    for move in records("day_moves"):
+        sentences.append(
+            f"Moved {name(move.get('stop_id'))} from Day {move.get('from_day')} to Day {move.get('to_day')}."
+        )
+    # A stop that arrives on or leaves a day shifts the others' order there;
+    # only a reorder on a day with no such change is reported on its own.
+    days_with_stop_changes = {
+        item.get(field)
+        for key in ("added_stops", "deleted_stops", "day_moves")
+        for item in records(key)
+        for field in ("day", "from_day", "to_day")
+    }
+    reordered_days = sorted(
+        {
+            int(item["day"])
+            for item in records("reorder_changes")
+            if type(item.get("day")) is int and item["day"] not in days_with_stop_changes
+        }
+    )
+    for day in reordered_days:
+        sentences.append(f"Changed the order of the stops on Day {day}.")
+    for item in records("duration_changes"):
+        minutes = item.get("to_minutes")
+        sentences.append(
+            f"Set the visit at {name(item.get('stop_id'))} to {minutes:g} min."
+            if isinstance(minutes, (int, float))
+            else f"Changed the visit length at {name(item.get('stop_id'))}."
+        )
+    for item in records("time_window_changes"):
+        sentences.append(f"Changed the time window at {name(item.get('stop_id'))}.")
+    for item in records("role_changes"):
+        sentences.append(f"Changed the trip role of {name(item.get('stop_id'))}.")
+    if sentences:
+        return " ".join(sentences)
+    if records("lodging_changes") or records("road_changes"):
+        return "No stop changed. Only the driving route or the hotel changed."
+    return "No stop changed."
 
 
 def _comparison_metrics(

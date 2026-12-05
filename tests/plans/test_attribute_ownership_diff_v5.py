@@ -554,7 +554,7 @@ def test_duration_window_and_order_evidence_use_exact_noncoercing_schemas() -> N
         "maximum_minutes": 60,
     }
     changed[0]["visit_duration_minutes"] = 60
-    with pytest.raises(ValueError, match="canonical exact"):
+    with pytest.raises(ValueError, match="duration"):
         compute_plan_diff(parent, _child(parent, stops=tuple(changed)))
 
     one_sided = _constraint(

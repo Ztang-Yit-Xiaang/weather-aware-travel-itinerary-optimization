@@ -390,7 +390,14 @@ def test_invalid_order_append_writes_nothing(
     assert restored.json()["session"]["draft"] == []
 
 
-def test_mixed_order_impact_matches_compiler_rejection(tmp_path: Path) -> None:
+@pytest.mark.usefixtures("without_frozen_move_legs")
+def test_mixed_order_day_impact_requires_real_road_evidence(tmp_path: Path, monkeypatch) -> None:
+    from itinerary_system.product_app.routing_runtime import RuntimeRoutingError, RuntimeRoutingService
+
+    def unavailable(*_args):
+        raise RuntimeRoutingError("routing_unavailable")
+
+    monkeypatch.setattr(RuntimeRoutingService, "route", unavailable)
     with TestClient(
         create_product_app(
             repository_root=ROOT,
@@ -443,13 +450,13 @@ def test_mixed_order_impact_matches_compiler_rejection(tmp_path: Path) -> None:
     summary = impact.json()["summary"]
     assert summary == {
         "operation_count": 2,
-        "evaluated_executable_count": 1,
-        "draft_only_count": 1,
-        "can_run_evaluated_preview": False,
-        "blocking_codes": ["unsupported_optimizer_mapping", "draft_evaluated_operation_combination_unsupported"],
+        "evaluated_executable_count": 2,
+        "draft_only_count": 0,
+        "can_run_evaluated_preview": True,
+        "blocking_codes": [],
     }
     assert preview.status_code == 409
-    assert preview.json() == {"detail": "draft_evaluated_operation_combination_unsupported"}
+    assert preview.json() == {"detail": "routing_unavailable"}
 
 
 def test_order_preview_does_not_mutate_frozen_product_artifacts(tmp_path: Path) -> None:

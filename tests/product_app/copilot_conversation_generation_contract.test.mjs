@@ -47,6 +47,8 @@ function harness(api) {
   const element = selector => { if (!elements.has(selector)) elements.set(selector, new Element()); return elements.get(selector); };
   globalThis.document = { querySelector: element, querySelectorAll: () => [], createElement: () => new Element() };
   globalThis.window = { addEventListener() {}, confirm: () => true };
+  // Copilot auto-preview stays on (the product default) unless a harness opts out.
+  globalThis.localStorage = { getItem: () => null };
   const h = { state: { session: session(), workspace: {
     interaction: { enabled: true, provider: "deterministic" }, timeline: [],
     draft_capabilities: { operations: { replace_nearby: { enabled: true } }, parent_targets: ["bixby"],
@@ -57,7 +59,7 @@ function harness(api) {
     streamMessage: (path, options) => { h.streamCalls++; h.streamPath = path; h.streamOptions = options; return h.stream.promise; },
     getPreviewState: () => ({ status: "PARENT_RENDERED" }),
     addDraft: async intent => { h.addCalls++; return h.stageHook ? h.stageHook(intent) : true; },
-    previewDraft: async options => { h.previewCalls=(h.previewCalls || 0)+1; h.previewOptions=options; return true; },
+    previewDraft: async options => { h.previewCalls=(h.previewCalls || 0)+1; h.previewOptions=options; return h.previewHook ? h.previewHook(options) : true; },
     toast: text => h.notices.push(text), renderAll: () => { h.renderCalls++; },
     syncPreviewRuntime: () => { h.syncedPlan = h.state.session.accepted_plan_id; },
   });
@@ -294,7 +296,7 @@ for (const combined of [false,true]) {
         const h=harness(async () => reply(h.state.session,[turn]));
         h.state.workspace.draft_capabilities.parent_targets.push("griffith");
         h.state.workspace.draft_capabilities.executable_combinations=[{operations:["replace_nearby","set_stop_duration"],cardinality:2}];
-        h.state.workspace.typed_edit_capabilities={operations:{set_stop_duration:{enabled:true,preview_executable:true}}};
+        h.state.workspace.typed_edit_capabilities={operations:{set_stop_duration:{enabled:true,preview_executable:true,supported_evaluated_modes:["exact","preferred","minimum","maximum","range"]}}};
         await h.controller.restore({announce:false});
         const label=action === "add" ? (combined ? "Add all to draft" : "Add to draft")
           : (combined ? "Preview combined repair" : "Preview this repair");
@@ -317,7 +319,7 @@ for (const combined of [false,true]) {
       const h=harness(async () => reply(h.state.session,[turn]));
       h.state.workspace.draft_capabilities.parent_targets.push("griffith");
       h.state.workspace.draft_capabilities.executable_combinations=[{operations:["replace_nearby","set_stop_duration"],cardinality:2}];
-      h.state.workspace.typed_edit_capabilities={operations:{set_stop_duration:{enabled:true,preview_executable:true}}};
+      h.state.workspace.typed_edit_capabilities={operations:{set_stop_duration:{enabled:true,preview_executable:true,supported_evaluated_modes:["exact","preferred","minimum","maximum","range"]}}};
       h.stageHook=() => staged.promise;
       assert.equal(await h.controller.restore({announce:false}),true);
       const preview=h.buttons().find(button => button.textContent === (combined ? "Preview combined repair" : "Preview this repair"));
@@ -451,3 +453,106 @@ test("a failed map recovery leaves both projections unchanged and a later read c
   assert.equal(h.streamCalls, 0, "Recovery must never resend a provider request");
 });
 
+
+
+function queuedOwnershipHarness(combined) {
+  const initial = canonicalTurn({client_message_id:"queued-owner",message:"OLD_GENERATION",expected_revision:24});
+  const addCombined = turn => {
+    if (combined) turn.interpretation.intents.push({type:"set_stop_duration",target_stop_id:"griffith",parameters:{
+      duration:{mode:"exact",preferred_minutes:90,minimum_minutes:90,maximum_minutes:90}}});
+    return turn;
+  };
+  addCombined(initial);
+  let turns = [initial];
+  const h = harness(async (h, _path, options) => {
+    if (options?.method === "DELETE") {
+      turns = [];
+      return {session:{...structuredClone(h.state.session),conversation_id:null},deleted:true};
+    }
+    const owner = {...structuredClone(h.state.session),conversation_id:h.state.session.conversation_id || "conversation_new_owner"};
+    return reply(owner, turns);
+  });
+  // These cases drive the Preview button by hand, so chat replies must not auto-preview.
+  globalThis.localStorage = { getItem: key => key === "copilot.autoPreview" ? "off" : null };
+  h.state.workspace.draft_capabilities.parent_targets.push("griffith");
+  h.state.workspace.draft_capabilities.executable_combinations=[{operations:["replace_nearby","set_stop_duration"],cardinality:2}];
+  h.state.workspace.typed_edit_capabilities={operations:{set_stop_duration:{enabled:true,preview_executable:true,supported_evaluated_modes:["exact","preferred","minimum","maximum","range"]}}};
+  h.commitStaged = () => {
+    h.state.session.revision++;
+    h.state.session.draft=initial.interpretation.intents.map(intent=>({type:intent.type,target:intent.target_stop_id,
+      parameters:intent.type === "replace_nearby" ? {candidate_id:intent.candidate_id} : intent.parameters}));
+  };
+  h.setReply = turn => { turns=[turn]; };
+  h.addCombined = addCombined;
+  h.action = action => h.buttons().find(button => button.textContent === (action === "add"
+    ? (combined ? "Add all to draft" : "Add to draft") : (combined ? "Preview combined repair" : "Preview this repair")));
+  return h;
+}
+
+for (const combined of [false,true]) {
+  for (const action of ["add","preview"]) {
+    for (const settlement of ["resolve","reject"]) {
+      test(`${combined ? "combined" : "single"} ${action}: reset releases old busy ownership; old ${settlement} cannot release newer preview`, async () => {
+        const h=queuedOwnershipHarness(combined), old=deferred(), newer=deferred();
+        h.stageHook=()=>{h.commitStaged();return old.promise;};
+        assert.equal(await h.controller.restore({announce:false}),true);
+        const control=h.action(action);assert.ok(control && !control.disabled);
+        const oldAction=control.listeners.click({currentTarget:control}).then(()=>null,error=>error);
+        await tick();
+        assert.equal(h.controller.isBusy(),true);
+        assert.equal(h.addCalls,1);
+        const staged=structuredClone(h.state.session.draft);
+        await h.element("#delete-current-conversation").listeners.click();
+        assert.equal(h.element("#copilot-lifecycle").dataset.state,"idle");
+        assert.equal(h.element("#copilot-submit").disabled,false,"New generation must not inherit the held old preview flag");
+        assert.deepEqual(h.state.session.draft,staged,"Deletion preserves already committed draft");
+        assert.equal(h.controller.isBusy(),false);
+        const sending=h.submit("NEW_GENERATION_MESSAGE");
+        assert.equal(h.streamCalls,1,"A real nonempty controller send must dispatch in the new generation");
+        const fresh=h.addCombined(canonicalTurn(h.streamOptions.body,"NEW_GENERATION_REPLY"));
+        h.setReply(fresh);
+        h.stream.resolve({session:structuredClone(h.state.session),turn:fresh});
+        await sending;
+        assert.match(h.text(),/NEW_GENERATION_REPLY/);
+        assert.doesNotMatch(h.text(),/OLD_GENERATION/);
+        h.previewHook=()=>newer.promise;
+        const next=h.action("preview");assert.ok(next && !next.disabled);
+        const newAction=next.listeners.click({currentTarget:next});
+        await tick();
+        assert.equal(h.controller.isBusy(),true);
+        assert.equal(h.element("#copilot-submit").disabled,true);
+        const children=h.element("#conversation").children, lifecycle=h.element("#copilot-lifecycle").textContent;
+        if(settlement === "resolve")old.resolve(true);else old.reject(new Error("Old generation action rejected"));
+        await oldAction;
+        assert.equal(h.controller.isBusy(),true,"Old finally cannot clear newer-generation preview ownership");
+        assert.equal(h.element("#copilot-submit").disabled,true);
+        assert.strictEqual(h.element("#conversation").children,children,"Old finally cannot rerender the newer transcript");
+        assert.equal(h.element("#copilot-lifecycle").textContent,lifecycle);
+        assert.equal(h.previewCalls,1,"Only the new generation may submit preview");
+        assert.equal(h.addCalls,1,"No duplicate staging from the abandoned action");
+        await h.submit("PRESERVE_WHILE_NEW_PREVIEW_PENDING");
+        assert.equal(h.streamCalls,1);
+        assert.equal(h.element("#copilot-input").value,"PRESERVE_WHILE_NEW_PREVIEW_PENDING");
+        newer.resolve(true);await newAction;
+        assert.equal(h.controller.isBusy(),false);
+        assert.equal(h.element("#copilot-submit").disabled,false);
+        assert.deepEqual(h.state.session.draft,staged);
+        assert.match(h.text(),/NEW_GENERATION_REPLY/);
+      });
+    }
+    test(`${combined ? "combined" : "single"} ${action}: accepted-plan change without reset still releases its own busy flag`, async () => {
+      const h=queuedOwnershipHarness(combined), held=deferred();
+      h.stageHook=()=>{h.commitStaged();return held.promise;};
+      await h.controller.restore({announce:false});
+      const control=h.action(action);assert.ok(control && !control.disabled);
+      const running=control.listeners.click({currentTarget:control});await tick();
+      h.state.session.accepted_plan_id="new_accepted_plan_same_generation";
+      assert.equal(h.controller.isBusy(),true);
+      held.resolve(true);await running;
+      assert.equal(h.state.session.accepted_plan_id,"new_accepted_plan_same_generation");
+      assert.equal(h.previewCalls || 0,0);
+      assert.equal(h.controller.isBusy(),false,"Epoch-owned finally must settle after a same-generation plan change");
+      assert.equal(h.element("#copilot-submit").disabled,false);
+    });
+  }
+}

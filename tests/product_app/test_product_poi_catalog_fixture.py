@@ -18,11 +18,11 @@ from scripts.build_product_poi_catalog import (
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 FIXTURE_ROOT = REPOSITORY_ROOT / "configs/product_poi_catalogs/california_coast_demo"
-EXPECTED_CATALOG_SHA256 = "1456b6f4783dc8a1e7b0b61a9d3ebc03c7ae2447363336273808ee8e49a50ec3"
+EXPECTED_CATALOG_SHA256 = "d6a73b52c90c4f6a562cd9eea8ef6c8e8b950f89f627c6ed37a6a11e835a9a13"
 
 SOURCE_HASHES = {
     "runs/california-coast-product-demo-v2/manifest.json": (
-        "57750ada13bbfb79a91eb9f5b4af8a022eb58e94b1565578720fda02c08cc9ba"
+        "69fce39a56a2726aae5a678ca58a9ab4dd8f715de6a512854fd20e9f34af14b9"
     ),
     (
         "runs/california-coast-product-demo-v2/alternatives/"
@@ -30,22 +30,22 @@ SOURCE_HASHES = {
     ): "26c760edc833913879c012e97f2f4ddccf49115cec43a98b692a02bb7f3f9ce6",
     (
         "runs/california-coast-product-demo-v2/alternatives/w2_weather_recommended_v2/plans/plan_f5ee52459659dcb5.json"
-    ): "46ec1ec1686c72afacaf4099350b3726b376923b96f272b720f6022b971ba476",
+    ): "4b4b81f52eb27020c0c5a7e847fbc78a9f20c6f86b01a7b8909189a07ffbe4fc",
     (
         "runs/california-coast-product-demo-v2/alternatives/"
-        "w2_weather_recommended_v2/evaluations/cert_22c4b9fb2dcbbe54.json"
-    ): "f37bb345790dbe868880246cca45c9ef151b98128e6a4f546892d59c4fcc8520",
+        "w2_weather_recommended_v2/evaluations/cert_780d7ed774bdfbb4.json"
+    ): "4c93c01d5999350a6cfed99028f32dac9fff78266b779e5650f2b5f04d507aa6",
     (
         "runs/california-coast-product-demo-v2/alternatives/"
         "w2_weather_low_driving_v2/requests/w2_weather_low_driving_v2.json"
     ): "675c406eb81c4ec548390932d18976c585e979cac9aa0c78da71e4235c53cf7b",
     (
         "runs/california-coast-product-demo-v2/alternatives/w2_weather_low_driving_v2/plans/plan_8aa919c8323dbac0.json"
-    ): "bfa85e93d0d187f6a26d8ae8a27a1689cae852c8bc9ca186985cea53b715732f",
+    ): "f78f85f368c78c79747ee38a9ac95cfcb75250e9985cb23c2dfd05cda62d1cdc",
     (
         "runs/california-coast-product-demo-v2/alternatives/"
-        "w2_weather_low_driving_v2/evaluations/cert_5a6deef4c159d346.json"
-    ): "3e86c3a4be736caa47862123e8ec9a7f6e44c912bff32810e5fea349dff6727f",
+        "w2_weather_low_driving_v2/evaluations/cert_9aaf0a0fe9f9e6c0.json"
+    ): "3f3e64d4e41ad668eaf4acc27557ffe685d1e491dd28878876be1fe303121581",
     "runs/e3ux-weather-repair-demo-v6/routing/route_matrix_68ab535465b06808.json": (
         "6f3b5b8eda1a9f73e28b6404ef15126086dbd7861c683790af6f6e87b41b4677"
     ),
@@ -156,8 +156,8 @@ def test_sources_keep_artifact_roles_and_do_not_invent_external_metadata() -> No
 
     assert set(sources) == {
         "bixby_candidate_request_w2",
-        "registered_certificate_5a6deef4c159d346",
-        "registered_certificate_22c4b9fb2dcbbe54",
+        "registered_certificate_9aaf0a0fe9f9e6c0",
+        "registered_certificate_780d7ed774bdfbb4",
         "registered_child_plan_8aa919c8323dbac0",
         "registered_child_plan_f5ee52459659dcb5",
         "route_matrix_68ab535465b06808",

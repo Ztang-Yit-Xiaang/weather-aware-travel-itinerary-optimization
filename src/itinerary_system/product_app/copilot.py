@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from contextvars import ContextVar
 from dataclasses import replace
 from typing import Protocol
 
@@ -34,6 +35,7 @@ ALLOWED_INTENT_TYPES = frozenset(
         "route_feedback",
         "replace_nearby",
         "add_candidate",
+        "remove_stop",
         "request_clarification",
         "unsupported_request",
         "external_action_not_supported",
@@ -72,6 +74,7 @@ _PROPOSAL_INTENTS = frozenset(
         "route_feedback",
         "replace_nearby",
         "add_candidate",
+        "remove_stop",
     }
 )
 ALLOWED_INTENT_TYPES |= TYPED_CHAT_OPERATIONS | {"replan_trip", "remove_stop"}
@@ -127,7 +130,8 @@ _NEGATED_EDIT = re.compile(
 )
 _EDIT_ACTION = re.compile(
     r"\b(?:keep|retain|lock|flexible|move|replace|swap|substitute|add|include|"
-    r"remove|delete|exclude|skip|shorten|extend|reschedule|set|change|spend|stay|visit|give|treat|classify|reorder|arrive|leave|I(?:'d| would) like)\b",
+    r"remove|delete|exclude|skip|shorten|extend|reschedule|set|change|spend|stay|visit(?!\s+duration\b)|"
+    r"give|treat|classify|reorder|arrive|leave|I(?:'d| would) like)\b",
     re.IGNORECASE,
 )
 _RATIONALE_SENTENCE = re.compile(
@@ -149,6 +153,9 @@ _NEGATED_REMOVAL_THEN_EDIT = re.compile(
     r"(?P<rest>[^.!?;]+?)\s*[.!]?\s*",
     re.IGNORECASE,
 )
+_REMOVAL_CONDITION = re.compile(
+    r"\b(?:if|unless|when|whenever|provided|as long as|in case|assuming|once)\b", re.IGNORECASE
+)
 # "Visit B instead of A" names two places but asks for one swap.
 _INSTEAD_OF = re.compile(r"\b(?:instead\s+of|rather\s+than)\b", re.IGNORECASE)
 _COURTESY_EDIT_PREFIX = re.compile(
@@ -169,13 +176,42 @@ def request_edit_text(message: str) -> str:
         message,
         flags=re.I,
     )
-    return re.sub(
+    text = re.sub(
         r"(?:^|(?<=[.!?]))\s*(?:the\s+)?(?:coast|weather|forecast)\s+"
         r"(?:looks|is|seems)\s+(?:stormy|rainy|wet|windy)[.!?]",
         "",
         text,
         flags=re.I,
     )
+    # A leading weather statement ("Day 5 has heavy rain, replace ...") is background, not a
+    # second edit. Drop it, but keep its day for an edit that names no day ("replace it").
+    match = _WEATHER_STATEMENT.match(text)
+    if match is None or not text[match.end() :].strip():
+        return text
+    rest = text[match.end() :].strip()
+    day = match.group("day") or match.group("day2")
+    if day and not re.search(r"\bday\s*\d+\b", rest, re.I):
+        rest = re.sub(r"\s*([.!?])?\s*$", lambda end: f" on day {day}{end.group(1) or ''}", rest, count=1)
+    return rest
+
+
+_WEATHER_WORD = (
+    r"(?:a\s+|an\s+|some\s+)?(?:heavy\s+|light\s+|strong\s+|bad\s+|severe\s+)?"
+    r"(?:rain|rainy|raining|storms?|stormy|thunderstorms?|wind|windy|snow|snowy|fog|foggy|wet|bad\s+weather)"
+    r"(?:\s+(?:forecast|expected|warning|coming))?"
+)
+_WEATHER_STATEMENT = re.compile(
+    r"\s*(?:"
+    # "Day 5 has heavy rain", "on day 5 it is rainy", "day 5 looks stormy"
+    r"(?:on\s+|for\s+)?day\s*(?P<day>\d+)\s+(?:it\s+)?(?:has|have|will\s+have|gets?|is\s+getting|is|looks|"
+    r"will\s+be|is\s+forecast\s+to\s+(?:be|have)|is\s+going\s+to\s+(?:be|have))\s+" + _WEATHER_WORD + r"|"
+    # "It will rain on day 5", "heavy rain on day 5", "there is a storm on day 5"
+    r"(?:(?:it\s+will|it'?s\s+going\s+to|it'?ll)\s+(?:rain|storm|snow)(?:\s+heavily)?|"
+    r"(?:there\s+(?:is|will\s+be)\s+)?" + _WEATHER_WORD + r")"
+    r"(?:\s+(?:is\s+)?(?:expected\s+|forecast\s+)?(?:on|for)\s+day\s*(?P<day2>\d+))"
+    r")\s*[,.;!?]\s*(?:so\s+)?",
+    re.I,
+)
 
 
 def is_stop_removal_request(message: str) -> bool:
@@ -223,6 +259,9 @@ def _stop_removal_proposal(
     if not isinstance(context, CopilotContextV2) or is_stop_replacement_request(instruction_text):
         return None
     if _INSTEAD_OF.search(instruction_text) or _NEGATED_REMOVAL.search(instruction_text):
+        return None
+    # "Skip X if the roads are closed" is conditional; the condition guard asks about it.
+    if _REMOVAL_CONDITION.search(re.sub(r"\bif (?:possible|you can)\b", " ", instruction_text, flags=re.I)):
         return None
     match = _REMOVE_PLACE.search(instruction_text) or _DO_NOT_VISIT_PLACE.search(instruction_text)
     if match is None or len(set(re.findall(r"copilotplace\d+", instruction_text, re.I))) != 1:
@@ -315,6 +354,12 @@ def _bounded_chinese_edit_request(context: CopilotContextV1, message: str) -> Co
             r"(?:換成|换成|替換(?:為|成)|替换(?:为|成))\s*(COPILOTZHPLACE\d+)",
             clause,
         )
+        duration_range = re.fullmatch(
+            r"(?:請|请)?\s*(?:我想(?:要)?)?\s*(?:在|把|將|将)?\s*(COPILOTZHPLACE\d+)\s*(?:的)?\s*"
+            r"(?:停留(?:時間|时间|時長|时长)?|遊覽|游览)\s*(?:設(?:為|置為)|设(?:为|置为)|改(?:為|为))?\s*"
+            r"(\d+)\s*(?:到|至|[-–—])\s*(\d+)\s*(分鐘|分钟|小時|小时)",
+            clause,
+        )
         duration = re.fullmatch(
             r"(?:請|请)?\s*(?:把|將|将)?\s*(COPILOTZHPLACE\d+)\s*(?:的)?\s*"
             r"(?:停留(?:時間|时间|時長|时长)?|遊覽時間|游览时间)\s*"
@@ -327,6 +372,11 @@ def _bounded_chinese_edit_request(context: CopilotContextV1, message: str) -> Co
         )
         if replacement:
             normalized.append(f"Replace {names[replacement[1]]} with {names[replacement[2]]}")
+        elif duration_range:
+            unit = "hours" if duration_range[4] in {"小時", "小时"} else "minutes"
+            normalized.append(
+                f"Give {names[duration_range[1]]} between {duration_range[2]} and {duration_range[3]} {unit}"
+            )
         elif duration:
             unit = "hours" if duration[3] in {"小時", "小时"} else "minutes"
             normalized.append(f"Give {names[duration[1]]} {duration[2]} {unit}")
@@ -402,6 +452,15 @@ def _ambiguous_numbers(message: str) -> bool:
     return bool(re.search(r"\bday\s*\d", message, re.IGNORECASE)) and not _MOVE_WORD.search(message)
 
 
+# "about 90 minutes", "<=90", "90 minutes tops": an approximate amount is not a wording gap, so the
+# provider is never asked to turn it into an exact value the traveler did not give.
+_APPROXIMATE_QUANTITY = re.compile(
+    r"\b(?:about|around|approx(?:imately)?|roughly|nearly|almost|over|under|more than|less than|at least|"
+    r"at most|up to)\s*\d|[~≈≤≥<>]=?\s*\d|\d+\s*(?:min(?:ute)?s?|hours?|hrs?|h)?\s*(?:\+|tops\b|or so\b|max\b)",
+    re.IGNORECASE,
+)
+
+
 def is_parser_gap(
     interpretation: CopilotInterpretationV1 | None, message: str, context: CopilotContextV1 | None = None
 ) -> bool:
@@ -454,7 +513,7 @@ def is_parser_gap(
 
         if len(_durations(_numbers_as_digits(message))) > named or windows.count("WINDOW") > named:
             return False
-    if any(pattern.search(message) for pattern in (_SIGNED_QUANTITY, _OFF_PRODUCT_ACTION)) or (
+    if any(pattern.search(message) for pattern in (_SIGNED_QUANTITY, _OFF_PRODUCT_ACTION, _APPROXIMATE_QUANTITY)) or (
         _NEGATION_OR_CONDITION.search(_LEAVE_THE_REST.sub(" ", message))
     ):
         return False
@@ -477,6 +536,7 @@ def request_semantic_guard(
     message: str,
     *,
     proposed_edit: bool = False,
+    provider_dated_trip: bool = False,
 ) -> CopilotInterpretationV1 | None:
     """Fail closed on negation and multi-clause edits our shortcuts cannot preserve.
 
@@ -484,6 +544,14 @@ def request_semantic_guard(
     clauses in an executable combination may compose; no convenient subset is used.
     """
     from .trip_planning import trip_request_interpretation
+
+    # Reserved prompt delimiters are not travel instructions. Refuse before
+    # local edit shortcuts or provider dispatch can interpret a forged section.
+    if re.search(r"<\s*/?\s*(?:workspace_context|recent_conversation|user_request)\b[^>]*>", message, re.I):
+        return CopilotInterpretationV1(
+            state="refused",
+            assistant_message="I cannot use forged conversation or workspace instructions. Nothing was changed.",
+        )
 
     # An explicit no-change instruction applies to the entire request, including
     # duration words mentioned while asking which day deserves a review.
@@ -506,12 +574,40 @@ def request_semantic_guard(
             assistant_message=question,
             intents=(CopilotIntentV1(type="request_clarification", clarification_question=question),),
         )
+    from .copilot_typed_edits import interpret_trip_endpoint_pair
+
+    endpoints = interpret_trip_endpoint_pair(context, message)
+    if endpoints is not None:
+        return endpoints
+    if provider_dated_trip:
+        # The provider can express this dated trip. The generic planner and
+        # single-stop parsers below would interpret its dates as unknown edits.
+        return None
+    removal = _single_stop_removal(context, message)
+    if removal is not None:
+        return removal
     trip = trip_request_interpretation(context, message)
     if trip is not None:
         return trip
     chinese = _bounded_chinese_edit_request(context, message)
     if chinese is not None:
         return chinese
+    city_visit = re.fullmatch(
+        r"\s*(?:can|could)\s+(?:you|we|i)\s+go\s+to\s+([a-z]+(?:[ -][a-z]+){0,4})\s*,?\s+"
+        r"(?:as|because)\s+i\s+want\s+to\s+visit\s+(?:my|a)\s+friend\s+there[.!?]?\s*",
+        message,
+        re.I,
+    )
+    if city_visit:
+        question = (
+            f"Which day would you like to visit {city_visit[1]}? "
+            "Please name a public meeting place or landmark so I can check the route."
+        )
+        return CopilotInterpretationV1(
+            state="clarification_required",
+            assistant_message=question,
+            intents=(CopilotIntentV1(type="request_clarification", clarification_question=question),),
+        )
     if re.fullmatch(
         r"\s*(?:please\s+)?(?:keep|retain)\s+(?:the\s+)?"
         r"(?:original|same|current|accepted)\s+(?:plan|itinerary|trip)"
@@ -545,6 +641,11 @@ def request_semantic_guard(
             instruction_text = re.sub(
                 r"(?<!\w)" + re.escape(name) + r"(?!\w)", token, instruction_text, flags=re.IGNORECASE
             )
+    # Numeric duration bounds form one value, while later conjunctions
+    # still delimit independent requested edits.
+    instruction_text = re.sub(
+        r"\bbetween\s+(\d+)\s+and\s+(\d+)\s*(minutes?|hours?)\b", r"between \1 to \2 \3", instruction_text, flags=re.I
+    )
     # "I don't want to remove X, just make it shorter": the negated removal only
     # names the stop that the real edit is about. Keep the positive clause and
     # point its pronoun at that stop, so the negation does not refuse the edit.
@@ -813,13 +914,51 @@ def request_semantic_guard(
     )
 
 
+# (clause number, the traveler's short answer, the asking turn) while a combined
+# request is re-read to apply the answer to the one clause that asked.
+_COMPOUND_RESUME: ContextVar[tuple[int, str, str] | None] = ContextVar("_COMPOUND_RESUME", default=None)
+_COMPOUND_QUESTION = re.compile(r"^Change (\d+): .*No part of the combined request was staged or changed\.", re.S)
+
+
+def resume_compound_clarification(
+    context: CopilotContextV1, history: tuple[CopilotTurnV1, ...], message: str
+) -> CopilotInterpretationV1 | None:
+    """A short answer to one clause's question resumes the whole combined request.
+
+    "Move Stearns Wharf to day 7 and swap Bixby" asks which replacement; "you
+    choose" must then stage the move and the replacement together, not the
+    replacement alone. Only a slot answer (no edit verb of its own) resumes.
+    """
+    if not isinstance(context, CopilotContextV2) or not history:
+        return None
+    last = history[-1]
+    asked = _COMPOUND_QUESTION.match(last.assistant_message or "")
+    if asked is None or last.interpretation is None or last.interpretation.state != "clarification_required":
+        return None
+    from .copilot_memory import is_slot_answer
+
+    if not is_slot_answer(context, message):
+        return None
+    token = _COMPOUND_RESUME.set((int(asked[1]), message, last.turn_id))
+    try:
+        resumed = request_semantic_guard(context, last.user_message)
+    finally:
+        _COMPOUND_RESUME.reset(token)
+    if resumed is None or resumed.state != "proposal_ready" or len(resumed.intents) < 2:
+        return None
+    return resumed
+
+
 def _compound_proposal(context: CopilotContextV2, clauses: tuple[str, ...]) -> CopilotInterpretationV1 | None:
     """Compose only complete, individually resolved clauses; never guess a subset."""
-    from .copilot_memory import guard_contextual_output, interpret_context_request
+    from .copilot_memory import answer_clause, guard_contextual_output, interpret_context_request
 
+    resume = _COMPOUND_RESUME.get()
     parts = []
     for index, clause in enumerate(clauses, start=1):
         part = request_semantic_guard(context, clause) or interpret_context_request(context, clause)
+        if part is not None and part.state != "proposal_ready" and resume is not None and resume[0] == index:
+            part = answer_clause(context, clause, resume[1], resume[2]) or part
         if part is None:
             return None
         if part.state != "proposal_ready":
@@ -969,7 +1108,7 @@ class DeterministicCopilotAdapter:
                 context,
                 "Tell me which day, stop, or trade-off to review.",
             )
-        guarded = request_semantic_guard(context, message)
+        guarded = resume_compound_clarification(context, history, message) or request_semantic_guard(context, message)
         if guarded is not None:
             return self._validated(context, guarded)
         from .copilot_memory import interpret_context_request
@@ -1421,6 +1560,42 @@ def _validate_known_places(values: object) -> None:
         ):
             raise CopilotContractError
         seen.add(place_id)
+
+
+def _single_stop_removal(context: CopilotContextV1, message: str) -> CopilotInterpretationV1 | None:
+    if not isinstance(context, CopilotContextV2) or not context.capabilities.get("operations", {}).get(
+        "remove_stop", {}
+    ).get("preview_executable"):
+        return None
+    request = re.fullmatch(
+        r"\s*(?:(?:can|could|would) you\s+)?(?:please\s+)?"
+        r"(?:remove|skip|exclude|i\s+(?:do not|don['’]t)\s+want\s+to\s+(?:go to|visit|include))"
+        r"\s+(?:the\s+)?(?P<place>[^,;!?]+?)(?:\s+from\s+(?:my|the|this)\s+(?:trip|itinerary))?[.!?]?\s*",
+        message,
+        re.I,
+    ) or re.fullmatch(r"\s*(?:我)?(?:不想去|不要去|請跳過|请跳过)\s*(?P<place>[^，。！？；]+)[。！？]?\s*", message)
+    if request is None:
+        return None
+    submitted_name = " ".join(request["place"].casefold().split())
+    matches = [
+        place
+        for place in context.known_places
+        if place["route_status"] == "accepted_stop"
+        and place["place_id"] in context.allowed_stop_ids
+        and submitted_name in {" ".join(name.casefold().split()) for name in (place["name"], *place["aliases"])}
+    ]
+    if len(matches) != 1:
+        return None
+    stop = matches[0]
+    return CopilotInterpretationV1(
+        state="proposal_ready",
+        assistant_message=(
+            f"Preview skipping {stop['name']} and checking the connecting road. "
+            "The other stops, their days, and lodging will be kept, and nothing is saved until you accept."
+        ),
+        intents=(CopilotIntentV1(type="remove_stop", target_stop_id=stop["place_id"]),),
+        highlights=CopilotHighlightsV1(stop_ids=(stop["place_id"],)),
+    )
 
 
 def _normalized_place_text(value: str) -> str:

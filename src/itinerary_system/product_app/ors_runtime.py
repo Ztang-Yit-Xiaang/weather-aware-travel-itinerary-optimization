@@ -375,10 +375,12 @@ class ORSRuntimeRoutingService:
                         continue
                     if not isinstance(record, Mapping):
                         raise RuntimeRoutingError("routing_response_invalid")
-                    snap = max(
-                        _number(record.get("snapped_distance")),
-                        _snap_distance(point, _location(record.get("location"))),
-                    )
+                    displacement = _snap_distance(point, _location(record.get("location")))
+                    # ORS can omit the zero snap distance when the coordinates match exactly.
+                    if "snapped_distance" not in record and displacement == 0:
+                        snap = 0.0
+                    else:
+                        snap = max(_number(record.get("snapped_distance")), displacement)
                     if snap > self.thresholds.warning_max_m:
                         raise RuntimeRoutingError("table_endpoint_snap_too_far")
                 endpoints.append(present)
@@ -464,7 +466,7 @@ class ORSRuntimeRoutingService:
                         headers={
                             "Authorization": self._api_key,
                             "Content-Type": "application/json",
-                            "Accept": "application/json",
+                            "Accept": "application/geo+json" if path.endswith("/geojson") else "application/json",
                         },
                         timeout_seconds=self.timeout_seconds,
                         max_response_bytes=self.max_response_bytes,

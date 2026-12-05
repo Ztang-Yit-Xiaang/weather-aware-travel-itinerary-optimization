@@ -19,9 +19,11 @@ pytest.importorskip("playwright.sync_api")
 from test_e2e1_live_copilot_chat import (
     CHROME,
     _capture_ready,
+    _hide_interest_layer,
     _http_record,
     _independent_geometry_hash,
     _map_ack,
+    _open_visit_details,
     _preserve_browser_evidence,
     _write_json,
     expect,
@@ -232,6 +234,7 @@ def test_browser_candidate_day_readiness_in_original_and_accepted_child(tmp_path
             with page.expect_response(lambda response: response.url.endswith("/draft/impact-preview")):
                 page.locator(f'.day-card[data-day="{day}"]').click()
             page.locator("#map-edit-button").click()
+            _open_visit_details(page)
             page.locator("#inspect-edit-stop").click()
             expect(page.locator("#map-edit-dialog")).to_be_visible()
             shortcuts = page.locator(".legacy-edit-controls")
@@ -272,8 +275,10 @@ def test_browser_candidate_day_readiness_in_original_and_accepted_child(tmp_path
             expect(page.locator("#map-context-title")).to_contain_text("Pfeiffer")
             page.locator("#map-edit-button").click()
             expect(page.locator("#prepare-replacement-candidates")).to_be_enabled()
+            _open_visit_details(page)
             page.locator("#prepare-replacement-candidates").click()
             preparation = page.evaluate("window.__poiControlEvents")
+            _hide_interest_layer(page)
             details = page.locator(".textual-map-alternative")
             if details.get_attribute("open") is None:
                 details.locator(":scope > summary").click()
@@ -391,6 +396,7 @@ def test_browser_candidate_day_readiness_in_original_and_accepted_child(tmp_path
                 page.locator(f'[data-geo-stop="{PFEIFFER}"]').click()
             stop_events = page.evaluate("window.__poiControlEvents")
             expect(page.locator("#prepare-replacement-candidates")).to_be_enabled()
+            _open_visit_details(page)
             page.locator("#prepare-replacement-candidates").click()
             reentry_preparation = page.evaluate("window.__poiControlEvents")
             if details.get_attribute("open") is None:

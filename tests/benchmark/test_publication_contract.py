@@ -3,6 +3,7 @@ from __future__ import annotations
 import pytest
 
 from itinerary_system.benchmark.publication import (
+    EXTENDED_PUBLICATION_METHOD_IDS,
     REQUIRED_PUBLICATION_METHOD_IDS,
     publication_method_set_findings,
     publication_readiness,
@@ -15,6 +16,9 @@ def test_publication_method_contract_requires_all_four_distinct_methods():
         require_publication_method_set(("full_reoptimization",))
 
     require_publication_method_set(REQUIRED_PUBLICATION_METHOD_IDS)
+    four = publication_method_set_findings(REQUIRED_PUBLICATION_METHOD_IDS)
+    assert four["method_set"] == "four"
+    assert four["required_method_ids"] == list(REQUIRED_PUBLICATION_METHOD_IDS)
     findings = publication_method_set_findings((*REQUIRED_PUBLICATION_METHOD_IDS, "full_reoptimization"))
 
     assert findings["complete"] is False
@@ -142,3 +146,65 @@ def test_publication_readiness_rejects_missing_route_source_bundle_lineage():
 
     assert readiness["route_source_bundle_consistency_complete"] is False
     assert readiness["publication_ready"] is False
+
+
+def test_publication_contract_accepts_extended_set_in_any_order():
+    require_publication_method_set(reversed(EXTENDED_PUBLICATION_METHOD_IDS))
+    findings = publication_method_set_findings(EXTENDED_PUBLICATION_METHOD_IDS)
+    assert findings["complete"] is True
+    assert findings["method_set"] == "five"
+    assert findings["required_method_ids"] == list(EXTENDED_PUBLICATION_METHOD_IDS)
+
+
+def test_publication_contract_rejects_unexpected_fifth_method():
+    methods = (*REQUIRED_PUBLICATION_METHOD_IDS, "unknown_method")
+    with pytest.raises(ValueError, match="unexpected methods"):
+        require_publication_method_set(methods)
+    findings = publication_method_set_findings(methods)
+    assert findings["method_set"] == "invalid"
+    assert findings["missing_method_ids"] == []
+    assert findings["unexpected_method_ids"] == ["unknown_method"]
+
+
+def test_publication_contract_rejects_incomplete_extended_set():
+    methods = EXTENDED_PUBLICATION_METHOD_IDS[1:]
+    with pytest.raises(ValueError, match="missing required methods"):
+        require_publication_method_set(methods)
+    findings = publication_method_set_findings(methods)
+    assert findings["method_set"] == "invalid"
+    assert findings["required_method_ids"] == list(EXTENDED_PUBLICATION_METHOD_IDS)
+    assert findings["missing_method_ids"] == ["context_blind_solver"]
+
+
+def test_publication_contract_rejects_duplicate_ids_in_both_sets():
+    for required in (REQUIRED_PUBLICATION_METHOD_IDS, EXTENDED_PUBLICATION_METHOD_IDS):
+        methods = (*required, required[-1])
+        with pytest.raises(ValueError, match="duplicate benchmark method IDs"):
+            require_publication_method_set(methods)
+        findings = publication_method_set_findings(methods)
+        assert findings["complete"] is False
+        assert findings["method_set"] == "invalid"
+        assert findings["duplicate_method_ids"] == [required[-1]]
+
+
+def test_extended_publication_readiness_requires_fifth_method_run():
+    records = [
+        {
+            "scenario_id": "scenario_1",
+            "method_id": method_id,
+            "status": "completed",
+            "benchmark_ranking_eligible": True,
+            "benchmark_method_provenance_valid": True,
+            "quality_route_validated": True,
+            "benchmark_route_matrix_hash": "shared_hash",
+            "benchmark_route_source_bundle_id": "shared_bundle",
+        }
+        for method_id in EXTENDED_PUBLICATION_METHOD_IDS
+    ]
+    missing = publication_readiness(EXTENDED_PUBLICATION_METHOD_IDS, records[:-1])
+    assert missing["method_set"] == "five"
+    assert missing["method_run_coverage_complete"] is False
+    assert missing["publication_ready"] is False
+    complete = publication_readiness(EXTENDED_PUBLICATION_METHOD_IDS, records)
+    assert complete["method_run_coverage_complete"] is True
+    assert complete["publication_ready"] is True

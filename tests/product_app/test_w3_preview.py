@@ -71,7 +71,7 @@ def test_exact_registered_replacement_compiles_to_its_own_evaluated_child(
 
 
 def test_regenerated_recommended_replacement_is_consistent_and_previews() -> None:
-    # The regenerated demo v2 package (cert_22c4b9fb2dcbbe54) records Bixby's
+    # The regenerated demo v2 package (cert_780d7ed774bdfbb4) records Bixby's
     # stop order consistently with its day order, so the registered replacement
     # matches the pipeline. A damaged frozen artifact is still rejected; see
     # the damaged-certificate test below.
@@ -359,8 +359,8 @@ def test_service_preview_binds_revision_and_draft_without_mutating_artifacts_or_
     assert len(proposal["draft_content_hash"]) == 16
     assert proposal["parent_plan_id"] == PARENT_ID
     assert proposal["child_plan_id"] == LOW_DRIVING_ID
-    assert proposal["certificate_id"] == "cert_5a6deef4c159d346"
-    assert proposal["diff_id"] == "diff_ea97896a586cb3af"
+    assert proposal["certificate_id"] == "cert_9aaf0a0fe9f9e6c0"
+    assert proposal["diff_id"] == "diff_dceb4919943862bd"
     assert proposal["repair"]["result"].endswith("Sea Center.")
     assert proposal["route_validation"]["road_validated_leg_count"] == 16
     assert proposal["geography_plan"]["plan_id"] == LOW_DRIVING_ID

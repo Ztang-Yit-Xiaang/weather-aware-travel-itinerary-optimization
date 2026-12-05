@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+from calendar import month_name
+from datetime import date
 from decimal import Decimal
 from typing import Any, Literal
 
@@ -11,6 +13,11 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from .models import CopilotContextV2, CopilotIntentV1, CopilotIntentV2, CopilotInterpretationV1, CopilotInterpretationV2
 
 TRIP_REPLAN = "replan_trip"
+BIXBY = "bixby_creek_bridge_viewpoint"
+POINT_LOBOS = "point_lobos_state_natural_reserve"
+_DATE_RANGE_JOINER = r"(?:[-–—]|至|到|\b(?:through|to)\b)"
+_MONTH_NUMBERS = {alias.lower(): number for number, name in enumerate(month_name) if name for alias in (name, name[:3])}
+_MONTH_NAMES = "|".join(sorted(_MONTH_NUMBERS, key=len, reverse=True))
 CITY_ANCHORS = {
     "San Francisco": "san_francisco_international_airport",
     "Los Angeles": "los_angeles_international_airport",
@@ -29,8 +36,8 @@ PLACE_ALIASES = {
     "kings_canyon_national_park": ("Kings Canyon", "國王峽谷", "国王峡谷"),
     "yosemite_national_park": ("Yosemite", "優勝美地", "优胜美地"),
     "sequoia_national_park": ("Sequoia", "紅杉國家公園", "红杉国家公园"),
-    "bixby_creek_bridge_viewpoint": ("Bixby", "比克斯比大橋", "比克斯比大桥"),
-    "point_lobos_state_natural_reserve": ("Point Lobos", "羅伯斯角", "罗伯斯角"),
+    BIXBY: ("Bixby", "比克斯比大橋", "比克斯比大桥"),
+    POINT_LOBOS: ("Point Lobos", "羅伯斯角", "罗伯斯角"),
     "pfeiffer_big_sur_state_park": ("Pfeiffer Big Sur",),
 }
 TRIP_PLACE_IDS = frozenset(PLACE_ALIASES) | {
@@ -78,6 +85,103 @@ class YosemiteExtensionParameters(TripPlanParameters):
         return self
 
 
+class DatedBigSurParameters(TripPlanParameters):
+    start_date: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
+
+    @model_validator(mode="after")
+    def dated_route_only(self):
+        start = date.fromisoformat(self.start_date)
+        if start.year < 2026 or start.year > 2099:
+            raise ValueError("trip_planning_start_date_invalid")
+        if self.avoid_regions != ["big_sur"] or self.excluded_place_ids != [BIXBY] or self.coastal or self.start_city:
+            raise ValueError("trip_planning_dated_route_unsupported")
+        return self
+
+
+def is_dated_big_sur_request(message: str) -> bool:
+    return bool(
+        re.search(r"\bBixby\b", message, re.I)
+        and re.search(r"\bPoint\s+Lobos\b", message, re.I)
+        and re.search(
+            rf"\d{{4}}|\d{{1,2}}/\d{{1,2}}|\d{{1,2}}\s*月\s*\d{{1,2}}|\b(?:{_MONTH_NAMES})\.?\s+\d", message, re.I
+        )
+        and not re.search(
+            r"\b(?:budget|wheelchair|accessible|if|unless|book|cancel|charge|purchase|pay)\b|預算|预算|無障礙|无障碍|如果|假如|除非|取消|付費|付费",
+            message,
+            re.I,
+        )
+    )
+
+
+def dated_big_sur_dates(message: str) -> tuple[date, date | None] | None:
+    """Read a single departure date or one explicit, unambiguous date range."""
+    matches = list(
+        re.finditer(
+            r"(?<!\d)(?P<iso>\d{4}-\d{2}-\d{2})(?!\d)"
+            r"|(?<!\d)(?P<zh_year>\d{4})\s*年\s*(?P<zh_month>\d{1,2})\s*月\s*(?P<zh_day>\d{1,2})(?!\d)(?:\s*日)?"
+            rf"|(?<!\w)(?:(?P<slash_month>\d{{1,2}})/|(?P<month_name>{_MONTH_NAMES})\.?\s+)"
+            rf"(?P<day>\d{{1,2}})(?:\s*{_DATE_RANGE_JOINER}\s*(?P<short_end>\d{{1,2}}))?"
+            r"\s*[,，(（]?\s*(?P<year>\d{4})(?!\d)[)）]?",
+            message,
+            re.I,
+        )
+    )
+    if not 1 <= len(matches) <= 2:
+        return None
+    first, last = matches[0], matches[-1]
+    if len(matches) == 2 and (
+        first["short_end"]
+        or last["short_end"]
+        or not re.fullmatch(rf"\s*{_DATE_RANGE_JOINER}\s*", message[first.end() : last.start()], re.I)
+    ):
+        return None
+    # A preceding alternative or range endpoint without its own year cannot
+    # be silently dropped just because the later endpoint is a complete date.
+    if re.search(rf"\d(?:\s*日)?\s*(?:{_DATE_RANGE_JOINER}|\bor\b|或)\s*$", message[: first.start()], re.I):
+        return None
+
+    tail = message[last.end() :]
+    short_end = re.match(rf"\s*{_DATE_RANGE_JOINER}\s*(\d{{1,2}})(?!\d)(?:\s*日)?(?!\s*[月/-])", tail, re.I)
+    if short_end and (len(matches) == 2 or first["short_end"]):
+        return None
+    if short_end:
+        tail = tail[short_end.end() :]
+    if re.match(rf"\s*[,，]?\s*(?:{_DATE_RANGE_JOINER}|\bor\b|或)\s*(?:\d|(?:{_MONTH_NAMES})\b|$)", tail, re.I):
+        return None
+
+    try:
+        dates = []
+        for match in matches:
+            if match["iso"]:
+                dates.append(date.fromisoformat(match["iso"]))
+            elif match["zh_year"]:
+                dates.append(date(int(match["zh_year"]), int(match["zh_month"]), int(match["zh_day"])))
+            else:
+                month = (
+                    _MONTH_NUMBERS[match["month_name"].lower()] if match["month_name"] else int(match["slash_month"])
+                )
+                dates.append(date(int(match["year"]), month, int(match["day"])))
+        start = dates[0]
+        end_day = first["short_end"] or (short_end[1] if short_end else None)
+        end = dates[1] if len(dates) == 2 else None
+        if end_day is not None:
+            end = start.replace(day=int(end_day))
+        return start, end
+    except ValueError:
+        return None
+
+
+def dated_big_sur_day_counts(message: str) -> set[int | None]:
+    """Read stated trip lengths without treating 'Day 5' or '第 5 天' as lengths."""
+    matches = re.finditer(
+        r"(第\s*)?(?:\b(\d{1,3}|one|two|three|four|five|six|seven|eight|nine|ten|fourteen|twenty-one)\b(?:\s+|-)days?\b"
+        r"|(?<![\d一二兩两三四五六七八九十])(\d{1,3}|[一二兩两三四五六七八九十]{1,3})\s*天)",
+        message,
+        re.I,
+    )
+    return {_number(match[2] or match[3]) for match in matches if not match[1]}
+
+
 class IndividualizedTripParameters(TripPlanParameters):
     total_days: int = Field(ge=1, le=21)
     pace: Literal["relaxed", "balanced", "active"] = "balanced"
@@ -102,6 +206,8 @@ def trip_day_count(parameters, parent):
 
 
 def resolve_trip_profile(requested, baseline, *, parent=None):
+    if isinstance(requested, DatedBigSurParameters):
+        return requested
     previous = baseline.get("effective_parameters", baseline.get("parameters", {}))
     if not isinstance(requested, IndividualizedTripParameters):
         updates = (["coastal"] if requested.coastal else []) + (
@@ -189,7 +295,9 @@ def validate_trip_parameters(parameters: Any) -> TripPlanParameters:
     if type(parameters) is not dict:
         raise ValueError("trip_planning_parameters_invalid")
     model = (
-        YosemiteExtensionParameters
+        DatedBigSurParameters
+        if "start_date" in parameters
+        else YosemiteExtensionParameters
         if "additional_yosemite_days" in parameters
         else IndividualizedTripParameters
         if "total_days" in parameters
@@ -201,6 +309,78 @@ def validate_trip_parameters(parameters: Any) -> TripPlanParameters:
     return parsed
 
 
+def _reported_big_sur_closure(context: CopilotContextV2, message: str) -> CopilotInterpretationV1 | None:
+    """Resolve a reported closure with an explicit exception to stop preservation."""
+    request = re.fullmatch(
+        r"\s*(?:我們|我们)?\s*到\s*Big\s+Sur\s*(?:的)?那天\s*(?:遇到|碰到)\s*(?:封路|道路封閉|道路封闭)[。.!！]\s*"
+        r"(?:請|请)?\s*保留\s*(Pfeiffer\s+Big\s+Sur(?:\s+State\s+Park)?|Bixby(?:\s+Creek\s+Bridge(?:\s+Viewpoint)?)?)"
+        r"\s*(?:以外|之外)\s*(?:其他)?\s*(?:已[訂订]好的|已安排的|所有)\s*(?:停靠點|停靠点|景點|景点)[，,]\s*"
+        r"避[開开]\s*封[閉闭]路段[，,]\s*(?:給我|给我|找)\s*(?:一條|一条)?\s*(?:可以開的|可以开的|可行的)\s*替代路[線线][。.!！]?\s*",
+        message,
+        re.I,
+    )
+    if request is None:
+        return None
+
+    from .official_travel import OFFICIAL_URLS
+
+    bixby = BIXBY
+    pfeiffer = "pfeiffer_big_sur_state_park"
+    exception = pfeiffer if request[1].casefold().startswith("pfeiffer") else bixby
+    stops = set(context.allowed_stop_ids)
+    protected = stops - {exception}
+    conflict = next((stop for stop in (bixby, pfeiffer) if stop in protected), None)
+    source = f"[Caltrans SR 1 路況]({OFFICIAL_URLS['highway_1']})"
+
+    if conflict:
+        label = "Bixby Creek Bridge Viewpoint" if conflict == bixby else "Pfeiffer Big Sur State Park"
+        day = next(
+            (row["day"] for row in context.capabilities.get("stop_positions", ()) if row["stop_id"] == conflict),
+            None,
+        )
+        location = f"第 {day} 天的 {label}" if day is not None else label
+        exception_label = "Pfeiffer Big Sur" if exception == pfeiffer else "Bixby Creek Bridge Viewpoint"
+        copy = (
+            f"依照你回報的封路條件，{location} 位於目前要避開的 Big Sur／SR 1 走廊內。"
+            f"你只允許調整 {exception_label}，因此目前沒有符合保留條件的已驗證替代路線。"
+            f"請核對 {source} 的封路端點，或明確允許替換 {label} 後再預覽。這次沒有新增草稿。"
+        )
+    elif exception not in stops:
+        copy = (
+            f"你指定可調整的景點目前不在行程裡。我會保留現有停靠點。"
+            f"請核對 {source} 的封路端點，再指定要調整的停靠點。這次沒有新增草稿。"
+        )
+    elif not protected <= TRIP_PLACE_IDS or not len(context.allowed_days) <= len(protected) <= 8:
+        copy = f"目前還不能同時驗證原有天數和所有要保留的停靠點。請先核對 {source}。這次沒有新增草稿。"
+    else:
+        parameters = TripPlanParameters(
+            required_place_ids=sorted(protected),
+            excluded_place_ids=[exception],
+            avoid_regions=["big_sur"],
+            verify_official=True,
+        )
+        day = next(
+            (row["day"] for row in context.capabilities.get("stop_positions", ()) if row["stop_id"] == exception),
+            None,
+        )
+        location = f"第 {day} 天的 Big Sur 路段" if day is not None else "Big Sur 路段"
+        return CopilotInterpretationV2(
+            state="proposal_ready",
+            assistant_message=(
+                f"我會依照你回報的封路條件處理{location}，保留其餘 {len(protected)} 個停靠點。"
+                f"加入草稿並執行 Preview 後，會核對 {source} 和州立公園公告，"
+                "再檢查避開 Big Sur 的道路連接。預覽可能調整每日順序或住宿安排，原訂位需另外確認。"
+            ),
+            intents=(CopilotIntentV2(type=TRIP_REPLAN, parameters=parameters.model_dump()),),
+        )
+
+    return CopilotInterpretationV1(
+        state="unsupported",
+        assistant_message=copy,
+        intents=(CopilotIntentV1(type="unsupported_request"),),
+    )
+
+
 def trip_request_interpretation(context: Any, message: str) -> CopilotInterpretationV1 | None:
     if not isinstance(context, CopilotContextV2) or not context.capabilities.get("operations", {}).get(
         TRIP_REPLAN, {}
@@ -209,6 +389,59 @@ def trip_request_interpretation(context: Any, message: str) -> CopilotInterpreta
     from .copilot import request_edit_text
 
     message = request_edit_text(message)
+    replacement = re.fullmatch(
+        r"(?:請|请)?\s*(?:只)?把\s*Bixby(?:\s+Creek\s+Bridge(?:\s+Viewpoint)?)?\s*[換换]成\s*"
+        r"Point\s+Lobos(?:\s+State\s+Natural\s+Reserve)?\s*[，,。.]\s*"
+        r"(?:其[餘余他]七站|其他停靠[點点])(?:和住宿)?(?:保留(?:原[樣样])?|不[變变])\s*[，,。.]\s*"
+        r"(?:查(?:看|詢|询|核)?\s*Caltrans\s*(?:官[網网])?\s*[，,並并]?)?\s*避[開开]\s*Big\s+Sur"
+        r"(?:\s*[，,。.]\s*(?P<date>\d{4}-\d{2}-\d{2})\s*出[發发])?\s*[。.!！]?",
+        message,
+        re.I,
+    )
+    if (
+        BIXBY in context.allowed_stop_ids
+        and POINT_LOBOS not in context.allowed_stop_ids
+        and len(context.allowed_stop_ids) <= 8
+        and set(context.allowed_stop_ids) <= TRIP_PLACE_IDS
+        and replacement
+    ):
+        parameters = TripPlanParameters(
+            required_place_ids=sorted(set(context.allowed_stop_ids) - {BIXBY} | {POINT_LOBOS}),
+            excluded_place_ids=[BIXBY],
+            avoid_regions=["big_sur"],
+            verify_official=True,
+        ).model_dump()
+        if replacement["date"]:
+            try:
+                parameters = DatedBigSurParameters(**parameters, start_date=replacement["date"]).model_dump()
+            except ValueError:
+                question = "請提供有效的出發日期（YYYY-MM-DD）。"
+                return CopilotInterpretationV1(
+                    state="clarification_required",
+                    assistant_message=question,
+                    intents=(CopilotIntentV1(type="request_clarification", clarification_question=question),),
+                )
+        return CopilotInterpretationV2(
+            state="proposal_ready",
+            assistant_message=(
+                "我會用 Point Lobos 替換原日次的 Bixby，保留其他景點與住宿。"
+                "預覽會查詢 Caltrans 並逐段驗證避開 Big Sur 的行車路線。"
+                + (
+                    "金門大橋使用東南側遊客停車場，Kings Canyon 改訪同園的 Grant Grove 遊客中心，並核對停留時間。"
+                    if replacement["date"]
+                    else ""
+                )
+            ),
+            intents=(
+                CopilotIntentV2(
+                    type=TRIP_REPLAN,
+                    parameters=parameters,
+                ),
+            ),
+        )
+    reported_closure = _reported_big_sur_closure(context, message)
+    if reported_closure is not None:
+        return reported_closure
     coastal = bool(
         re.search(
             r"(?:更多|集中|偏[向好]|改[成為为]|換成|换成|沿著|沿着|以).{0,12}海岸[線线]"
@@ -278,7 +511,10 @@ def trip_request_interpretation(context: Any, message: str) -> CopilotInterpreta
                 total_days += max(context.allowed_days)
     drive_number = rf"\d{{1,3}}(?:\.\d{{1,2}})?|{number}"
     drive_match = re.search(
-        rf"(?:每天|每日).{{0,5}}(?:開車|开车|駕駛|驾驶).{{0,12}}?(?<![\d.])({drive_number})(?![\d.])\s*(小時|小时|分鐘|分钟)|(?:drive|driving).{{0,25}}?(?<![\d.])({drive_number})(?![\d.])\s*(hours?|minutes?).{{0,15}}(?:per day|daily|a day)|\bdaily\s+driving\s+(?:under|limit\s+of)\s*(?<![\d.])({drive_number})(?![\d.])\s*(hours?|minutes?)\b|(?<![\d.])({drive_number})(?![\d.])\s*(hours?|minutes?)\s+(?:of\s+)?(?:drive|driving)(?:\s+time)?\s+(?:per\s+day|daily|a\s+day|each\s+day)\b",
+        rf"(?:每天|每日).{{0,5}}(?:開車|开车|駕駛|驾驶).{{0,12}}?(?<![\d.])({drive_number})(?![\d.])\s*(小時|小时|分鐘|分钟)|(?:drive|driving).{{0,25}}?(?<![\d.])({drive_number})(?![\d.])\s*(hours?|minutes?).{{0,15}}(?:per day|daily|a day)|\bdaily\s+driving\s+(?:under|limit\s+of)\s*(?<![\d.])({drive_number})(?![\d.])\s*(hours?|minutes?)\b"
+        rf"|\b(?:at most|no more than)\s+({drive_number})\s*(hours?|minutes?)\s+of\s+driving\s+(?:each day|per day|daily|a day)\b"
+        # The amount may also come before the word driving: "3 hours of driving per day".
+        rf"|(?<![\d.])({drive_number})(?![\d.])\s*(hours?|minutes?)\s+(?:of\s+)?(?:drive|driving)(?:\s+time)?\s+(?:per\s+day|daily|a\s+day|each\s+day)\b",
         message,
         re.I,
     )
@@ -463,7 +699,7 @@ def trip_request_interpretation(context: Any, message: str) -> CopilotInterpreta
     ):
         return clarify()
     if re.search(
-        r"預算|预算|budget|輪椅|轮椅|無障礙|无障碍|wheelchair|accessible|\d\s*月|\b(?:January|February|March|April|May|June|July|August|September|October|November|December|booked|reserved)\b|\b(?:depart|return)\s+on\b|\d{4}[-/]\d{1,2}[-/]\d{1,2}|每天.{0,10}(?:個|个)景點|每天.{0,10}(?:個|个)景点|\bno driving\b|已[預预][訂订]",
+        r"預算|预算|budget|輪椅|轮椅|無障礙|无障碍|wheelchair|accessible|\d\s*月|\b(?:January|February|March|April|May|June|July|August|September|October|November|December|booked|reserved)\b|\b(?:depart|return)\s+on\b|\d{4}[-/]\d{1,2}[-/]\d{1,2}|每天.{0,10}(?:個|个)景點|每天.{0,10}(?:個|个)景点|\bno driving\b|已[預预][訂订]|已[訂订]好",
         message,
         re.I,
     ):
@@ -587,7 +823,7 @@ def trip_request_interpretation(context: Any, message: str) -> CopilotInterpreta
     )
     drive_limit = 720
     if drive_match:
-        amount, unit = next((drive_match[i], drive_match[i + 1]) for i in (1, 3, 5, 7) if drive_match[i])
+        amount, unit = next((drive_match[i], drive_match[i + 1]) for i in (1, 3, 5, 7, 9) if drive_match[i])
         value = Decimal(amount) if re.fullmatch(r"\d+(?:\.\d+)?", amount) else Decimal(_number(amount))
         minutes = value * (60 if re.fullmatch(r"小時|小时|hours?", unit, re.I) else 1)
         if minutes != minutes.to_integral_value() or not 60 <= minutes <= 720:

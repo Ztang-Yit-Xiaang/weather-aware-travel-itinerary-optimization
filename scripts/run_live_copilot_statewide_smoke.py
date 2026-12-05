@@ -49,6 +49,11 @@ SOURCE_INPUTS = (
     "src/itinerary_system/product_app/openai_copilot.py",
     "src/itinerary_system/product_app/poi_catalog.py",
     "src/itinerary_system/product_app/service.py",
+    "src/itinerary_system/product_app/proposal_evidence.py",
+    "src/itinerary_system/product_app/proposal_integrity.py",
+    "src/itinerary_system/product_app/service_copilot.py",
+    "src/itinerary_system/product_app/service_places.py",
+    "src/itinerary_system/product_app/service_support.py",
 )
 PROTECTED_STATE_FIELDS = (
     "trip_id",

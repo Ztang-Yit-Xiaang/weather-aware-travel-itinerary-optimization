@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -618,7 +619,36 @@ def mutation_order(records, session_id, context):
                 "mutation_revision_or_session_disconnected",
             )
             if not is_confirm:
-                require(set(request) == {"expected_revision"}, "undo_request_invalid")
+                require(set(request) == {"expected_revision", "mutation_id"}, "undo_request_invalid")
+                receipt = result.get("mutation_receipt")
+                require(
+                    set(result) == {"undone", "session", "mutation_receipt"}
+                    and revision >= 0
+                    and isinstance(request["mutation_id"], str)
+                    and re.fullmatch(r"mutation_[0-9a-f]{32}", request["mutation_id"]) is not None
+                    and isinstance(receipt, dict)
+                    and all(
+                        type(value) is int and value >= 0
+                        for value in (receipt.get("expected_revision"), receipt.get("committed_revision"))
+                    )
+                    and receipt
+                    == {
+                        "action": "undo",
+                        "mutation_id": request["mutation_id"],
+                        "expected_revision": revision,
+                        "committed_revision": session["revision"],
+                        "request_sha256": hashlib.sha256(
+                            json.dumps(
+                                {"action": "undo", "payload": request},
+                                sort_keys=True,
+                                separators=(",", ":"),
+                                ensure_ascii=False,
+                                allow_nan=False,
+                            ).encode("utf-8")
+                        ).hexdigest(),
+                    },
+                    "undo_mutation_receipt_unbound",
+                )
             revision = session["revision"]
         previous_revision = revision
         if action != "undo":

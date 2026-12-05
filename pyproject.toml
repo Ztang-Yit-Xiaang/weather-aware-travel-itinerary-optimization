@@ -12,6 +12,7 @@ dependencies = [
   "fastapi>=0.111,<1",
   "folium>=0.16",
   "geopy>=2.4",
+  "highspy>=1.7,<2",
   "gurobipy>=11.0",
   "jupyter>=1.0",
   "matplotlib>=3.7",

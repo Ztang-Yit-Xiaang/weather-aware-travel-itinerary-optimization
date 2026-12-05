@@ -305,8 +305,8 @@ def test_combined_control_variants_are_required_not_optional_registry_credit():
     }
 
 
-def test_recorded_selection_generation_rejects_changed_sources(recorded_runtime_inputs):
-    """Exercise the real case verifier, not certification of an old whole bundle."""
+def test_recorded_selection_generation_requires_current_contract(recorded_runtime_inputs):
+    """The immutable unversioned capture cannot satisfy the current V2 contract."""
     import verify_e2e1_self_managed as verifier
     from verify_e2e1_selection_generation import verify_selection_generation
 
@@ -314,21 +314,11 @@ def test_recorded_selection_generation_rejects_changed_sources(recorded_runtime_
         recorded_runtime_inputs
         / "results/e2e/combined_continuation_browser_20261007_v2/conversation/selection_conversation_generation"
     )
-    identities = json.loads((case / "source_identity_before.json").read_text())
     trace = json.loads((case / "trace.json").read_text())
+    runtime = json.loads((case / "runtime_trace.json").read_text())
     turns = json.loads((case / "exact_chat_io.json").read_text())
     records = verifier._http(case, "http://127.0.0.1:8127")
-    current = all(
-        (source := verifier.core._safe_path(verifier.core.ROOT, path)).is_file()
-        and verifier.core._sha256(source) == digest
-        for path, digest in identities.items()
-    )
-    if current:
-        assert verify_selection_generation(case, trace, records, turns) == (
-            "before",
-            "before_late_selection",
-            "after_late_selection",
-        )
-    else:
-        with pytest.raises(verifier.core.E2E1VerificationError, match="selection_generation_source_changed"):
-            verify_selection_generation(case, trace, records, turns)
+    assert trace.get("interleaving") is None
+    assert runtime.get("interleaving") is None
+    with pytest.raises(verifier.core.E2E1VerificationError, match="^e2e1_self_selection_generation_contract_invalid$"):
+        verify_selection_generation(case, trace, records, turns)

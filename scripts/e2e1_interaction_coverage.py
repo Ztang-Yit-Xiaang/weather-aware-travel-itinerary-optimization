@@ -536,7 +536,148 @@ def _control_observations(directory, snapshots, nodes, registry):
     return observations
 
 
-def coverage_report(snapshots, suites, registry, directory=None):
+def official_replan_gate(directory, snapshots, registry):
+    """Like the paid website gate, this is explicitly outside core zero-egress.
+
+    A pending external requirement never becomes disabled or covered. Its
+    canonical verifier must pass both cases and bind the same actual parents
+    before any external observation can close a full-phase requirement.
+    """
+    policy = registry.get("external_gate_policy", {})
+    registered = any(row.get("operation") == "replan_trip" for row in registry.get("rows", []) if isinstance(row, dict))
+    if not registered and (
+        not isinstance(policy, dict) or "official_live_replan_required_for_full_phase" not in policy
+    ):
+        return None, None, []
+    gate = {
+        "requirement": "official_live_replan_original_and_accepted_child_required",
+        "required_for_full_phase": True,
+        "required_for_deterministic_aggregate": False,
+        "status": "required_external_lane_pending",
+        "verified": False,
+        "registry_policy_valid": True,
+        "verifier": "scripts/verify_e2e1_official_live_replan.py",
+        "evidence_directory": None,
+        "contexts": ["original", "accepted_child"],
+        "zero_egress_claimed": False,
+        "scope": "Fresh UI replan, real official HTTPS/local routing/solver/evaluator/maps/reload/Undo; accepted pointer unchanged.",
+    }
+    guide_gate = {
+        "requirement": "official_live_yosemite_positive_guide_controls_required",
+        "required_for_full_phase": True,
+        "required_for_deterministic_aggregate": False,
+        "verified": False,
+        "status": "required_external_lane_pending",
+        "contexts": ["original", "accepted_child"],
+        "binding_ids": ["yosemite_guide_open", "yosemite_guide_day"],
+        "evidence_directory": None,
+        "scope": "Positive actual ten-day evaluated guide plus four trusted open/day context receipts. Safe refusal earns no positive-guide execution credit.",
+    }
+    if (
+        not isinstance(policy, dict)
+        or policy.get("official_live_replan_required_for_full_phase") is not True
+        or policy.get("official_live_replan_required_for_deterministic_aggregate") is not False
+        or policy.get("official_live_positive_yosemite_guide_required_for_full_phase") is not True
+        or policy.get("official_live_replan_contexts") != ["original", "accepted_child"]
+        or policy.get("official_live_replan_verifier") != "scripts/verify_e2e1_official_live_replan.py"
+    ):
+        gate.update(status="official_live_registry_policy_invalid", registry_policy_valid=False)
+        guide_gate.update(status="official_live_registry_policy_invalid")
+        return gate, guide_gate, []
+    conditional = policy.get("conditional_control_requirements")
+    expected_conditional = {
+        "hosted_sign_in": "hosted_auth_controls_runtime_acceptance_pending",
+        "hosted_sign_out": "hosted_auth_controls_runtime_acceptance_pending",
+        "yosemite_guide_open": "official_live_yosemite_positive_guide_controls_required",
+        "yosemite_guide_day": "official_live_yosemite_positive_guide_controls_required",
+    }
+    if not isinstance(conditional, dict) or any(
+        not isinstance(conditional.get(binding), dict)
+        or conditional[binding].get("gate") != required_gate
+        or conditional[binding].get("required_for_full_phase") is not True
+        or conditional[binding].get("required_for_deterministic_aggregate") is not False
+        for binding, required_gate in expected_conditional.items()
+    ):
+        gate.update(status="official_live_registry_policy_invalid", registry_policy_valid=False)
+        guide_gate.update(status="official_live_registry_policy_invalid")
+        return gate, guide_gate, []
+    if directory is None:
+        return gate, guide_gate, []
+    try:
+        from pathlib import Path
+
+        from verify_e2e1_official_live_replan import verify
+
+        root = Path(directory).resolve()
+        result = verify(root)
+        if (
+            result["verified"] is not True
+            or result["required_for_full_phase"] is not True
+            or result["zero_egress_claimed"] is not False
+            or type(result["guide_positive_verified"]) is not bool
+            or result["guide_gate_status"]
+            != (
+                "POSITIVE_GUIDE_VERIFIED"
+                if result["guide_positive_verified"]
+                else "EXTERNAL_BLOCKED_CURRENT_OFFICIAL_ACCESS"
+            )
+            or type(result["official_GETs"]) is not int
+            or result["official_GETs"] != 26
+            or type(result["OpenAI_calls"]) is not int
+            or result["OpenAI_calls"] != 0
+            or [row["context"] for row in result["cases"]] != ["original", "accepted_child"]
+        ):
+            raise ValueError("official_live_scope_invalid")
+        observations = []
+        for row in result["cases"]:
+            context = row["context"]
+            mapping = _observed_mapping(
+                snapshots, registry, context, "replan_trip", row["parent_plan_id"], row["parent_plan_content_hash"]
+            )
+            if not mapping or mapping.get("external_gate") != gate["requirement"]:
+                raise ValueError("official_live_authoritative_parent_mismatch")
+            observations.append(
+                {
+                    "action_id": mapping["action_id"],
+                    "context": context,
+                    "variant": "default",
+                    "feedback_tier": "evaluated",
+                    "browser_mode": "official-live-replan",
+                    "test_name": row["test_name"],
+                    "parent_plan_id": row["parent_plan_id"],
+                    "parent_plan_content_hash": row["parent_plan_content_hash"],
+                    "operation_artifact": row["operation_artifact"],
+                    "preview_artifact": row["preview_artifact"],
+                    "evidence_directory": str(root),
+                    "preview_state": "eligible",
+                    "child_plan_id": row["child_plan_id"],
+                    "scope": "required_external_official_live",
+                    "zero_egress_claimed": False,
+                    "actual_openai_connectivity_claimed": False,
+                }
+            )
+        gate.update(
+            status="verified_official_live",
+            verified=True,
+            evidence_directory=str(root),
+            official_GETs=26,
+            OpenAI_calls=0,
+        )
+        guide_gate.update(
+            verified=result["guide_positive_verified"],
+            status=result["guide_gate_status"],
+            evidence_directory=str(root),
+            yosemite_outcomes=result["yosemite_outcomes"],
+            positive_control_proofs=result["guide_control_proofs"],
+        )
+        return gate, guide_gate, observations
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError):
+        gate.update(status="required_external_lane_invalid", verified=False)
+        guide_gate.update(status="required_external_lane_invalid", verified=False)
+        return gate, guide_gate, []
+
+
+def coverage_report(snapshots, suites, registry, directory=None, *, official_live_directory=None):
     if (
         not isinstance(registry, dict)
         or not isinstance(registry.get("rows"), list)
@@ -553,12 +694,21 @@ def coverage_report(snapshots, suites, registry, directory=None):
 
     runtime = gate_report(directory, suites, registry, required_variants)
     findings = list(runtime["findings"])
+    official_gate, guide_gate, official_observations = official_replan_gate(
+        official_live_directory, snapshots, registry
+    )
+    if official_gate and official_gate["registry_policy_valid"] is False:
+        findings.append({"code": "official_live_registry_policy_invalid"})
+    external_gates = (
+        [*runtime["external_gates"], official_gate, guide_gate] if official_gate else runtime["external_gates"]
+    )
     contexts = {snapshot.get("context") for snapshot in snapshots if isinstance(snapshot, dict)}
     for context in registry["required_contexts"]:
         if context not in contexts:
             findings.append({"code": "runtime_capability_context_missing", "context": context})
     try:
         observations = collect_verified_operations(directory, snapshots, suites, registry)
+        observations.extend(official_observations)
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         observations = []
         findings.append({"code": "interaction_runtime_evidence_invalid"})
@@ -616,8 +766,21 @@ def coverage_report(snapshots, suites, registry, directory=None):
                     variants=results,
                     mapping_complete=bool(mapping_valid),
                 )
+                required_external = bool(
+                    is_enabled
+                    and mapping_valid
+                    and operation == "replan_trip"
+                    and matches[0].get("external_gate") == "official_live_replan_original_and_accepted_child_required"
+                    and official_gate
+                )
+                if required_external:
+                    binding["required_external_gate"] = official_gate["requirement"]
+                    binding["required_for_full_phase"] = True
+                    binding["status"] = (
+                        "verified_official_live" if binding["covered"] else "required_official_live_pending"
+                    )
                 (enabled if is_enabled else disabled).append(binding)
-                if not binding["covered"]:
+                if not binding["covered"] and not required_external:
                     findings.append(
                         {
                             "code": (
@@ -631,7 +794,7 @@ def coverage_report(snapshots, suites, registry, directory=None):
     return {
         "schema_version": "e2e1-interaction-coverage-v2",
         "passed": not findings,
-        "scope": "One independently verified actual parent per context and variant; not every possible plan permutation.",
+        "scope": "Core deterministic interaction coverage; explicitly required external gates remain mandatory for full phase. No external pending row is claimed covered.",
         "snapshots_observed": len(snapshots),
         "enabled_interactions": enabled,
         "disabled_interactions": disabled,
@@ -639,6 +802,8 @@ def coverage_report(snapshots, suites, registry, directory=None):
         "findings": findings,
         "runtime_requirements": runtime["requirements"],
         "source_control_inventory": runtime["source_control_inventory"],
-        "external_gates": runtime["external_gates"],
+        "external_gates": external_gates,
+        "official_live_replan_verified": bool(official_gate and official_gate["verified"]),
+        "official_live_positive_guide_verified": bool(guide_gate and guide_gate["verified"]),
         "full_phase_completion_claimed": False,
     }

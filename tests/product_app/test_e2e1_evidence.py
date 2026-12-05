@@ -30,6 +30,244 @@ def _manifest() -> dict:
     return json.loads((EVIDENCE / verifier.MANIFEST_NAME).read_text(encoding="utf-8"))
 
 
+@pytest.mark.parametrize(
+    "fault",
+    [None, "cross_test_ack", "lost_typed_metadata", "http_failure", "fake_stream_in_ordinary_case", "navigation_abort"],
+)
+def test_separate_replacement_network_domains_cannot_share_or_hide_failure_proof(tmp_path, fault):
+    from test_e2e1_network_observations_verifier import BASE, cohort_inputs, write_cohort
+    from test_e2e1_network_observations_verifier import core as network_core
+
+    first, expected, lifecycles = cohort_inputs(tmp_path / "network_evaluated")
+    _, second_expected, _ = cohort_inputs(
+        tmp_path / "network_one_click", expected={"active_plan_content_hash": "another-evaluated-child"}
+    )
+    raw = first["network_observations.json"][0]
+    if fault == "cross_test_ack":
+        expected = second_expected
+    elif fault == "lost_typed_metadata":
+        raw.pop("resource_type")
+    elif fault == "http_failure":
+        raw.update(event="http_error", failure=None, http_status=503)
+    elif fault == "fake_stream_in_ordinary_case":
+        raw.update(
+            method="POST", url=BASE + "/api/sessions/demo/copilot/messages", phase="conversation_journey", range=None
+        )
+        first["network_partitions.json"]["fake_sdk_stream_abort_indexes"] = [0]
+        first["network_partitions.json"]["domains"][0]["observation_indexes"] = []
+    elif fault == "navigation_abort":
+        raw["resource_type"] = "document"
+    write_cohort(tmp_path / "network_evaluated", first)
+    if fault:
+        with pytest.raises((verifier.E2E1VerificationError, network_core.E2E1VerificationError)):
+            verifier._verify_cohort_map_network(tmp_path / "network_evaluated", BASE, expected, lifecycles=lifecycles)
+    else:
+        verifier._verify_cohort_map_network(tmp_path / "network_evaluated", BASE, expected, lifecycles=lifecycles)
+
+
+def stale_network_inputs(tmp_path):
+    import hashlib
+
+    from test_e2e1_network_observations_verifier import BASE, cohort_inputs, receipt, write_cohort
+
+    geometry = {
+        "plan_id": "child",
+        "content_hash": "child-hash",
+        "stops": {"type": "FeatureCollection", "features": [{"type": "Feature", "properties": {"stop_id": "stop"}}]},
+        "validated_legs": {"type": "FeatureCollection", "features": []},
+    }
+    ack = {
+        "active_plan_id": "child",
+        "rendered_map_plan_id": "child",
+        "active_plan_content_hash": "child-hash",
+        "rendered_geometry_hash": verifier._completed_race_geometry_hash(geometry),
+        "rendered_marker_ids": ["stop"],
+        "preview_state": "PREVIEW_RENDERED",
+    }
+    base = tmp_path / "stale_response"
+    data, _, _ = cohort_inputs(base, expected=ack)
+    session = "session_" + "a" * 32
+    proposal = {
+        "child_plan_id": "child",
+        "child_plan_content_hash": "child-hash",
+        "geography_plan": geometry,
+        "compiled_request": {"source_request_id": "request-newer"},
+    }
+    newer = {"session": {"session_id": session}, "proposal": proposal}
+    old_request, new_request = {"expected_revision": 2}, {"expected_revision": 3}
+    older = {"detail": "stale_session_revision"}
+    first, second = receipt({}), receipt({})
+    for item, request, response, status, time in (
+        (first, old_request, older, 409, "2026-09-08T16:00:01+00:00"),
+        (second, new_request, newer, 200, "2026-09-08T16:00:00+00:00"),
+    ):
+        item.update(
+            method="POST",
+            url=BASE + f"/api/sessions/{session}/preview",
+            response_status_code=status,
+            phase="stale_response",
+            observed_at=time,
+        )
+        for side, body in (("request", request), ("response", response)):
+            item[side + "_body_utf8"] = json.dumps(body)
+            item[side + "_body_sha256"] = item[side + "_original_body_sha256"] = hashlib.sha256(
+                json.dumps(body).encode()
+            ).hexdigest()
+    error = {
+        "event": "http_error",
+        "url": first["url"],
+        "method": "POST",
+        "resource_type": "fetch",
+        "phase": "stale_response",
+        "observed_at": first["observed_at"],
+        "range": None,
+        "failure": None,
+        "http_status": 409,
+    }
+    data["network_observations.json"].append(error)
+    data["network_partitions.json"].update(raw_observation_count=2, declared_stale_preview_http_error_indexes=[1])
+    data.update(
+        {
+            "trace.json": {
+                "assertions_passed": True,
+                "older_response_ignored": True,
+                "older_response_status": 409,
+                "older_expected_revision": 2,
+                "newer_request_id": "request-newer",
+                "rendered_map_plan_id": "child",
+                "rendered_geometry_hash": ack["rendered_geometry_hash"],
+                "before_release": copy.deepcopy(ack),
+                "after_release": copy.deepcopy(ack),
+            },
+            "map_render_ack.json": ack,
+            "preview_a_request.json": old_request,
+            "preview_b_request.json": new_request,
+            "preview_a_response.json": older,
+            "preview_b_response.json": newer,
+            "first_preview_http.json": first,
+            "second_preview_http.json": second,
+        }
+    )
+    write_cohort(base, data)
+    (tmp_path / verifier.MANIFEST_NAME).write_text(json.dumps({"base_url": BASE}), encoding="utf-8")
+    return data
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "missing_index",
+        "duplicate_index",
+        "boolean_index",
+        "float_index",
+        "extra409",
+        "wrong_body_rehashed",
+        "wrong_url",
+        "foreign_session",
+        "wrong_phase",
+        "wrong_observed_at",
+        "navigation",
+        "status500",
+        "first_hash",
+        "second_hash",
+        "newer_non200",
+        "revision_order",
+        "negative_revision",
+        "old_request_rehashed",
+        "response_order",
+        "before_release_changed",
+        "source_request_id",
+        "unrelated_post_partition",
+    ],
+)
+def test_only_exact_declared_stale_preview_409_is_partitioned_without_weakening_map_policy(tmp_path, fault):
+    import hashlib
+
+    from test_e2e1_network_observations_verifier import core as network_core
+    from test_e2e1_network_observations_verifier import write_cohort
+
+    data = stale_network_inputs(tmp_path)
+    verifier._verify_stale(tmp_path, verifier._load)
+    partition = data["network_partitions.json"]
+    first, second = data["first_preview_http.json"], data["second_preview_http.json"]
+    raw = data["network_observations.json"][1]
+    if fault == "missing_index":
+        partition["declared_stale_preview_http_error_indexes"] = []
+    elif fault == "duplicate_index":
+        partition["declared_stale_preview_http_error_indexes"] = [1, 1]
+    elif fault == "boolean_index":
+        partition["declared_stale_preview_http_error_indexes"] = [True]
+    elif fault == "float_index":
+        partition["declared_stale_preview_http_error_indexes"] = [1.0]
+    elif fault == "extra409":
+        data["network_observations.json"].append(copy.deepcopy(raw))
+        partition["raw_observation_count"] = 3
+    elif fault == "wrong_body_rehashed":
+        body = json.dumps({"detail": "different-error"})
+        first.update(
+            response_body_utf8=body,
+            response_body_sha256=hashlib.sha256(body.encode()).hexdigest(),
+            response_original_body_sha256=hashlib.sha256(body.encode()).hexdigest(),
+        )
+        data["preview_a_response.json"] = {"detail": "different-error"}
+    elif fault == "wrong_url":
+        first["url"] = raw["url"] = first["url"].replace("/preview", "/accept")
+    elif fault == "foreign_session":
+        first["url"] = second["url"] = raw["url"] = first["url"].replace("a" * 32, "b" * 32)
+    elif fault == "wrong_phase":
+        first["phase"] = raw["phase"] = "unrelated_phase"
+    elif fault == "wrong_observed_at":
+        raw["observed_at"] = "2026-09-08T16:00:02+00:00"
+    elif fault == "navigation":
+        raw["resource_type"] = "document"
+    elif fault == "status500":
+        raw["http_status"] = 500
+    elif fault == "first_hash":
+        first["request_body_sha256"] = "0" * 64
+    elif fault == "second_hash":
+        second["response_body_sha256"] = "0" * 64
+    elif fault == "newer_non200":
+        second["response_status_code"] = 409
+    elif fault == "revision_order":
+        data["preview_b_request.json"]["expected_revision"] = 2
+        body = json.dumps(data["preview_b_request.json"])
+        second.update(
+            request_body_utf8=body,
+            request_body_sha256=hashlib.sha256(body.encode()).hexdigest(),
+            request_original_body_sha256=hashlib.sha256(body.encode()).hexdigest(),
+        )
+    elif fault == "negative_revision":
+        data["preview_a_request.json"]["expected_revision"] = data["trace.json"]["older_expected_revision"] = -1
+        body = json.dumps(data["preview_a_request.json"])
+        first.update(
+            request_body_utf8=body,
+            request_body_sha256=hashlib.sha256(body.encode()).hexdigest(),
+            request_original_body_sha256=hashlib.sha256(body.encode()).hexdigest(),
+        )
+    elif fault == "old_request_rehashed":
+        body = json.dumps({"expected_revision": 1})
+        first.update(
+            request_body_utf8=body,
+            request_body_sha256=hashlib.sha256(body.encode()).hexdigest(),
+            request_original_body_sha256=hashlib.sha256(body.encode()).hexdigest(),
+        )
+    elif fault == "response_order":
+        second["observed_at"] = "2026-09-08T16:00:03+00:00"
+    elif fault == "before_release_changed":
+        data["trace.json"]["before_release"]["active_plan_content_hash"] = "different"
+    elif fault == "source_request_id":
+        data["trace.json"]["newer_request_id"] = "foreign"
+    elif fault == "unrelated_post_partition":
+        raw["url"] = raw["url"].replace("/preview", "/draft/operations")
+    write_cohort(tmp_path / "stale_response", data)
+    if fault:
+        with pytest.raises((verifier.E2E1VerificationError, network_core.E2E1VerificationError)):
+            verifier._verify_stale(tmp_path, verifier._load)
+    else:
+        verifier._verify_stale(tmp_path, verifier._load)
+
+
 def _rehash(manifest: dict) -> None:
     seed = dict(manifest)
     seed.pop("content_hash")

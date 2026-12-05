@@ -5,7 +5,7 @@ import { recordedJson } from "./recorded-runtime-fixture.mjs";
 import { invalidateMapReadiness } from "../../src/itinerary_system/product_app/static/js/map-controller-v2.js";
 import { restoreInterestPreferences } from "../../src/itinerary_system/product_app/static/js/workspace-storage.js";
 
-const appSource = readFileSync(new URL("../../src/itinerary_system/product_app/static/js/app.js", import.meta.url), "utf8");
+const appSource = readFileSync(process.argv[2] || new URL("../../src/itinerary_system/product_app/static/js/app.js", import.meta.url), "utf8");
 const mapSource = readFileSync(new URL("../../src/itinerary_system/product_app/static/js/map-controller-v2.js", import.meta.url), "utf8");
 
 function sourceSection(source, startMarker, endMarker) {
@@ -18,6 +18,31 @@ function sourceSection(source, startMarker, endMarker) {
 function loadFunction(source, name, dependencies) {
   return new Function(...Object.keys(dependencies), `${source}\nreturn ${name};`)(...Object.values(dependencies));
 }
+
+test("mobile preview summary uses the current evaluated diff and never a stale or ineligible child", () => {
+  const summarize = loadFunction(sourceSection(appSource, "function mapPreviewSummaryHtml(", "function renderMap()"), "mapPreviewSummaryHtml", {
+    diffChangedDays: () => [5],
+    escapeHtml: value => String(value).replaceAll("<", "&lt;"),
+    stopNameForId: (id, plan) => plan.names[id],
+  });
+  const parent = { plan_id: "parent", names: { old: "Old <stop>" } };
+  const child = { plan_id: "child", content_hash: "child-hash", names: { next: "New stop" } };
+  const proposal = { state: "eligible", child_plan_id: "child", child_plan_content_hash: "child-hash", plan_diff: {
+    parent_plan_id: "parent", child_plan_id: "child",
+    deleted_stops: [{ stop_id: "old", day: 5 }], added_stops: [{ stop_id: "next", day: 5 }],
+  } };
+  const summary = summarize(proposal, child, parent);
+  assert.match(summary, /Evaluated preview · not accepted/);
+  assert.match(summary, /Day 5/);
+  assert.match(summary, /Old &lt;stop> → New stop/);
+  assert.match(summary, /data-plan-id="child" data-plan-content-hash="child-hash"/);
+  for (const invalid of [
+    { ...proposal, state: "ineligible" },
+    { ...proposal, child_plan_id: "stale" },
+    { ...proposal, child_plan_content_hash: "stale" },
+    { ...proposal, plan_diff: { ...proposal.plan_diff, parent_plan_id: "stale" } },
+  ]) assert.equal(summarize(invalid, child, parent), "");
+});
 
 test("historical edit-disabled accepted-plan capabilities cannot enable a mutation", () => {
   const accepted = recordedJson("results/e2e/runtime_optimizer_repair_deterministic_20260905_v2/accepted_reload/accept_response.json");
@@ -49,7 +74,7 @@ test("an accepted real child remains displayable without permitting unknown plan
   for (const name of ["stops", "route_path", "validated_legs", "gaps"]) {
     for (const feature of accepted[name].features) feature.properties.role = "accepted";
   }
-  const source = mapSource.slice(0, mapSource.indexOf("function localAssetUrl"));
+  const source = sourceSection(mapSource, "const EXPECTED_GEOGRAPHY_SCHEMA", "function localAssetUrl");
   const { validatePlan, selectVisiblePlans } = loadFunction(
     `${source}\nconst validators = { validatePlan, selectVisiblePlans };`, "validators", {},
   );
@@ -100,30 +125,189 @@ test("a stale geometry digest cannot publish over a newer map render", async () 
   assert.deepEqual(fallbacks, ["newer"], "old render must not publish textual state either");
 });
 
-function lifecycleHarness() {
-  const plan = { plan_id: "child", content_hash: "child-hash", stops: { features: [{ properties: { stop_id: "pfeiffer" } }] } };
+function lifecycleHarness(parent = false) {
+  const plan = { plan_id: parent ? "parent" : "child", content_hash: parent ? "parent-hash" : "child-hash", stops: { features: [{ properties: { stop_id: "pfeiffer" } }] } };
   const state = {
-    session: { proposal: { state: "eligible", acceptance_eligible: true, child_plan_id: "child" } },
-    previewRuntime: { status: "PREVIEW_DATA_READY", epoch: 1, requestId: "request" },
+    session: { proposal: parent ? null : { state: "eligible", acceptance_eligible: true, child_plan_id: "child" } },
+    previewRuntime: { status: parent ? "PARENT_RENDERED" : "PREVIEW_DATA_READY", epoch: 1, requestId: "request" },
     acknowledgedPreviewPlanId: null,
   };
-  const stage = { dataset: {} };
+  const textRoute = { open: false };
+  const recovery = { hidden: true };
+  const stage = { dataset: {}, querySelector(selector) {
+    return selector === "#preview-map-recovery" ? recovery : textRoute;
+  } };
   const element = { dataset: {}, classList: { add() {}, remove() {} }, closest: () => stage };
-  const source = sourceSection(appSource, "function updateGeographicMapStatus(", "\nfunction timeWindowLabel(")
+  const acceptControl = { disabled: true };
+  const observed = { notifications: [], contexts: 0, toasts: [] };
+  const source = "let pendingSelection = null;\n" + sourceSection(appSource, "function updateGeographicMapStatus(", "\nfunction timeWindowLabel(")
     + sourceSection(appSource, "function previewCanBeAccepted()", "\nasync function submitAcceptance(")
     + sourceSection(appSource, "function copilotPreviewState()", "\nfunction activeGeography()");
-  const functions = loadFunction(source + "\nconst exports = { updateGeographicMapStatus, previewCanBeAccepted, copilotPreviewState };", "exports", {
+  const functions = loadFunction(source + "\nconst exports = { updateGeographicMapStatus, previewCanBeAccepted, copilotPreviewState, setSelectionPending(value) { pendingSelection = value; updateAcceptanceControl(); } };", "exports", {
     state,
-    $: () => element,
+    $: selector => selector === "#accept-repair" ? acceptControl : element,
     activeRenderPlan: () => plan,
     activeProposalPlan: () => state.session.proposal?.state === "eligible" ? plan : null,
-    copilot: { previewStateChanged() {} },
-    toast() {},
-    renderContextPanel() {},
+    copilot: { previewStateChanged() { observed.notifications.push(functions.copilotPreviewState()); } },
+    toast(message) { observed.toasts.push(message); },
+    renderContextPanel() { observed.contexts += 1; },
   });
-  const ready = () => functions.updateGeographicMapStatus({ state: "ready", activePlanId: "child", activePlanContentHash: "child-hash", activeGeometryHash: "a".repeat(64), activeMarkerIds: ["pfeiffer"], visiblePlanCount: 2, gapCount: 0 });
-  return { ...functions, state, stage, ready };
+  const ready = () => functions.updateGeographicMapStatus({ state: "ready", activePlanId: plan.plan_id, activePlanContentHash: plan.content_hash, activeGeometryHash: "a".repeat(64), activeMarkerIds: ["pfeiffer"], visiblePlanCount: 2, gapCount: 0 });
+  return { ...functions, state, stage, ready, element, observed, acceptControl, textRoute, recovery };
 }
+
+test("a child without a map acknowledgement can be reviewed and retried", () => {
+  const h = lifecycleHarness();
+  h.updateGeographicMapStatus({ state: "failed", code: "map_acknowledgement_timeout" });
+  assert.equal(h.stage.dataset.previewState, "MAP_RENDER_FAILED");
+  assert.equal(h.stage.dataset.renderedMapPlanId, undefined);
+  assert.equal(h.textRoute.open, true);
+  assert.equal(h.recovery.hidden, false);
+  assert.equal(h.acceptControl.disabled, true);
+  h.updateGeographicMapStatus({ state: "loading", code: "map_render_revalidation_pending" });
+  assert.equal(h.textRoute.open, true);
+  assert.equal(h.acceptControl.disabled, true);
+  h.ready();
+  assert.equal(h.stage.dataset.previewState, "PREVIEW_RENDERED");
+  assert.equal(h.recovery.hidden, true);
+  assert.equal(h.acceptControl.disabled, false);
+});
+
+test("an earlier map cannot advance a solver request that is still in flight", () => {
+  const h = lifecycleHarness();
+  h.state.previewRuntime.status = "PREVIEW_RUNNING";
+  h.ready();
+  assert.equal(h.stage.dataset.previewState, "PREVIEW_RUNNING");
+  assert.equal(h.state.acknowledgedPreviewPlanId, null);
+  assert.equal(h.acceptControl.disabled, true);
+});
+
+test("map-status notifications: update readiness without replacing decision controls", () => {
+  const h = lifecycleHarness(true);
+  h.ready();
+  for (const code of ["map_camera_revalidation_pending", "map_resize_revalidation_pending"]) {
+    const contexts = h.observed.contexts;
+    h.updateGeographicMapStatus({ state: "loading", code });
+    h.updateGeographicMapStatus({ state: "loading", code });
+    assert.equal(h.observed.contexts, contexts);
+    assert.equal(h.acceptControl.disabled, true);
+    assert.equal(h.element.dataset.mapStatusCode, code);
+    assert.equal(h.element.hidden, false);
+    assert.match(h.element.textContent, /Loading/);
+    assert.equal(h.stage.dataset.renderedMapPlanId, undefined);
+    assert.equal(h.stage.dataset.renderedGeometryHash, undefined);
+    assert.equal(h.stage.dataset.renderedMarkerIds, undefined);
+    h.ready();
+    h.ready();
+    assert.equal(h.observed.contexts, contexts);
+    assert.equal(h.element.hidden, true);
+    assert.equal(h.stage.dataset.renderedMapPlanId, "parent");
+    assert.equal(h.stage.dataset.renderedGeometryHash, "a".repeat(64));
+    assert.deepEqual(JSON.parse(h.stage.dataset.renderedMarkerIds), ["pfeiffer"]);
+    assert.equal(h.stage.dataset.previewState, "PARENT_RENDERED");
+    assert.equal(h.observed.notifications.length, 0, "An unchanged parent has no card transition to announce");
+    assert.equal(h.state.acknowledgedPreviewPlanId, null);
+    assert.equal(h.previewCanBeAccepted(), false);
+  }
+  assert.equal(h.observed.toasts.length, 0);
+  const child = lifecycleHarness();
+  const originalControl = child.acceptControl;
+  child.ready();
+  assert.equal(originalControl.disabled, false);
+  child.updateGeographicMapStatus({ state: "loading", code: "map_camera_revalidation_pending" });
+  assert.equal(originalControl.disabled, true);
+  child.ready();
+  assert.equal(originalControl.disabled, false);
+  assert.equal(child.acceptControl, originalControl);
+  assert.equal(child.observed.contexts, 0);
+  child.setSelectionPending(Promise.resolve(true));
+  assert.equal(originalControl.disabled, true, "A map ACK cannot enable acceptance before selection and impact reads settle");
+  child.setSelectionPending(null);
+  assert.equal(originalControl.disabled, false);
+});
+
+test("map-status notifications: identity failure and parent recovery each notify once", () => {
+  const h = lifecycleHarness(true);
+  h.ready();
+  const invalid = { state: "ready", activePlanId: "older", activePlanContentHash: "older-hash",
+    activeGeometryHash: "b".repeat(64), activeMarkerIds: ["pfeiffer"] };
+  h.updateGeographicMapStatus(invalid);
+  h.updateGeographicMapStatus(invalid);
+  assert.equal(h.observed.notifications.length, 1);
+  assert.equal(h.observed.notifications[0].status, "MAP_IDENTITY_FAILED");
+  assert.match(h.observed.notifications[0].message, /map.*identity/i);
+  assert.equal(h.stage.dataset.renderedMapPlanId, undefined);
+  assert.equal(h.previewCanBeAccepted(), false);
+  h.ready();
+  h.ready();
+  assert.deepEqual(h.observed.notifications.map(preview => preview.status), ["MAP_IDENTITY_FAILED", "PARENT_RENDERED"]);
+  assert.equal(h.observed.notifications[1].planId, null);
+  assert.equal(h.observed.notifications[1].message, null);
+  assert.equal(h.stage.dataset.renderedMapPlanId, "parent");
+  assert.equal(h.element.hidden, true);
+  assert.equal(h.previewCanBeAccepted(), false, "A recovered parent is not an eligible child preview");
+  assert.equal(h.observed.contexts, 0);
+  assert.equal(h.acceptControl.disabled, true);
+  assert.equal(h.observed.toasts.length, 0);
+});
+
+test("map-status notifications: matched acknowledgement still announces a newly rendered child", () => {
+  const h = lifecycleHarness();
+  h.state.acknowledgedPreviewPlanId = "child";
+  assert.equal(h.state.previewRuntime.status, "PREVIEW_DATA_READY");
+  assert.equal(h.previewCanBeAccepted(), false);
+  h.ready();
+  assert.equal(h.observed.notifications.length, 1);
+  const preview = h.observed.notifications[0];
+  assert.equal(preview.status, "PREVIEW_RENDERED");
+  assert.equal(preview.planId, "child");
+  assert.equal(preview.mapPlanId, "child", "Notification observes the finalized acknowledgement");
+  assert.equal(h.previewCanBeAccepted(), true);
+  h.ready();
+  assert.equal(h.observed.notifications.length, 1, "An identical ready callback does not rebuild the card");
+  assert.equal(h.observed.toasts.length, 0, "The existing matched acknowledgement does not trigger the new-ack toast branch");
+  assert.equal(h.observed.contexts, 0);
+  assert.equal(h.acceptControl.disabled, false);
+  assert.equal(h.stage.dataset.renderedMapPlanId, "child");
+});
+
+test("map-status notifications: child loading failure and recovery notify only on transitions", () => {
+  const h = lifecycleHarness();
+  h.ready();
+  assert.equal(h.previewCanBeAccepted(), true);
+  for (const [state, code, expected] of [
+    ["loading", "map_resize_revalidation_pending", "PREVIEW_DATA_READY"],
+    ["failed", "map_tile_coverage_incomplete", "MAP_RENDER_FAILED"],
+  ]) {
+    const notifications = h.observed.notifications.length, contexts = h.observed.contexts;
+    h.updateGeographicMapStatus({ state, code });
+    assert.equal(h.observed.notifications.length, notifications + 1);
+    assert.equal(h.observed.notifications.at(-1).status, expected);
+    assert.equal(h.observed.notifications.at(-1).mapPlanId, null);
+    assert.equal(h.previewCanBeAccepted(), false);
+    assert.equal(h.stage.dataset.renderedMapPlanId, undefined);
+    assert.equal(h.stage.dataset.renderedGeometryHash, undefined);
+    assert.equal(h.stage.dataset.renderedMarkerIds, undefined);
+    h.updateGeographicMapStatus({ state, code });
+    assert.equal(h.observed.notifications.length, notifications + 1, "Duplicate status keeps decision controls without another Copilot rebuild");
+    assert.equal(h.observed.contexts, contexts);
+    assert.equal(h.acceptControl.disabled, true);
+    assert.equal(h.element.dataset.mapStatusCode, code);
+  }
+  assert.match(h.observed.notifications.at(-1).message, /map.*(?:rendered|verified)/i);
+  h.ready();
+  h.ready();
+  assert.deepEqual(h.observed.notifications.map(preview => preview.status), [
+    "PREVIEW_RENDERED", "PREVIEW_DATA_READY", "MAP_RENDER_FAILED", "PREVIEW_RENDERED",
+  ]);
+  assert.equal(h.observed.notifications.at(-1).mapPlanId, "child");
+  assert.equal(h.previewCanBeAccepted(), true);
+  assert.equal(h.stage.dataset.renderedMapPlanId, "child");
+  assert.equal(h.stage.dataset.renderedGeometryHash, "a".repeat(64));
+  assert.equal(h.observed.contexts, 0);
+  assert.equal(h.acceptControl.disabled, false);
+  assert.equal(h.observed.toasts.length, 2, "Only the initial acknowledgement and recovery announce preview readiness");
+});
 
 test("map loading and failure revoke ready state and acceptance until a new acknowledgement", () => {
   const h = lifecycleHarness();
@@ -374,4 +558,89 @@ test("boot restores the selected child stop inspector before the first render", 
   await boot();
   assert.equal(startupError, null);
   assert.deepEqual(firstRender, { selectionKind: "stop", selectedStopPlanId: "child" });
+});
+
+function renderStatusCallback(harness, displayed, options = {}) {
+  const renderSource = sourceSection(appSource, "function renderMap()", "\nfunction mapAttribution(");
+  const callback = renderSource.match(/onStatus: ([^\r\n]+),\r?\n  \}\);/);
+  assert.ok(callback, "the actual workspace render must provide its status callback");
+  const binding = sourceSection(renderSource, "  let mapAcknowledgementTimer", "  renderGeographicMap({");
+  return loadFunction(`${binding}\nconst callback = ${callback[1]};`, "callback", {
+    displayed, updateGeographicMapStatus: harness.updateGeographicMapStatus,
+    container: { isConnected: true }, proposalEligible: true, setTimeout: () => 1, clearTimeout() {},
+    ...options,
+  });
+}
+
+test("a silent current map times out and only a later exact acknowledgement restores Accept", () => {
+  const h = lifecycleHarness();
+  let expire;
+  const callback = renderStatusCallback(h, { plan_id: "child", content_hash: "child-hash" }, {
+    setTimeout(fn) { expire = fn; return 1; },
+  });
+  callback({ state: "loading", code: "map_render_revalidation_pending" });
+  assert.equal(h.stage.dataset.previewState, "PREVIEW_DATA_READY");
+  assert.equal(h.acceptControl.disabled, true);
+  expire();
+  assert.equal(h.element.dataset.mapStatusCode, "map_acknowledgement_timeout");
+  assert.equal(h.recovery.hidden, false);
+  assert.equal(h.acceptControl.disabled, true);
+  callback({ state: "ready", activePlanId: "child", activePlanContentHash: "child-hash",
+    activeGeometryHash: "a".repeat(64), activeMarkerIds: ["pfeiffer"] });
+  assert.equal(h.acceptControl.disabled, false);
+});
+
+test("old-parent callbacks cannot fail a pending child or withdraw its later acknowledgement", () => {
+  for (const parent of [
+    { plan_id: "parent", content_hash: "parent-hash" },
+    { plan_id: "child", content_hash: "previous-child-hash" },
+  ]) {
+    const h = lifecycleHarness();
+    const oldCallback = renderStatusCallback(h, parent);
+    const oldReady = { state: "ready", activePlanId: parent.plan_id,
+      activePlanContentHash: parent.content_hash, activeGeometryHash: "b".repeat(64), activeMarkerIds: ["old-stop"] };
+    oldCallback(oldReady);
+    assert.equal(h.state.previewRuntime.status, "PREVIEW_DATA_READY");
+    assert.equal(h.state.acknowledgedPreviewPlanId, null);
+    assert.equal(h.previewCanBeAccepted(), false);
+    h.ready();
+    assert.equal(h.previewCanBeAccepted(), true);
+    for (const status of [oldReady, { state: "loading" }, { state: "failed" }]) {
+      oldCallback(status);
+      assert.equal(h.state.previewRuntime.status, "PREVIEW_RENDERED");
+      assert.equal(h.state.acknowledgedPreviewPlanId, "child");
+      assert.equal(h.stage.dataset.renderedMapPlanId, "child");
+      assert.equal(h.previewCanBeAccepted(), true);
+    }
+  }
+});
+
+test("current-render wrong identity, hash or marker payload still fails closed", () => {
+  for (const invalid of [
+    { activePlanId: "parent" }, { activePlanContentHash: "wrong-hash" }, { activeMarkerIds: ["old-stop"] },
+  ]) {
+    const h = lifecycleHarness();
+    h.ready();
+    renderStatusCallback(h, { plan_id: "child", content_hash: "child-hash" })({
+      state: "ready", activePlanId: "child", activePlanContentHash: "child-hash",
+      activeGeometryHash: "a".repeat(64), activeMarkerIds: ["pfeiffer"], ...invalid,
+    });
+    assert.equal(h.state.previewRuntime.status, "MAP_IDENTITY_FAILED");
+    assert.equal(h.state.acknowledgedPreviewPlanId, null);
+    assert.equal(h.stage.dataset.renderedMapPlanId, undefined);
+    assert.equal(h.previewCanBeAccepted(), false);
+  }
+});
+
+test("current-render loading and failure still withdraw acceptance until a fresh acknowledgement", () => {
+  for (const [state, expected] of [["loading", "PREVIEW_DATA_READY"], ["failed", "MAP_RENDER_FAILED"]]) {
+    const h = lifecycleHarness();
+    h.ready();
+    renderStatusCallback(h, { plan_id: "child", content_hash: "child-hash" })({ state });
+    assert.equal(h.state.previewRuntime.status, expected);
+    assert.equal(h.state.acknowledgedPreviewPlanId, null);
+    assert.equal(h.previewCanBeAccepted(), false);
+    h.ready();
+    assert.equal(h.previewCanBeAccepted(), true);
+  }
 });

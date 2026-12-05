@@ -24,11 +24,18 @@ from itinerary_system.product_app.runtime import ProductRuntime
 from itinerary_system.product_app.service import ProductService
 
 ROOT = Path(__file__).resolve().parents[2]
+GRIFFITH_VISIT_DURATION = "Set Griffith Observatory visit duration to exactly 90 minutes."
 CASES = (
     (
         "Set Stearns Wharf duration to 90 minutes.",
         "set_stop_duration",
         "stearns_wharf",
+        {"duration": {"mode": "exact", "preferred_minutes": 90, "minimum_minutes": 90, "maximum_minutes": 90}},
+    ),
+    (
+        GRIFFITH_VISIT_DURATION,
+        "set_stop_duration",
+        "griffith_observatory",
         {"duration": {"mode": "exact", "preferred_minutes": 90, "minimum_minutes": 90, "maximum_minutes": 90}},
     ),
     (
@@ -44,6 +51,36 @@ CASES = (
         {"earliest_arrival": "10:00", "latest_departure": "16:00"},
     ),
     ("Set Stearns Wharf role to scenic stop.", "set_stop_role", "stearns_wharf", {"role": "scenic_stop"}),
+    (
+        "Set Stearns Wharf duration to at least 60 minutes.",
+        "set_stop_duration",
+        "stearns_wharf",
+        {"duration": {"mode": "minimum", "preferred_minutes": None, "minimum_minutes": 60, "maximum_minutes": None}},
+    ),
+    (
+        "Set Stearns Wharf duration to at most 90 minutes.",
+        "set_stop_duration",
+        "stearns_wharf",
+        {"duration": {"mode": "maximum", "preferred_minutes": None, "minimum_minutes": None, "maximum_minutes": 90}},
+    ),
+    (
+        "Set Stearns Wharf duration to prefer 90 minutes.",
+        "set_stop_duration",
+        "stearns_wharf",
+        {"duration": {"mode": "preferred", "preferred_minutes": 90, "minimum_minutes": None, "maximum_minutes": None}},
+    ),
+    (
+        "Set Stearns Wharf duration to between 60 and 120 minutes.",
+        "set_stop_duration",
+        "stearns_wharf",
+        {"duration": {"mode": "range", "preferred_minutes": None, "minimum_minutes": 60, "maximum_minutes": 120}},
+    ),
+    (
+        "我想在 Stearns Wharf 停留60到120分钟。",
+        "set_stop_duration",
+        "stearns_wharf",
+        {"duration": {"mode": "range", "preferred_minutes": None, "minimum_minutes": 60, "maximum_minutes": 120}},
+    ),
 )
 
 
@@ -108,6 +145,10 @@ def test_chat_node_mapper_real_api_and_evaluation_are_connected(api, message, ki
     assert proposal.get("child_plan_id") and proposal.get("certificate_id")
     assert proposal["parent_plan_id"] == session["accepted_plan_id"]
     assert proposal["plan_diff"]["child_plan_id"] == proposal["child_plan_id"]
+    if message == GRIFFITH_VISIT_DURATION:
+        assert proposal["state"] == "ineligible"
+        assert proposal["certificate_schedule_evidence"]["failure_codes"] == ["weather_infeasible"]
+        assert proposal["acceptance_eligible"] is False
     assert current.accepted_plan_id == session["accepted_plan_id"]
     recovered = service.read_conversation(current).turns[0]
     assert (
@@ -140,7 +181,7 @@ def test_chat_node_mapper_real_api_and_evaluation_are_connected(api, message, ki
 @pytest.mark.parametrize(
     "message",
     [
-        "Set Stearns Wharf duration to at least 45 minutes.",
+        "Set Stearns Wharf duration to at least 900 minutes.",
         "Set Stearns Wharf duration to 900 minutes.",
         "Set Stearns Wharf role to lodging.",
         "Move Kings Canyon National Park to position 1 on day 3.",
@@ -350,6 +391,64 @@ def test_recorded_two_row_day_four_order_reaches_independent_evaluation(api):
     assert proposal["child_plan_id"] and proposal["plan_diff"]["reorder_changes"]
 
 
+def test_an_edit_blocked_by_the_unsafe_stop_offers_the_replacement_and_previews_both(api):
+    """While Bixby is unsafe, an unrelated edit is refused with a one-click fix.
+
+    The offer names the registered replacement; staging it next to the edit and
+    previewing again checks both changes together and passes.
+    """
+    client, service, session, headers = api
+    url = f"/api/sessions/{session['session_id']}"
+    staged = client.post(
+        url + "/draft/operations",
+        headers=headers,
+        json={
+            "expected_revision": 0,
+            "type": "move_day",
+            "target": "stearns_wharf",
+            "parameters": {"day": 7},
+            "source": "map",
+            "evidence_refs": [],
+        },
+    )
+    assert staged.status_code == 200, staged.text
+    refused = client.post(url + "/preview", headers=headers, json={"expected_revision": 1})
+    assert refused.status_code == 200, refused.text
+    proposal = refused.json()["proposal"]
+    assert proposal["state"] == "ineligible"
+    fixes = proposal["unsafe_stop_fixes"]
+    assert [fix["stop_id"] for fix in fixes] == ["bixby_creek_bridge_viewpoint"]
+    fix = fixes[0]
+    choices = service.compiler_for_session(service.workspace.get(session["session_id"])).capabilities()[
+        "candidate_choices"
+    ]
+    assert fix["candidate_id"] == next(
+        row["candidate_id"] for row in choices if row["replaces_stop_id"] == "bixby_creek_bridge_viewpoint"
+    )
+    assert fix["day"] == 5
+    assert f'"Also replace {fix["stop_name"]} with {fix["candidate_name"]}"' in proposal["message"]
+
+    added = client.post(
+        url + "/draft/operations",
+        headers=headers,
+        json={
+            "expected_revision": 2,
+            "type": "replace_nearby",
+            "target": fix["stop_id"],
+            "parameters": {"candidate_id": fix["candidate_id"]},
+            "source": "map",
+            "evidence_refs": [],
+        },
+    )
+    assert added.status_code == 200, added.text
+    both = client.post(url + "/preview", headers=headers, json={"expected_revision": 3})
+    assert both.status_code == 200, both.text
+    combined = both.json()["proposal"]
+    assert combined["state"] == "eligible", combined["message"]
+    assert "unsafe_stop_fixes" not in combined
+    assert [row["type"] for row in combined["compiled_request"]["operations"]] == ["move_day", "replace_nearby"]
+
+
 def test_combined_chat_maps_and_stages_every_clause_atomically_then_evaluates(api):
     client, service, session, headers = api
     session_id = session["session_id"]
@@ -402,7 +501,7 @@ def test_combined_chat_maps_and_stages_every_clause_atomically_then_evaluates(ap
         )
 
 
-@pytest.mark.parametrize("mutation", ["complete", "drop", "retarget", "reorder"])
+@pytest.mark.parametrize("mutation", ["complete", "drop", "retarget", "reorder", "change_duration", "unsupported"])
 def test_combined_provider_dispatch_is_real_and_a_dropped_clause_is_never_proposed(api, mutation):
     _, service, session, headers = api
     current = service.workspace.authenticate(session["session_id"], headers["X-Session-Token"])
@@ -422,15 +521,25 @@ def test_combined_provider_dispatch_is_real_and_a_dropped_clause_is_never_propos
             },
         },
     ]
+    expected = OpenAIInterpretationSchemaV2(
+        schema_version="copilot-interpretation-v2",
+        state="proposal_ready",
+        assistant_message="Untrusted provider response.",
+        intents=intents,
+    )
     if mutation == "drop":
         intents.pop()
     elif mutation == "retarget":
         intents[1]["target_stop_id"] = "stearns_wharf"
     elif mutation == "reorder":
         intents.reverse()
+    elif mutation == "change_duration":
+        intents[1]["parameters"]["duration"].update(preferred_minutes=75, minimum_minutes=75, maximum_minutes=75)
+    elif mutation == "unsupported":
+        intents = [{"type": "unsupported_request"}]
     raw_output = OpenAIInterpretationSchemaV2(
         schema_version="copilot-interpretation-v2",
-        state="proposal_ready",
+        state="unsupported" if mutation == "unsupported" else "proposal_ready",
         assistant_message="Untrusted provider response.",
         intents=intents,
     )
@@ -444,14 +553,24 @@ def test_combined_provider_dispatch_is_real_and_a_dropped_clause_is_never_propos
     )
     result = asyncio.run(adapter.interpret(context=context, history=(), message=COMBINED_MESSAGE))
     assert len(calls) == 1, "The combined request must reach the model, not stop at a deterministic shortcut"
+    context_record = json.loads(
+        calls[0]["input"].split("<workspace_context>\n", 1)[1].split("\n</workspace_context>", 1)[0]
+    )
+    assert context_record["resolved_stop_edit_intents"] == [intent.model_dump() for intent in expected.intents]
     if mutation == "complete":
         assert result.state == "proposal_ready" and len(result.intents) == 2
         assert result.highlights.stop_ids == ("bixby_creek_bridge_viewpoint", "griffith_observatory")
         assert result.highlights.candidate_ids == ("pfeiffer_big_sur_state_park",)
         assert result.highlights.day_ids == (5, 7)
+    elif mutation == "unsupported":
+        assert result.state == "unsupported"
+        assert [intent.type for intent in result.intents] == ["unsupported_request"]
+        assert "could not return a complete typed suggestion" in result.assistant_message
+        assert "Nothing was staged or evaluated" in result.assistant_message
     else:
         assert result.state == "clarification_required"
         assert all(intent.type == "request_clarification" for intent in result.intents)
+    assert current.draft == [] and current.proposal is None and current.revision == 0
     directory = os.environ.get("COPILOT_TYPED_EVIDENCE_DIR")
     if directory:
         output = Path(directory)
@@ -654,7 +773,6 @@ def test_atomic_batch_cannot_replace_and_edit_the_same_stop(api):
 @pytest.mark.parametrize(
     "quantity",
     [
-        "up to 90 minutes",
         "no more than 90 minutes",
         "no less than 90 minutes",
         "more than 90 minutes",
@@ -707,7 +825,7 @@ def test_non_exact_duration_never_becomes_an_exact_chat_edit(api, quantity):
     assert all(intent.type in {"unsupported_request", "request_clarification"} for intent in guarded.intents)
 
 
-@pytest.mark.parametrize("quantity", ["up to 90 minutes", "about 90 minutes", "≤90 minutes"])
+@pytest.mark.parametrize("quantity", ["about 90 minutes", "≤90 minutes"])
 def test_combined_request_does_not_drop_a_non_exact_duration_clause(api, quantity):
     client, service, session, headers = api
     message = "Replace Bixby Creek Bridge with Pfeiffer Big Sur State Park; " + f"give Griffith Observatory {quantity}."
@@ -735,6 +853,7 @@ def test_combined_request_does_not_drop_a_non_exact_duration_clause(api, quantit
 @pytest.mark.parametrize(
     "message",
     [
+        GRIFFITH_VISIT_DURATION,
         "Give Griffith Observatory exactly 90 minutes instead of 45 minutes.",
         "Give Griffith Observatory only 90 minutes.",
         "Give Griffith Observatory 90 minutes on day 7.",
@@ -777,3 +896,30 @@ def test_exact_duration_wording_retains_exact_parameters(api, message):
             {key: value for key, value in intent.as_dict().items() if value is not None} for intent in result.intents
         ] == [expected]
     assert len(calls) == 1
+    context_record = json.loads(
+        calls[0]["input"].split("<workspace_context>\n", 1)[1].split("\n</workspace_context>", 1)[0]
+    )
+    bound_edit = context_record["resolved_stop_edit_intents"]
+    assert [{key: value for key, value in intent.items() if value is not None} for intent in bound_edit] == [expected]
+
+
+def test_combined_explicit_maximum_is_preserved_without_provider_dispatch(api):
+    client, service, session, headers = api
+    message = "Replace Bixby Creek Bridge with Pfeiffer Big Sur State Park; give Griffith Observatory up to 90 minutes."
+    response = client.post(
+        f"/api/sessions/{session['session_id']}/copilot/messages",
+        headers=headers,
+        json={"expected_revision": 0, "client_message_id": "client_message_" + uuid4().hex, "message": message},
+    )
+    assert response.status_code == 200
+    interpretation = response.json()["turn"]["interpretation"]
+    assert interpretation["state"] == "proposal_ready"
+    assert [row["type"] for row in interpretation["intents"]] == ["replace_nearby", "set_stop_duration"]
+    assert interpretation["intents"][1]["parameters"]["duration"] == {
+        "mode": "maximum",
+        "preferred_minutes": None,
+        "minimum_minutes": None,
+        "maximum_minutes": 90,
+    }
+    current = service.workspace.authenticate(session["session_id"], headers["X-Session-Token"])
+    assert current.draft == [] and current.proposal is None and current.revision == 0

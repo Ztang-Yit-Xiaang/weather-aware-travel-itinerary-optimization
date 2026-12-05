@@ -97,3 +97,25 @@ def test_removal_needs_an_accepted_stop_and_no_parameters(client):
         client, [{"type": "remove_stop", "target": "sequoia_national_park", "parameters": {"day": 2}}]
     )
     assert with_parameters.status_code == 422
+
+
+def test_a_dated_whole_trip_plan_keeps_removal_in_its_own_draft(tmp_path):
+    from itinerary_system.product_app.registry import ProductRunRegistry
+    from itinerary_system.product_app.service import ProductService
+    from itinerary_system.product_app.workspace import WorkspaceError
+
+    service = ProductService(ProductRunRegistry(ROOT, REGISTRY), tmp_path / "state")
+    service.load("california_coast_coherent_demo_v1")
+    compiler = service._draft_compilers["california_coast_coherent_demo_v1"]
+    scenario = compiler._base_bundle.run_manifest["scenario"]
+    bundle = {
+        "plan": compiler.parent_plan,
+        "route_matrix": compiler._base_bundle.route_matrix,
+        "days": scenario["days"],
+        "place_sources": scenario["place_sources"],
+        "excluded_stop_ids": [],
+    }
+    dated = compiler.for_parent(compiler.parent_plan, planning_bundle=bundle)
+    assert dated.capabilities()["operations"]["remove_stop"]["preview_executable"] is False
+    with pytest.raises(WorkspaceError, match="stop_removal_requires_separate_draft"):
+        dated.compile([REPLACE_BIXBY, _remove("sequoia_national_park")], accepted_plan_id=dated.parent_plan_id)

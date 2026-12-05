@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 import xml.etree.ElementTree as ET
+from urllib.parse import urlsplit
 
 import verify_e2e1_vertical_slice as core
 from verify_e2e1_self_managed import _http, _proposal
@@ -100,6 +103,120 @@ def _same_map(ack, parent):
         ),
         "accepted_map_changed",
     )
+
+
+def draft_impact_recovery(value, records, parent, context, owner, journeys):
+    expected = {"type": "set_stop_role", "target": "griffith_observatory", "parameters": {"role": "scenic_stop"}}
+    require(
+        value["context"] == context
+        and value["parent"] == parent
+        and value["assertions_passed"] is True
+        and value["phase"] == "fault_draft_impact"
+        and value["expected"] == expected
+        and owner["accepted_plan_id"] == parent["active_plan_id"],
+        "recovery_operation_scope_invalid",
+    )
+    stages = [
+        record
+        for record in records
+        if record["method"] == "POST"
+        and record["phase"] == value["phase"]
+        and urlsplit(record["url"]).path.endswith("/draft/operations")
+    ]
+    undos = [
+        record
+        for record in records
+        if record["method"] == "POST"
+        and record["phase"] == value["undo_phase"]
+        and urlsplit(record["url"]).path.endswith("/draft/undo")
+    ]
+    require(len(stages) == len(undos) == 1, "recovery_stage_or_undo_unbound")
+    stage, undo = value["stage"], value["undo"]
+    operation, session = stage["operation"], stage["session"]
+    require(
+        {key: operation[key] for key in expected} == expected
+        and operation["source"] == "map"
+        and session["draft"] == [operation]
+        and undo["undone"] == operation
+        and undo["session"]["draft"] == []
+        and all(
+            result["session"][key] == owner[key]
+            for result in (stage, undo)
+            for key in ("session_id", "run_id", "trip_id", "accepted_plan_id")
+        )
+        and records.index(stages[0]) < records.index(undos[0]),
+        "recovery_operation_or_owner_changed",
+    )
+    request = json.loads(stages[0]["request_body_utf8"])
+    for record, action, result, revision in (
+        (stages[0], "operations", stage, request["expected_revision"]),
+        (undos[0], "undo", undo, session["revision"]),
+    ):
+        payload = json.loads(record["request_body_utf8"])
+        fields = {"expected_revision", "mutation_id"} | (
+            set(expected) | {"source"} if action == "operations" else set()
+        )
+        require(
+            record["response_status_code"] == 200
+            and urlsplit(record["url"]).path == f"/api/sessions/{owner['session_id']}/draft/{action}"
+            and record["request_body_sha256"] == hashlib.sha256(record["request_body_utf8"].encode()).hexdigest()
+            and record["response_body_sha256"] == hashlib.sha256(record["response_body_utf8"].encode()).hexdigest()
+            and json.loads(record["response_body_utf8"]) == result
+            and set(result) == {"session", "mutation_receipt", "operation" if action == "operations" else "undone"}
+            and set(payload) == fields
+            and type(revision) is int
+            and revision >= 0
+            and type(payload["expected_revision"]) is int
+            and payload["expected_revision"] == revision
+            and isinstance(payload["mutation_id"], str)
+            and re.fullmatch(r"mutation_[0-9a-f]{32}", payload["mutation_id"]) is not None
+            and type(result["session"]["revision"]) is int
+            and result["session"]["revision"] == revision + 1
+            and isinstance(result.get("mutation_receipt"), dict)
+            and all(
+                type(result["mutation_receipt"].get(key)) is int for key in ("expected_revision", "committed_revision")
+            )
+            and result["mutation_receipt"]
+            == {
+                "action": action,
+                "mutation_id": payload["mutation_id"],
+                "expected_revision": revision,
+                "committed_revision": revision + 1,
+                "request_sha256": hashlib.sha256(
+                    json.dumps(
+                        {"action": action, "payload": payload},
+                        sort_keys=True,
+                        separators=(",", ":"),
+                        ensure_ascii=False,
+                        allow_nan=False,
+                    ).encode("utf-8")
+                ).hexdigest(),
+            }
+            and (
+                action == "undo"
+                or (all(payload[key] == expected[key] for key in expected) and payload["source"] == "map")
+            ),
+            "recovery_mutation_envelope_unbound",
+        )
+    require(
+        json.loads(undos[0]["request_body_utf8"])["mutation_id"] != request["mutation_id"],
+        "recovery_mutation_id_reused",
+    )
+    retries = [row for row in journeys if row["binding_id"] == "retry_draft_impact"]
+    require(
+        len(retries) == 1
+        and retries[0]["context"] == context
+        and isinstance(value.get("retry_phase"), str)
+        and re.fullmatch(r"general_retry_draft_impact_[0-9]+", value["retry_phase"]) is not None
+        and retries[0]["phase"] == value["retry_phase"]
+        and value["undo_phase"] == "cleanup_draft_impact"
+        and value["retry_phase"] != value["undo_phase"]
+        and retries[0]["semantic"]["schema_version"] == "control-draft-impact-recovery-v1"
+        and retries[0]["session_before"] == retries[0]["session_after"] == session,
+        "recovery_retry_session_unbound",
+    )
+    _same_map(value["map_after_undo"], parent)
+    return 1
 
 
 def cross_family_negative(row, typed):
@@ -500,9 +617,17 @@ def _verify(root, base_url):
         require(
             len(previews) == len(accepts) == (1 if context == "accepted_child" else 0), "preview_accept_count_invalid"
         )
+        recovery_count = draft_impact_recovery(
+            load(base / "draft_impact_recovery_operation.json"),
+            records,
+            parent,
+            context,
+            bindings[0]["session"],
+            general_rows["journeys"],
+        )
         require(
             len([http for http in records if http["method"] == "POST" and http["url"].endswith("/draft/operations")])
-            == 22 + len(cross) + len(previews),
+            == 22 + len(cross) + len(previews) + recovery_count,
             "unobserved_draft_mutation",
         )
         if previews:

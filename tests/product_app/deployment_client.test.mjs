@@ -80,7 +80,10 @@ function loginDocument() {
   return {document, screen, shell, descendants};
 }
 
-function harness({config = CONFIG, href = PAGE, storage = memory(), respond, now = () => TIME, dom = loginDocument()} = {}) {
+function harness({
+  config = CONFIG, href = PAGE, storage = memory(), respond, now = () => TIME,
+  dom = loginDocument(), recoveryStorage, history,
+} = {}) {
   const location = new URL(href);
   const calls = [];
   const fetch = (input, options) => {
@@ -88,7 +91,7 @@ function harness({config = CONFIG, href = PAGE, storage = memory(), respond, now
     if (respond) return respond(input, options, calls.length);
     return Promise.resolve(String(input).includes("/auth/v1/token?") ? json(authSession()) : json({ok: true}));
   };
-  const client = createDeploymentClient({config, location, fetch, storage, document: dom.document, now});
+  const client = createDeploymentClient({config, location, fetch, storage, document: dom.document, now, recoveryStorage, history});
   return {client, config, location, storage, calls, ...dom};
 }
 
@@ -105,6 +108,84 @@ async function signIn(h) {
 }
 
 const savedKey = h => [...h.storage.data.keys()].find(key => key.startsWith("product:hosted-auth:v1:"));
+
+test("password recovery sends a PKCE link and changes the password with only the one-time recovery session", async () => {
+  const config = {...CONFIG, allow_password_recovery: true};
+  const recoveryStorage = memory();
+  const request = harness({config, recoveryStorage});
+  request.client.ensureHostedLogin();
+  request.descendants(request.screen).find(node => node.textContent === "Forgot password?").listeners.get("click")();
+  request.document.getElementById("hosted-sign-in-email").value = "owner@example.test";
+  await request.screen.children[0].submit();
+  const sent = new URL(request.calls[0].input);
+  assert.equal(sent.pathname, "/auth/v1/recover");
+  assert.equal(sent.searchParams.get("redirect_to"), "https://owner.github.io/repo/?auth=recovery");
+  const requestBody = JSON.parse(request.calls[0].options.body);
+  assert.equal(requestBody.email, "owner@example.test");
+  assert.match(requestBody.code_challenge, /^[A-Za-z0-9_-]{43}$/);
+  assert.equal(requestBody.code_challenge_method, "s256");
+  assert.match(request.screen.textContent, /If an account matches/);
+  assert.equal(savedKey(request), undefined);
+  const pending = JSON.parse([...recoveryStorage.data.values()][0]);
+  const code = "single-use-code-0123456789";
+  const seen = [];
+  const callback = harness({
+    config, recoveryStorage, href: `https://owner.github.io/repo/?auth=recovery&code=${code}`,
+    history: {replaceState(_state, _title, url) { seen.push(url); }},
+    respond: (_url, _options, count) => {
+      assert.deepEqual(seen, ["https://owner.github.io/repo/"]);
+      return count === 1 ? json(authSession()) : json({ok: true});
+    },
+  });
+  callback.client.ensureHostedLogin();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(callback.screen.textContent, /Choose a new password/);
+  assert.deepEqual(JSON.parse(callback.calls[0].options.body), {auth_code: code, code_verifier: pending.verifier});
+  assert.equal(recoveryStorage.data.size, 0);
+  assert.equal(savedKey(callback), undefined);
+  callback.document.getElementById("hosted-sign-in-password").value = "fresh-test-password";
+  await callback.screen.children[0].submit();
+  assert.equal(callback.calls[1].input, `${CONFIG.supabase_url}/auth/v1/user`);
+  assert.equal(callback.calls[1].options.method, "PUT");
+  assert.equal(callback.calls[1].options.headers.Authorization, `Bearer ${authSession().access_token}`);
+  assert.deepEqual(JSON.parse(callback.calls[1].options.body), {password: "fresh-test-password"});
+  assert.match(callback.screen.textContent, /Password updated/);
+  assert.equal(savedKey(callback), undefined);
+});
+
+test("signup requests confirmation and an email link without its browser verifier cannot create a session", async () => {
+  const config = {...CONFIG, allow_signup: true};
+  const recoveryStorage = memory();
+  const request = harness({config, recoveryStorage});
+  request.client.ensureHostedLogin();
+  request.descendants(request.screen).find(node => node.textContent === "Create an account").listeners.get("click")();
+  await fillLogin(request).submit();
+  const target = new URL(request.calls[0].input);
+  assert.equal(target.pathname, "/auth/v1/signup");
+  assert.equal(target.searchParams.get("redirect_to"), "https://owner.github.io/repo/?auth=signup");
+  assert.match(request.screen.textContent, /confirmation link/);
+  assert.equal(request.client.workspaceAccountScope(), null);
+  const forged = harness({
+    config, recoveryStorage: memory(), href: "https://owner.github.io/repo/?auth=signup&code=plausible-single-use-code",
+    history: {replaceState(_state, _title, url) { assert.equal(url, "/repo/"); }},
+  });
+  forged.client.ensureHostedLogin();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(forged.calls.length, 0);
+  assert.match(forged.screen.textContent, /invalid or expired/);
+  assert.equal(savedKey(forged), undefined);
+  const confirmed = harness({
+    config, recoveryStorage, href: "https://owner.github.io/repo/?auth=signup&code=valid-single-use-code",
+    history: {replaceState() {}},
+    respond: () => json(authSession()),
+  });
+  confirmed.client.ensureHostedLogin();
+  await new Promise(resolve => setImmediate(resolve));
+  const status = confirmed.document.getElementById("hosted-sign-in-error");
+  assert.match(status.textContent, /Email confirmed/);
+  assert.equal(status.getAttribute("role"), "status");
+  assert.equal(savedKey(confirmed), undefined);
+});
 
 test("absent/null config preserves native local fetch arguments, result identity and pathname routing", async () => {
   const input = {opaque: true};
@@ -550,4 +631,25 @@ test("explicit sign-in after an API auth denial reloads the workspace without re
   assert.equal(reloads, 1);
   assert.equal(h.calls.length, 3, "only the initial sign-in, denied action, and explicit second sign-in run");
   assert.ok(h.storage.getItem(savedKey(h)));
+});
+
+test("a public trial needs no sign-in and sends API calls to the API origin without a token", async () => {
+  const calls = [];
+  const client = createDeploymentClient({
+    config: {...CONFIG, public_trial: true},
+    location: new URL(PAGE),
+    fetch: async (input, options) => { calls.push({input, options}); return json({ok: true}); },
+    storage: memory(),
+    document: null,
+  });
+  await client.ensureHostedLogin();
+  const response = await client.productFetch("/api/sessions", {method: "POST", body: "{}"});
+  assert.equal(response.status, 200);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].input, "https://api.example.test/api/sessions");
+  assert.equal(new Headers(calls[0].options.headers).has("Authorization"), false);
+  assert.equal(calls[0].options.credentials, "omit");
+  assert.throws(() => createDeploymentClient({
+    config: {...CONFIG, public_trial: "yes"}, location: new URL(PAGE), fetch: async () => json({}),
+  }), /sign-in configuration is invalid/);
 });

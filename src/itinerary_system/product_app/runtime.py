@@ -47,14 +47,14 @@ BUILD_FINGERPRINT_SUFFIXES = frozenset(
         ".py",
         ".svg",
         ".webmanifest",
+        ".woff",
     }
 )
 
 
-def product_build_id(repository_root: Path) -> str:
-    """Fingerprint the browser/backend contract loaded by one server process."""
+def _build_candidates(repository_root: Path) -> list[Path]:
+    """Every file whose bytes make up the browser/backend contract of one server process."""
 
-    digest = hashlib.sha256()
     product_root = repository_root / "src" / "itinerary_system" / "product_app"
     route_registration = repository_root / "configs" / "product_route_delta.json"
     candidates = [
@@ -90,7 +90,28 @@ def product_build_id(repository_root: Path) -> str:
         and not path.is_relative_to(product_root)
         and path not in candidates
     )
-    for path in sorted(candidates):
+    return sorted(candidates)
+
+
+def _build_stat_signature(repository_root: Path) -> tuple[tuple[str, int | None, int | None], ...]:
+    """Paths, sizes and modification times of the build files, read without opening them."""
+
+    signature = []
+    for path in _build_candidates(repository_root):
+        try:
+            stat = path.stat()
+        except OSError:
+            signature.append((str(path), None, None))
+        else:
+            signature.append((str(path), stat.st_mtime_ns, stat.st_size))
+    return tuple(signature)
+
+
+def product_build_id(repository_root: Path) -> str:
+    """Fingerprint the browser/backend contract loaded by one server process."""
+
+    digest = hashlib.sha256()
+    for path in _build_candidates(repository_root):
         relative_path = path.relative_to(repository_root).as_posix()
         digest.update(relative_path.encode("utf-8"))
         digest.update(b"\0")
@@ -122,12 +143,17 @@ class ProductRuntime:
     ) -> None:
         self.config = config
         self._copilot = copilot
+        # The signature is read before the bytes: a file changed in between then differs from the
+        # signature, so the next check hashes again instead of missing the change.
+        self._build_signature = _build_stat_signature(config.repository_root)
         self.build_id = product_build_id(config.repository_root)
         self._build_changed = False
         self._build_lock = threading.Lock()
         self.registry: ProductRunRegistry | None = None
         self.service: ProductService | None = None
         self.routing = routing
+        self._default_routing: RuntimeRoutingService | None = None
+        self._routing_health: RuntimeRoutingService | None = None
         self.state_layout = LocalStateLayout(config.state_root)
         self._components: dict[str, ComponentHealthV1] = {}
         self._initialized = False
@@ -138,8 +164,15 @@ class ProductRuntime:
         """Reject detected source drift until this server process is restarted."""
         with self._build_lock:
             if not self._build_changed:
+                # Every API and static request runs this check. Reading and hashing every source
+                # file each time took seconds under load, so the bytes are hashed again only when a
+                # file's path, size or modification time changed.
                 try:
-                    self._build_changed = product_build_id(self.config.repository_root) != self.build_id
+                    signature = _build_stat_signature(self.config.repository_root)
+                    if signature != self._build_signature:
+                        self._build_changed = product_build_id(self.config.repository_root) != self.build_id
+                        if not self._build_changed:
+                            self._build_signature = signature
                 except OSError:
                     self._build_changed = True
             if self._build_changed:
@@ -202,6 +235,10 @@ class ProductRuntime:
             try:
                 if self.routing is None:
                     self.routing = RuntimeRoutingService(
+                        base_url=self.config.routing_base_url,
+                    )
+                    self._default_routing = self.routing
+                    self._routing_health = RuntimeRoutingService(
                         base_url=self.config.routing_base_url,
                         timeout_seconds=1.0,
                     )
@@ -313,10 +350,13 @@ class ProductRuntime:
     def _probe_routing(self) -> ComponentHealthV1:
         """Exercise one bounded nearest-road query without mutating product state."""
 
-        if self.routing is None:
+        router = self.routing
+        if router is self._default_routing:
+            router = self._routing_health
+        if router is None:
             return _component("routing", "degraded", False, "routing_unavailable")
         try:
-            result = self.routing.nearest("routing_health_probe", (34.0522, -118.2437))
+            result = router.nearest("routing_health_probe", (34.0522, -118.2437))
         except RuntimeRoutingError as exc:
             return _component("routing", "degraded", False, exc.code)
         if result.validation_state == "rejected":

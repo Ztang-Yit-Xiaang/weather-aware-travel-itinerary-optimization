@@ -137,6 +137,7 @@ def test_route_preserves_real_costs_geometry_and_ors_provenance(tmp_path, clock)
     assert result.routing_profile == "driving"
     call = transport.calls[0]
     assert call["url"] == "https://api.heigit.org/openrouteservice/v2/directions/driving-car/geojson"
+    assert call["headers"]["Accept"] == "application/geo+json"
     assert call["json_body"]["coordinates"] == [[-118.25, 34.05], [-118.24, 34.055]]
     assert call["json_body"]["radiuses"] == [350, 350]
     assert call["json_body"]["instructions"] is False
@@ -221,6 +222,15 @@ def test_matrix_is_sorted_directed_and_has_no_geometry_or_unreachable_costs(tmp_
     }
 
 
+def test_matrix_accepts_omitted_snap_distance_for_exact_match(tmp_path, clock):
+    payload = matrix_payload()
+    del payload["sources"][0]["snapped_distance"]
+    del payload["destinations"][0]["snapped_distance"]
+    result = service(tmp_path, FakeTransport(payload), clock).table(RouteMatrixRequest("ctx", {"a": A, "b": B, "c": C}))
+    assert result.cells["a", "b"].road_validated
+    assert result.cells["b", "a"].road_validated
+
+
 @pytest.mark.parametrize(
     "mutation,code",
     [
@@ -233,6 +243,8 @@ def test_matrix_is_sorted_directed_and_has_no_geometry_or_unreachable_costs(tmp_
         (lambda p: p["distances"][0].__setitem__(1, True), "routing_response_invalid"),
         (lambda p: p["sources"][0].update(snapped_distance=501), "table_endpoint_snap_too_far"),
         (lambda p: p["destinations"][1].update(location=[-120, 35]), "table_endpoint_snap_too_far"),
+        (lambda p: p["sources"][0].update(snapped_distance=None), "routing_response_invalid"),
+        (lambda p: p["destinations"].__setitem__(1, {"location": [B[1] + 0.0001, B[0]]}), "routing_response_invalid"),
         (lambda p: p["sources"].__setitem__(0, None), "routing_response_invalid"),
     ],
 )

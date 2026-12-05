@@ -10,6 +10,7 @@ from typing import Any
 
 from ..plans import ConstraintScope, ConstraintStrength, active_owned_constraints
 from ..plans.attribute_ownership import attribute_ownership_rows, canonical_attribute_value
+from ..plans.models import duration_satisfies
 from ..research_artifacts import PlanArtifactV2, PlannerRun, stable_content_hash
 from ..routing import RouteMatrix, RouteMatrixError, validate_route_matrix
 from .certificate import EvaluationFinding, PlanEvaluationCertificate
@@ -50,6 +51,7 @@ class PlanEvaluatorConfig:
     unavailable_lodging_ids: tuple[str, ...] = ()
     require_lodging_assignments: bool = True
     include_schedule_metrics: bool = False
+    official_visit_access: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 class PlanEvaluator:
@@ -121,7 +123,11 @@ class PlanEvaluator:
         self._check_owned_attribute_values(plan, attribute_rows, stop_traces, failures, warnings)
         if self.config.include_schedule_metrics:
             missing_windows = tuple(
-                sorted(stop_id for stop_id, stop in stop_lookup.items() if _opening_window(stop) == (None, None))
+                sorted(
+                    stop_id
+                    for stop_id, stop in stop_lookup.items()
+                    if stop_id not in self.config.official_visit_access and _opening_window(stop) == (None, None)
+                )
             )
             metrics["schedule_missing_opening_window_count"] = float(len(missing_windows))
             if missing_windows:
@@ -192,7 +198,11 @@ class PlanEvaluator:
             metrics,
         )
         missing_windows = tuple(
-            sorted(stop_id for stop_id, stop in stop_lookup.items() if _opening_window(stop) == (None, None))
+            sorted(
+                stop_id
+                for stop_id, stop in stop_lookup.items()
+                if stop_id not in self.config.official_visit_access and _opening_window(stop) == (None, None)
+            )
         )
         payload = {
             "schema_version": "evaluated-schedule-accounting-v1",
@@ -243,7 +253,11 @@ class PlanEvaluator:
             stop_traces=stop_traces,
         )
         missing_windows = tuple(
-            sorted(stop_id for stop_id, stop in stop_lookup.items() if _opening_window(stop) == (None, None))
+            sorted(
+                stop_id
+                for stop_id, stop in stop_lookup.items()
+                if stop_id not in self.config.official_visit_access and _opening_window(stop) == (None, None)
+            )
         )
         payload = {
             "schema_version": "evaluated-time-window-schedule-accounting-v1",
@@ -259,10 +273,11 @@ class PlanEvaluator:
                 "required_time_window_wait",
                 "required_latest_departure",
                 "day_limit",
+                *(["estimated_access_transfer"] if self.config.official_visit_access else []),
             ],
             "unavailable_components": [
                 "parking_dropoff",
-                "walking_transfer",
+                *([] if self.config.official_visit_access else ["walking_transfer"]),
                 "queue_wait",
                 "service_buffer",
             ],
@@ -408,6 +423,22 @@ class PlanEvaluator:
                     tuple(sorted(set(invalid_role_stop_ids) | set(invalid_missing_role_source_ids))),
                 )
             )
+        for role in ("origin", "destination"):
+            targets = [stop_id for stop_id, stop in stop_lookup.items() if stop.get("itinerary_role") == role]
+            if not targets:
+                continue
+            day = min(day_sequences) if role == "origin" else max(day_sequences)
+            expected = day_sequences[day][0 if role == "origin" else -1] if day_sequences[day] else None
+            anchor = (self.config.start_anchor_by_day if role == "origin" else self.config.end_anchor_by_day).get(day)
+            if len(targets) != 1 or targets[0] != expected or targets[0] != anchor:
+                failures.append(
+                    _failure(
+                        "trip_endpoint_role_invalid",
+                        f"The whole-trip {role} must be the unique matching endpoint of its first/last-day road route.",
+                        "hard",
+                        tuple(targets),
+                    )
+                )
         if len(sequence) != len(set(sequence)):
             failures.append(_failure("duplicate_visit", "Plan sequence contains duplicate stop visits.", "hard"))
         assigned_stop_ids = {stop_id for stop_ids in day_sequences.values() for stop_id in stop_ids}
@@ -465,7 +496,15 @@ class PlanEvaluator:
                 if isinstance(row.get("stop_ids"), (list, tuple))
             )
             expected_days = tuple(sorted(day_sequences.items()))
-            if len(declared) != len(plan.ordered_days) or declared != expected_days:
+            if (
+                len(declared) != len(plan.ordered_days)
+                or declared != expected_days
+                or len({row[0] for row in declared}) != len(declared)
+                or any(
+                    isinstance(row.get("day"), bool) or not isinstance(row.get("day"), int) or row["day"] <= 0
+                    for row in plan.ordered_days
+                )
+            ):
                 conflicting.add("ordered_days")
         if conflicting:
             failures.append(
@@ -628,10 +667,7 @@ class PlanEvaluator:
                 elif attribute == "duration":
                     actual = trace.get("visit_minutes")
                     declared = stop.get("duration_constraint")
-                    if (
-                        declared is not None
-                        and canonical_attribute_value("duration", declared)["preferred_minutes"] != actual
-                    ):
+                    if declared is not None and not duration_satisfies(actual, declared):
                         raise ValueError("Declared duration differs from the evaluated visit")
                     for key in ("visit_duration_minutes", "duration_minutes", "service_minutes", "dwell_minutes"):
                         value = stop.get(key)
@@ -661,7 +697,8 @@ class PlanEvaluator:
                 if attribute in {"start_time", "end_time"}:
                     required = _parse_minutes(required)
                 elif attribute == "duration":
-                    required = required["preferred_minutes"]
+                    if duration_satisfies(actual, required):
+                        continue
                 if actual == required:
                     continue
                 protected = (
@@ -761,12 +798,21 @@ class PlanEvaluator:
         warnings: list[EvaluationFinding],
     ) -> None:
         if self.config.budget_limit is not None:
-            cost = _first_float(plan.modeled_metrics, *self.config.budget_metric_names)
-            if cost is None:
+            # The stop records are summed here, so an understated modeled total cannot pass the check.
+            reported = _first_float(plan.modeled_metrics, *self.config.budget_metric_names)
+            stop_costs = {stop_id: _first_float(stop, *_STOP_COST_KEYS) for stop_id, stop in stop_lookup.items()}
+            uncosted = tuple(sorted(stop_id for stop_id, cost in stop_costs.items() if cost is None))
+            if uncosted:
                 warnings.append(
-                    _warning("budget_metric_missing", "Budget limit configured but no cost metric was found.", "soft")
+                    _warning(
+                        "budget_stop_cost_missing",
+                        "Budget limit configured but some stops have no cost; they count as zero.",
+                        "soft",
+                        uncosted,
+                    )
                 )
-            elif cost > self.config.budget_limit:
+            cost = max(reported or 0.0, sum(cost or 0.0 for cost in stop_costs.values()))
+            if cost > self.config.budget_limit:
                 failures.append(_failure("budget_exceeded", "Plan exceeds the configured budget limit.", "hard"))
         for stop_id, stop in stop_lookup.items():
             if _truthy(stop.get("closed")) or str(stop.get("closure_status", "")).lower() in {
@@ -876,6 +922,7 @@ class PlanEvaluator:
         travel_minutes = 0.0
         visit_minutes = 0.0
         waiting_minutes = 0.0
+        transfer_minutes = 0.0
         current_id = route_sequence[0] if route_sequence and route_sequence[0] not in sequence else None
         for sequence_index, stop_id in enumerate(sequence):
             incoming_origin_id = current_id
@@ -902,6 +949,13 @@ class PlanEvaluator:
             stop = stop_lookup.get(stop_id, {"stop_id": stop_id})
             window_start, window_end = _opening_window(stop)
             opening_window_source = _opening_window_source(stop)
+            access = self.config.official_visit_access.get(stop_id)
+            transfer = access["transfer_minutes_each_way"] if access else 0
+            if access is not None:
+                window_start, window_end = access["opens"], access["closes"]
+                opening_window_source = access["source_url"]
+                current_time += transfer
+                transfer_minutes += 2 * transfer
             opening_window_missing = window_start is None and window_end is None
             opening_wait: float | None = None if opening_window_missing else 0.0
             if self.config.enforce_opening_windows and window_start is not None and current_time < window_start:
@@ -946,6 +1000,26 @@ class PlanEvaluator:
             visit_minutes += duration
             current_time += duration
             departure = float(current_time)
+            if access is not None:
+                access_failures = [
+                    (access["blocking_code"], access["blocking_message"]),
+                    (
+                        "official_last_entry_missed"
+                        if access["last_entry"] is not None and service_start > access["last_entry"]
+                        else None,
+                        "The visit begins after the published last-entry time.",
+                    ),
+                    (
+                        "official_visit_ends_after_close"
+                        if window_end is not None and departure > window_end
+                        else None,
+                        "The visit would finish after the published closing time.",
+                    ),
+                ]
+                for code, message in access_failures:
+                    if code:
+                        failures.append(_failure(code, message, "hard", (stop_id,)))
+                        trace_failure_codes.append(code)
             latest = _parse_minutes(required_window.get("latest_departure")) if required_window is not None else None
             latest_status = "not_set"
             latest_overrun: float | None = None
@@ -990,9 +1064,10 @@ class PlanEvaluator:
                         "failure_codes": list(dict.fromkeys(trace_failure_codes)),
                     }
                 )
+            current_time += transfer
             current_id = stop_id
         end_anchor = route_sequence[-1] if route_sequence and route_sequence[-1] not in sequence else None
-        if end_anchor and current_id:
+        if end_anchor and current_id and end_anchor != current_id:
             leg_minutes = _route_minutes(route_matrix, current_id, end_anchor, strict=self.config.strict_routes)
             if leg_minutes is None:
                 failures.append(
@@ -1002,7 +1077,7 @@ class PlanEvaluator:
                 )
                 leg_minutes = 0.0
             travel_minutes += leg_minutes
-        total = travel_minutes + visit_minutes + waiting_minutes
+        total = travel_minutes + visit_minutes + waiting_minutes + transfer_minutes
         slack = max(0.0, self.config.max_day_minutes - total)
         overrun = max(0.0, total - self.config.max_day_minutes)
         if total > self.config.max_day_minutes:
@@ -1013,6 +1088,7 @@ class PlanEvaluator:
             "travel_minutes": float(travel_minutes),
             "visit_minutes": float(visit_minutes),
             "waiting_minutes": float(waiting_minutes),
+            **({"access_transfer_minutes": transfer_minutes} if self.config.official_visit_access else {}),
             "total_minutes": float(total),
             "limit_minutes": float(self.config.max_day_minutes),
             "slack_minutes": float(slack),
@@ -1138,7 +1214,12 @@ def _day_sequences(plan: PlanArtifactV2) -> dict[int, tuple[str, ...]]:
             continue
         for stop_id in stop_ids:
             ordered_day[str(stop_id)] = day
-    grouped: dict[int, list[str]] = {}
+    # A transit-only day still requires its anchor-to-anchor road evidence.
+    grouped: dict[int, list[str]] = {
+        day: []
+        for row in plan.ordered_days
+        if (day := _coerce_int(row.get("day"))) is not None and isinstance(row.get("stop_ids"), (list, tuple))
+    }
     for stop_id in plan.sequence:
         key = str(stop_id)
         day = _coerce_int(plan.day_assignments.get(key))
@@ -1154,10 +1235,13 @@ def _empty_trip_days(
     day_sequences: dict[int, tuple[str, ...]],
     config: PlanEvaluatorConfig,
 ) -> list[int]:
-    """Trip days (lodged or anchored on both ends) that hold no stop."""
-    lodged = {_coerce_int(day) for day in (plan.lodging_assignments or {})}
-    anchored = set(config.start_anchor_by_day) & set(config.end_anchor_by_day)
-    return sorted(day for day in lodged & anchored if day is not None and day not in day_sequences)
+    """Trip days anchored on both ends that hold no stop.
+
+    A day needs no lodging to be driven: the last day often has no hotel, but its drive
+    from the start anchor to the end anchor is still checked.
+    """
+    anchored = {_coerce_int(day) for day in set(config.start_anchor_by_day) & set(config.end_anchor_by_day)}
+    return sorted(day for day in anchored if day is not None and day not in day_sequences)
 
 
 def _route_sequence(day: int, sequence: tuple[str, ...], config: PlanEvaluatorConfig) -> tuple[str, ...]:
@@ -1169,7 +1253,7 @@ def _route_sequence(day: int, sequence: tuple[str, ...], config: PlanEvaluatorCo
     parts.extend(sequence)
     if end:
         parts.append(str(end))
-    return tuple(parts)
+    return tuple(value for index, value in enumerate(parts) if index == 0 or value != parts[index - 1])
 
 
 def _route_minutes(route_matrix: RouteMatrix, origin: str, destination: str, *, strict: bool) -> float | None:
@@ -1294,6 +1378,9 @@ def _first_nonempty(record: dict[str, Any], *keys: str) -> Any:
         if value is not None and str(value).strip():
             return value
     return None
+
+
+_STOP_COST_KEYS = ("estimated_cost", "cost", "price", "visit_cost")
 
 
 def _first_float(record: dict[str, Any], *keys: str) -> float | None:

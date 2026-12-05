@@ -184,6 +184,53 @@ def test_each_itinerary_day_has_points_inside_two_km(registered_delta, day):
         assert "visitor area" in result["search_context"]["name"]
 
 
+def test_interest_region_at_every_registered_stop_and_route_leg(registered_delta, monkeypatch, record_property):
+    client, payload, service, session, parent, geography, _ = registered_delta
+    monkeypatch.setattr(service.nearby_places, "online_enabled", False)
+    before = deepcopy(session.public_dict())
+    legs = [feature["properties"] for feature in geography["validated_legs"]["features"]]
+    stops = [feature["properties"] for feature in geography["stops"]["features"]]
+    assert {stop["stop_id"] for stop in stops} == set(parent["sequence"])
+    first_leg_by_day = {}
+    for leg in legs:
+        first_leg_by_day.setdefault(leg["day"], leg["route_leg_id"])
+    contexts = [{"day": leg["day"], "route_leg_id": leg["route_leg_id"]} for leg in legs] + [
+        {
+            "day": stop["day"],
+            "route_leg_id": first_leg_by_day[stop["day"]],
+            "focus_stop_id": stop["stop_id"],
+        }
+        for stop in stops
+    ]
+    for context in contexts:
+        response = client.get(
+            f"/api/sessions/{session.session_id}/map/interest-regions",
+            headers={"X-Session-Token": payload["mutation_token"]},
+            params={**context, "expected_revision": session.revision, "radius_km": 2, "plan_id": parent["plan_id"]},
+        )
+        assert response.status_code == 200, (context, response.text)
+        result = response.json()
+        if "focus_stop_id" in context:
+            assert result["search_context"]["stop_id"] == context["focus_stop_id"]
+        assert result["accepted_plan_id"] == parent["plan_id"]
+        assert all(0 <= point["distance_from_focus_km"] <= 2 for point in result["poi_predictions"])
+        surface = result["surface"]
+        if surface["status"] == "ready":
+            assert {feature["properties"]["mass_level"] for feature in surface["regions_geojson"]["features"]} == {
+                0.5,
+                0.8,
+                0.95,
+            }
+        else:
+            assert surface["unavailable_reason"]
+        record_property(
+            "interest_context", {**context, "predictions": len(result["poi_predictions"]), "surface": surface["status"]}
+        )
+    assert session.public_dict() == before
+    record_property("interest_stop_count", len(stops))
+    record_property("interest_leg_count", len(legs))
+
+
 def test_large_park_search_is_explicit_and_original_pin_remains_available(registered_delta):
     nearby = _nearby_request(registered_delta, day=3, radius_km=2).json()
     original = _nearby_request(registered_delta, day=3, radius_km=2, search_area="itinerary_pin").json()

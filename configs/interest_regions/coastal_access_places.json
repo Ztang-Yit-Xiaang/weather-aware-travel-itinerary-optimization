@@ -1,0 +1,348 @@
+{
+  "schema_version": "interest-local-places-v1",
+  "attribution": "California State Parks and National Park Service",
+  "license_url": null,
+  "retrieved_at": "2026-11-11T22:09:45+00:00",
+  "places": [
+    {
+      "place_id": "csp_entry_gis0006965",
+      "name": "Leo Carrillo State Park entrance",
+      "display_coordinate": {
+        "latitude": 34.0449048158468,
+        "longitude": -118.935012301548
+      },
+      "place_categories": [
+        "nature",
+        "outdoor"
+      ],
+      "description": "California State Parks maps this entrance for Leo Carrillo State Park in Los Angeles County. Check the park page for current access and closures.",
+      "source_refs": [
+        "https://www.parks.ca.gov/?page_id=616",
+        "https://services2.arcgis.com/AhxrK3F6WM8ECvDi/arcgis/rest/services/ParkEntryPoints/FeatureServer/2"
+      ],
+      "source_attribution": "California State Parks",
+      "location_kind": "park_entry",
+      "coordinate_role": "agency_mapped_entrance"
+    },
+    {
+      "place_id": "csp_entry_gis0006976",
+      "name": "Malibu Creek State Park entrance",
+      "display_coordinate": {
+        "latitude": 34.100773460008,
+        "longitude": -118.711342103071
+      },
+      "place_categories": [
+        "nature",
+        "outdoor"
+      ],
+      "description": "California State Parks maps this entrance for Malibu Creek State Park in Los Angeles County. Check the park page for current access and closures.",
+      "source_refs": [
+        "https://www.parks.ca.gov/?page_id=614",
+        "https://services2.arcgis.com/AhxrK3F6WM8ECvDi/arcgis/rest/services/ParkEntryPoints/FeatureServer/2"
+      ],
+      "source_attribution": "California State Parks",
+      "location_kind": "park_entry",
+      "coordinate_role": "agency_mapped_entrance"
+    },
+    {
+      "place_id": "csp_entry_gis0006938",
+      "name": "Hearst San Simeon State Park entrance",
+      "display_coordinate": {
+        "latitude": 35.5993928409123,
+        "longitude": -121.125454788864
+      },
+      "place_categories": [
+        "nature",
+        "outdoor"
+      ],
+      "description": "California State Parks maps this entrance for Hearst San Simeon State Park in San Luis Obispo County. Check the park page for current access and closures.",
+      "source_refs": [
+        "https://www.parks.ca.gov/?page_id=590",
+        "https://services2.arcgis.com/AhxrK3F6WM8ECvDi/arcgis/rest/services/ParkEntryPoints/FeatureServer/2"
+      ],
+      "source_attribution": "California State Parks",
+      "location_kind": "park_entry",
+      "coordinate_role": "agency_mapped_entrance"
+    },
+    {
+      "place_id": "csp_entry_gis0006998",
+      "name": "Morro Bay State Park entrance",
+      "display_coordinate": {
+        "latitude": 35.3465338343615,
+        "longitude": -120.84199372041
+      },
+      "place_categories": [
+        "nature",
+        "outdoor"
+      ],
+      "description": "California State Parks maps this entrance for Morro Bay State Park in San Luis Obispo County. Check the park page for current access and closures.",
+      "source_refs": [
+        "https://www.parks.ca.gov/?page_id=594",
+        "https://services2.arcgis.com/AhxrK3F6WM8ECvDi/arcgis/rest/services/ParkEntryPoints/FeatureServer/2"
+      ],
+      "source_attribution": "California State Parks",
+      "location_kind": "park_entry",
+      "coordinate_role": "agency_mapped_entrance"
+    },
+    {
+      "place_id": "csp_entry_gis0007023",
+      "name": "Pismo State Beach entrance",
+      "display_coordinate": {
+        "latitude": 35.1064068248163,
+        "longitude": -120.627057664473
+      },
+      "place_categories": [
+        "nature",
+        "outdoor"
+      ],
+      "description": "California State Parks maps this entrance for Pismo State Beach in San Luis Obispo County. Check the park page for current access and closures.",
+      "source_refs": [
+        "https://www.parks.ca.gov/?page_id=595",
+        "https://services2.arcgis.com/AhxrK3F6WM8ECvDi/arcgis/rest/services/ParkEntryPoints/FeatureServer/2"
+      ],
+      "source_attribution": "California State Parks",
+      "location_kind": "park_entry",
+      "coordinate_role": "agency_mapped_entrance"
+    },
+    {
+      "place_id": "csp_entry_gis0006880",
+      "name": "Carpinteria State Beach entrance",
+      "display_coordinate": {
+        "latitude": 34.3924648195476,
+        "longitude": -119.521022426415
+      },
+      "place_categories": [
+        "nature",
+        "outdoor"
+      ],
+      "description": "California State Parks maps this entrance for Carpinteria State Beach in Santa Barbara County. Check the park page for current access and closures.",
+      "source_refs": [
+        "https://www.parks.ca.gov/?page_id=599",
+        "https://services2.arcgis.com/AhxrK3F6WM8ECvDi/arcgis/rest/services/ParkEntryPoints/FeatureServer/2"
+      ],
+      "source_attribution": "California State Parks",
+      "location_kind": "park_entry",
+      "coordinate_role": "agency_mapped_entrance"
+    },
+    {
+      "place_id": "csp_entry_gis0006925",
+      "name": "Gaviota State Park entrance",
+      "display_coordinate": {
+        "latitude": 34.4731507861537,
+        "longitude": -120.229471546493
+      },
+      "place_categories": [
+        "nature",
+        "outdoor"
+      ],
+      "description": "California State Parks maps this entrance for Gaviota State Park in Santa Barbara County. Check the park page for current access and closures.",
+      "source_refs": [
+        "https://www.parks.ca.gov/?page_id=606",
+        "https://services2.arcgis.com/AhxrK3F6WM8ECvDi/arcgis/rest/services/ParkEntryPoints/FeatureServer/2"
+      ],
+      "source_attribution": "California State Parks",
+      "location_kind": "park_entry",
+      "coordinate_role": "agency_mapped_entrance"
+    },
+    {
+      "place_id": "csp_entry_gis0007041",
+      "name": "Refugio State Beach entrance",
+      "display_coordinate": {
+        "latitude": 34.4651297943598,
+        "longitude": -120.069082520522
+      },
+      "place_categories": [
+        "nature",
+        "outdoor"
+      ],
+      "description": "California State Parks maps this entrance for Refugio State Beach in Santa Barbara County. Check the park page for current access and closures.",
+      "source_refs": [
+        "https://www.parks.ca.gov/?page_id=603",
+        "https://services2.arcgis.com/AhxrK3F6WM8ECvDi/arcgis/rest/services/ParkEntryPoints/FeatureServer/2"
+      ],
+      "source_attribution": "California State Parks",
+      "location_kind": "park_entry",
+      "coordinate_role": "agency_mapped_entrance"
+    },
+    {
+      "place_id": "csp_entry_gis0006980",
+      "name": "Manresa State Beach entrance",
+      "display_coordinate": {
+        "latitude": 36.9198899120799,
+        "longitude": -121.852865034122
+      },
+      "place_categories": [
+        "nature",
+        "outdoor"
+      ],
+      "description": "California State Parks maps this entrance for Manresa State Beach in Santa Cruz County. Check the park page for current access and closures.",
+      "source_refs": [
+        "https://www.parks.ca.gov/?page_id=545",
+        "https://services2.arcgis.com/AhxrK3F6WM8ECvDi/arcgis/rest/services/ParkEntryPoints/FeatureServer/2"
+      ],
+      "source_attribution": "California State Parks",
+      "location_kind": "park_entry",
+      "coordinate_role": "agency_mapped_entrance"
+    },
+    {
+      "place_id": "csp_entry_gis0007004",
+      "name": "Natural Bridges State Beach entrance",
+      "display_coordinate": {
+        "latitude": 36.9522499007649,
+        "longitude": -122.05721206929
+      },
+      "place_categories": [
+        "nature",
+        "outdoor"
+      ],
+      "description": "California State Parks maps this entrance for Natural Bridges State Beach in Santa Cruz County. Check the park page for current access and closures.",
+      "source_refs": [
+        "https://www.parks.ca.gov/?page_id=541",
+        "https://services2.arcgis.com/AhxrK3F6WM8ECvDi/arcgis/rest/services/ParkEntryPoints/FeatureServer/2"
+      ],
+      "source_attribution": "California State Parks",
+      "location_kind": "park_entry",
+      "coordinate_role": "agency_mapped_entrance"
+    },
+    {
+      "place_id": "csp_entry_gis0007006",
+      "name": "New Brighton State Beach entrance",
+      "display_coordinate": {
+        "latitude": 36.9799129116382,
+        "longitude": -121.937886054544
+      },
+      "place_categories": [
+        "nature",
+        "outdoor"
+      ],
+      "description": "California State Parks maps this entrance for New Brighton State Beach in Santa Cruz County. Check the park page for current access and closures.",
+      "source_refs": [
+        "https://www.parks.ca.gov/?page_id=542",
+        "https://services2.arcgis.com/AhxrK3F6WM8ECvDi/arcgis/rest/services/ParkEntryPoints/FeatureServer/2"
+      ],
+      "source_attribution": "California State Parks",
+      "location_kind": "park_entry",
+      "coordinate_role": "agency_mapped_entrance"
+    },
+    {
+      "place_id": "csp_entry_gis0007068",
+      "name": "Seacliff State Beach entrance",
+      "display_coordinate": {
+        "latitude": 36.9727649127137,
+        "longitude": -121.912763049757
+      },
+      "place_categories": [
+        "nature",
+        "outdoor"
+      ],
+      "description": "California State Parks maps this entrance for Seacliff State Beach in Santa Cruz County. Check the park page for current access and closures.",
+      "source_refs": [
+        "https://www.parks.ca.gov/?page_id=543",
+        "https://services2.arcgis.com/AhxrK3F6WM8ECvDi/arcgis/rest/services/ParkEntryPoints/FeatureServer/2"
+      ],
+      "source_attribution": "California State Parks",
+      "location_kind": "park_entry",
+      "coordinate_role": "agency_mapped_entrance"
+    },
+    {
+      "place_id": "csp_entry_gis0007082",
+      "name": "Sunset State Beach entrance",
+      "display_coordinate": {
+        "latitude": 36.8970149112682,
+        "longitude": -121.837473029651
+      },
+      "place_categories": [
+        "nature",
+        "outdoor"
+      ],
+      "description": "California State Parks maps this entrance for Sunset State Beach in Santa Cruz County. Check the park page for current access and closures.",
+      "source_refs": [
+        "https://www.parks.ca.gov/?page_id=544",
+        "https://services2.arcgis.com/AhxrK3F6WM8ECvDi/arcgis/rest/services/ParkEntryPoints/FeatureServer/2"
+      ],
+      "source_attribution": "California State Parks",
+      "location_kind": "park_entry",
+      "coordinate_role": "agency_mapped_entrance"
+    },
+    {
+      "place_id": "csp_entry_gis0006913",
+      "name": "Emma Wood State Beach entrance",
+      "display_coordinate": {
+        "latitude": 34.2818048198414,
+        "longitude": -119.317012383447
+      },
+      "place_categories": [
+        "nature",
+        "outdoor"
+      ],
+      "description": "California State Parks maps this entrance for Emma Wood State Beach in Ventura County. Check the park page for current access and closures.",
+      "source_refs": [
+        "https://www.parks.ca.gov/?page_id=604",
+        "https://services2.arcgis.com/AhxrK3F6WM8ECvDi/arcgis/rest/services/ParkEntryPoints/FeatureServer/2"
+      ],
+      "source_attribution": "California State Parks",
+      "location_kind": "park_entry",
+      "coordinate_role": "agency_mapped_entrance"
+    },
+    {
+      "place_id": "csp_entry_gis0007031",
+      "name": "Point Mugu State Park entrance",
+      "display_coordinate": {
+        "latitude": 34.1054385932551,
+        "longitude": -119.064895016578
+      },
+      "place_categories": [
+        "nature",
+        "outdoor"
+      ],
+      "description": "California State Parks maps this entrance for Point Mugu State Park in Ventura County. Check the park page for current access and closures.",
+      "source_refs": [
+        "https://www.parks.ca.gov/?page_id=630",
+        "https://services2.arcgis.com/AhxrK3F6WM8ECvDi/arcgis/rest/services/ParkEntryPoints/FeatureServer/2"
+      ],
+      "source_attribution": "California State Parks",
+      "location_kind": "park_entry",
+      "coordinate_role": "agency_mapped_entrance"
+    },
+    {
+      "place_id": "nps_lagomarsino_visitor_center",
+      "name": "Channel Islands mainland visitor center",
+      "display_coordinate": {
+        "latitude": 34.24836,
+        "longitude": -119.26675
+      },
+      "place_categories": [
+        "culture",
+        "nature"
+      ],
+      "description": "Visit the mainland exhibits at 1901 Spinnaker Drive in Ventura. Island Packers boat departures use a separate address at 1691 Spinnaker Drive.",
+      "source_refs": [
+        "https://www.nps.gov/chis/planyourvisit/visitorcenters.htm",
+        "https://www.nps.gov/planyourvisit/event-details.htm?id=CE4DE14A-B530-3CED-0834E59648014991",
+        "https://www.nps.gov/chis/planyourvisit/directions.htm"
+      ],
+      "source_attribution": "National Park Service",
+      "location_kind": "visitor_center",
+      "coordinate_role": "agency_mapped_visitor_center"
+    },
+    {
+      "place_id": "nps_bear_valley_visitor_center_parking",
+      "name": "Point Reyes Bear Valley visitor center parking",
+      "display_coordinate": {
+        "latitude": 38.0413079378,
+        "longitude": -122.799866303
+      },
+      "place_categories": [
+        "nature",
+        "outdoor"
+      ],
+      "description": "Paved visitor center parking. For visits longer than 30 minutes, the National Park Service recommends the nearby trailhead and picnic-area lot.",
+      "source_refs": [
+        "https://www.nps.gov/pore/planyourvisit/parking-lots.htm"
+      ],
+      "source_attribution": "National Park Service",
+      "location_kind": "parking",
+      "coordinate_role": "agency_mapped_parking"
+    }
+  ]
+}

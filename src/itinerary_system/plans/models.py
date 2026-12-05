@@ -13,6 +13,60 @@ from ..research_artifacts import stable_content_hash
 JsonValue = Any
 
 
+def canonical_duration_constraint(value: Any) -> dict[str, Any]:
+    """Validate the shared request/rule representation without choosing a duration."""
+    keys = ("mode", "preferred_minutes", "minimum_minutes", "maximum_minutes")
+    if not isinstance(value, dict) or set(value) != set(keys):
+        raise ValueError("duration constraint must be canonical")
+    mode = value["mode"]
+    preferred, minimum, maximum = (value[key] for key in keys[1:])
+    if any(
+        item is not None and (isinstance(item, bool) or not isinstance(item, int) or not 15 <= item <= 480)
+        for item in (preferred, minimum, maximum)
+    ):
+        raise ValueError("duration minutes must be integers from 15 to 480")
+    valid = (
+        mode == "exact"
+        and preferred is not None
+        and preferred == minimum == maximum
+        or mode == "preferred"
+        and preferred is not None
+        and minimum is None
+        and maximum is None
+        or mode == "minimum"
+        and preferred is None
+        and minimum is not None
+        and maximum is None
+        or mode == "maximum"
+        and preferred is None
+        and minimum is None
+        and maximum is not None
+        or mode == "range"
+        and preferred is None
+        and minimum is not None
+        and maximum is not None
+        and minimum <= maximum
+    )
+    if not valid:
+        raise ValueError("duration mode and bounds disagree")
+    return {key: value[key] for key in keys}
+
+
+def duration_bounds(value: Any) -> tuple[int, int]:
+    value = canonical_duration_constraint(value)
+    return value["minimum_minutes"] or 15, value["maximum_minutes"] or 480
+
+
+def duration_satisfies(minutes: Any, constraint: Any) -> bool:
+    lower, upper = duration_bounds(constraint)
+    return (
+        isinstance(minutes, (int, float))
+        and not isinstance(minutes, bool)
+        and math.isfinite(minutes)
+        and lower <= minutes <= upper
+    )
+
+
 class ConstraintOrigin(StrEnum):
     USER = "user"
     USER_BOOKING = "user_booking"
@@ -492,6 +546,8 @@ def _v5_expected_change_rows(diff: PlanDiff) -> list[dict[str, Any]]:
         )
 
     for change in diff.added_stops:
+        if change.cost == 0.0:
+            continue  # waived same-day replacement (plans.diff._waive_same_day_replacements)
         append(
             change_kind="added_stop",
             target_stop_id=change.stop_id,
@@ -641,10 +697,8 @@ def _v5_duration_observed_value(
     constraint: dict[str, JsonValue] | None,
     minutes: float | None,
 ) -> dict[str, JsonValue] | None:
-    if constraint is not None:
-        return dict(constraint)
     if minutes is None:
-        return None
+        return dict(constraint) if constraint is not None else None
     if not math.isfinite(float(minutes)) or not float(minutes).is_integer():
         raise ValueError("plan-diff-v5 duration evidence is invalid")
     exact_minutes = int(minutes)
@@ -894,16 +948,11 @@ def _valid_v5_attribute_value(attribute: str, value: Any) -> bool:
     if attribute in {"start_time", "end_time"}:
         return isinstance(value, str) and clock.fullmatch(value) is not None
     if attribute == "duration":
-        return (
-            isinstance(value, dict)
-            and set(value) == {"mode", "preferred_minutes", "minimum_minutes", "maximum_minutes"}
-            and value.get("mode") == "exact"
-            and isinstance(value.get("preferred_minutes"), int)
-            and not isinstance(value.get("preferred_minutes"), bool)
-            and 15 <= value["preferred_minutes"] <= 480
-            and value.get("minimum_minutes") == value["preferred_minutes"]
-            and value.get("maximum_minutes") == value["preferred_minutes"]
-        )
+        try:
+            canonical_duration_constraint(value)
+            return True
+        except ValueError:
+            return False
     if attribute == "time_window":
         if not isinstance(value, dict) or set(value) != {
             "schema_version",
@@ -1080,6 +1129,11 @@ def _same_finite_number(value: Any, expected: float) -> bool:
 def _v5_satisfaction(actual: Any, required: Any) -> str:
     if actual is None:
         return "unavailable"
+    if isinstance(required, dict) and "mode" in required:
+        minutes = actual.get("preferred_minutes")
+        if minutes is None:
+            return "unavailable"
+        return "satisfied" if duration_satisfies(minutes, required) else "unsatisfied"
     return "satisfied" if actual == required else "unsatisfied"
 
 

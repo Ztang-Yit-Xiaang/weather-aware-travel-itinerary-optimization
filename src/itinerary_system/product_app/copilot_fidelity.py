@@ -190,15 +190,29 @@ def _days(text: str, last_day: int) -> set[float]:
     return days
 
 
+_AMPM_RANGE = re.compile(r"\b(\d{1,2})(?::(\d\d))?\s*(?:-|–|—|to)\s*(\d{1,2})(?::(\d\d))?\s*(am|pm)\b")
+_AMPM_TIME = re.compile(r"\b(\d{1,2})(?::(\d\d))?\s*(am|pm)\b")
+
+
 def _times(text: str) -> set[str]:
-    times = {f"{int(h):02d}:{m}" for h, m in re.findall(r"\b(\d{1,2}):(\d\d)\b", text)}
-    for h1, m1, h2, m2, half in re.findall(
-        r"\b(\d{1,2})(?::(\d\d))?\s*(?:-|–|—|to)\s*(\d{1,2})(?::(\d\d))?\s*(am|pm)\b", text
-    ):
-        for h, m in ((h1, m1), (h2, m2)):
-            times.add(f"{int(h) % 12 + (12 if half == 'pm' else 0):02d}:{m or '00'}")
-    for h, m, half in re.findall(r"\b(\d{1,2})(?::(\d\d))?\s*(am|pm)\b", text):
-        times.add(f"{int(h) % 12 + (12 if half == 'pm' else 0):02d}:{m or '00'}")
+    """Each clock time once: am/pm forms first, then the remaining 24-hour times."""
+
+    def clock(hour: str, minute: str, half: str) -> str:
+        return f"{int(hour) % 12 + (12 if half == 'pm' else 0):02d}:{minute or '00'}"
+
+    times: set[str] = set()
+
+    def take_range(match: re.Match[str]) -> str:
+        h1, m1, h2, m2, half = match.groups()
+        times.update((clock(h1, m1, half), clock(h2, m2, half)))
+        return " "
+
+    def take_time(match: re.Match[str]) -> str:
+        times.add(clock(*match.groups()))
+        return " "
+
+    rest = _AMPM_TIME.sub(take_time, _AMPM_RANGE.sub(take_range, text))
+    times.update(f"{int(h):02d}:{m}" for h, m in re.findall(r"\b(\d{1,2}):(\d\d)\b", rest))
     return times
 
 
@@ -248,6 +262,10 @@ _ACTION_VERB = re.compile(
 )
 _KEEP_VERB = re.compile(r"\b(?:leave|leaving|keep|stays?)\b|保留", re.IGNORECASE)
 _FIRST = re.compile(r"\bfirst\b(?!\s+day)|第一(?![天日])", re.IGNORECASE)
+# "在 + Chinese words" that are not a day, a position, a time of day or "there": a place left in Chinese.
+_UNKNOWN_CJK_PLACE = re.compile(
+    r"在\s*(?!第|这|這|那|此|该|該|它|最|前|后|後|中|上午|下午|早上|晚上|今天|明天|当天|當天)[㐀-鿿]{2,}"
+)
 
 
 def _clauses(text: str, places: dict[str, dict[str, Any]]) -> list[tuple[str, set[str], str]]:
@@ -260,6 +278,7 @@ def _clauses(text: str, places: dict[str, dict[str, Any]]) -> list[tuple[str, se
     clause before it, so "keep A and B" applies "keep" to B. Values stay with their own clause.
     """
     rows: list[tuple[str, set[str], str]] = []
+    unknown: set[int] = set()
     pending: set[str] = set()
     last: set[str] = set()
     verb_text = ""
@@ -271,6 +290,10 @@ def _clauses(text: str, places: dict[str, dict[str, Any]]) -> list[tuple[str, se
         has_value = bool(_durations(part) or _days(part, 99) or _times(part) or _positions(part) or _FIRST.search(part))
         if own:
             subjects = own if verb else own | pending
+        elif _UNKNOWN_CJK_PLACE.search(part):
+            # "在國王峽谷停留" names a place no check could read; it is not about the stop before it.
+            subjects = set()
+            unknown.add(len(rows))
         else:
             subjects = set(pending or last)
         verb_text = part if verb else f"{verb_text} {part}".strip()
@@ -282,7 +305,7 @@ def _clauses(text: str, places: dict[str, dict[str, Any]]) -> list[tuple[str, se
         if own:
             last = subjects
     for index in range(len(rows) - 2, -1, -1):
-        if not rows[index][1]:
+        if not rows[index][1] and index not in unknown and index + 1 not in unknown:
             rows[index] = (rows[index][0], set(rows[index + 1][1]), rows[index][2])
     return rows
 
@@ -328,6 +351,16 @@ def _bound_to_clauses(context: Any, text: str, edits: list[dict[str, Any]], plac
     # A clause that asks for an action on no known stop was dropped, not resolved.
     for part, subjects, _ in rows:
         if _ACTION_VERB.search(part) and not subjects and not _KEEP_VERB.search(part) and not _PRONOUN.search(part):
+            return False
+    # The reverse direction: a clause that asks for a known kind of edit got one. "Lock A and give it
+    # 90 minutes" answered with the duration alone drops the lock. A clause whose only verbs mean
+    # "keep as is" may get no edit, and a verb no edit type names (set, change, 改) is not judged here.
+    for part, _, _ in rows:
+        verbs = [match.group(0) for match in _ACTION_VERB.finditer(part)]
+        known = [verb for verb in verbs if any(trigger.search(verb) for trigger in _TYPE_TRIGGERS.values())]
+        if not known or all(_KEEP_VERB.fullmatch(verb) for verb in known):
+            continue
+        if not any(_TYPE_TRIGGERS[intent["type"]].search(part) for intent in edits if intent["type"] in _TYPE_TRIGGERS):
             return False
     return True
 

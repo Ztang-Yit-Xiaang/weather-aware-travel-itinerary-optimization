@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from test_evaluated_stop_day import roads as roads
 
 from itinerary_system.product_app.api import create_product_app
 from itinerary_system.product_app.draft_compiler import FrozenDraftCompiler
@@ -916,3 +917,360 @@ def test_role_selection_stale_request_preserves_snapshot(tmp_path: Path) -> None
         assert rejected.status_code == 409
         assert rejected.json() == {"detail": "stale_session_revision"}
         assert snapshot.read_bytes() == before
+
+
+def test_global_trip_endpoints_change_actual_routes_days_and_survive_restart(tmp_path, roads):
+    from test_evaluated_stop_day import accept, append, preview
+
+    state = tmp_path / "endpoint-state"
+    cases = []
+    with _client(state) as client:
+        mixed = client.post("/api/sessions", json={}).json()
+        mixed_headers = {"X-Session-Token": mixed["mutation_token"]}
+        mixed_session = append(
+            client,
+            mixed["session"],
+            mixed_headers,
+            "replace_nearby",
+            "bixby_creek_bridge_viewpoint",
+            {"candidate_id": "pfeiffer_big_sur_state_park"},
+        )
+        mixed_session = append(
+            client, mixed_session, mixed_headers, "set_stop_role", "stanford_university_main_quad", {"role": "origin"}
+        )
+        mixed_impact = client.post(
+            f"/api/sessions/{mixed_session['session_id']}/draft/impact-preview",
+            headers=mixed_headers,
+            json={"expected_revision": mixed_session["revision"]},
+        ).json()
+        mixed_payload = preview(client, mixed_session, mixed_headers)
+        assert mixed_payload["proposal"]["state"] == "eligible", mixed_payload["proposal"].get("reason")
+        expected = {
+            key: mixed_session[key]
+            for key in (
+                "session_id",
+                "trip_id",
+                "run_id",
+                "revision",
+                "accepted_plan_id",
+                "draft",
+                "permission_decisions",
+                "conversation_id",
+            )
+        }
+        expected["parent_plan_content_hash"] = mixed_impact["parent_plan_content_hash"]
+        cases.append(
+            {
+                "workspace": mixed["workspace"],
+                "before_session": mixed_session,
+                "impact": mixed_impact,
+                "preview": mixed_payload,
+                "expected": expected,
+            }
+        )
+        created = client.post("/api/sessions", json={}).json()
+        headers = {"X-Session-Token": created["mutation_token"]}
+        session = append(
+            client,
+            created["session"],
+            headers,
+            "replace_nearby",
+            "bixby_creek_bridge_viewpoint",
+            {"candidate_id": "pfeiffer_big_sur_state_park"},
+        )
+        accept(client, preview(client, session, headers), headers, "global-endpoint-baseline")
+        accepted_id = None
+        for specs in [
+            [("golden_gate_bridge", "origin")],
+            [("griffith_observatory", "destination")],
+            [("stanford_university_main_quad", "origin")],
+            [("stearns_wharf", "destination")],
+            [("golden_gate_bridge", "origin"), ("griffith_observatory", "destination")],
+        ]:
+            response = client.post("/api/sessions", json={})
+            assert response.status_code == 200, response.text
+            created = response.json()
+            headers = {"X-Session-Token": created["mutation_token"]}
+            session = created["session"]
+            for target, role in specs:
+                session = append(client, session, headers, "set_stop_role", target, {"role": role})
+            impact = client.post(
+                f"/api/sessions/{session['session_id']}/draft/impact-preview",
+                headers=headers,
+                json={"expected_revision": session["revision"]},
+            ).json()
+            assert impact["summary"]["can_run_evaluated_preview"] is True
+            payload = preview(client, session, headers)
+            proposal = payload["proposal"]
+            assert proposal["state"] == "eligible", proposal.get("reason")
+            assert proposal["execution_mode"] == "atomic_combined_independent_evaluation"
+            receipt = proposal["runtime_execution"]
+            child, diff = receipt["child_plan"], receipt["plan_diff"]
+            path = sorted(
+                proposal["geography_plan"]["route_path"]["features"],
+                key=lambda row: row["properties"]["occurrence_index"],
+            )
+            for target, role in specs:
+                edge = 0 if role == "origin" else -1
+                assert child["ordered_days"][edge]["stop_ids"][edge] == target
+                assert path[edge]["properties"]["node_id"] == target
+                assert (
+                    next(row for row in child["selected_stops"] if row.get("poi_id") == target)["itinerary_role"]
+                    == role
+                )
+            assert not diff["added_stops"] and not diff["deleted_stops"] and not diff["lodging_changes"]
+            assert diff["road_changes"] and len(diff["role_changes"]) == len(specs)
+            assert proposal["route_validation"]["fallback_leg_count"] == 0
+            expected = {
+                key: session[key]
+                for key in (
+                    "session_id",
+                    "trip_id",
+                    "run_id",
+                    "revision",
+                    "accepted_plan_id",
+                    "draft",
+                    "permission_decisions",
+                    "conversation_id",
+                )
+            }
+            expected["parent_plan_content_hash"] = impact["parent_plan_content_hash"]
+            cases.append(
+                {
+                    "workspace": created["workspace"],
+                    "before_session": session,
+                    "impact": impact,
+                    "preview": payload,
+                    "expected": expected,
+                }
+            )
+            if len(specs) == 2:
+                before = len(roads)
+                accepted_id = accept(client, payload, headers, "global-endpoints-accept-both")["session"][
+                    "accepted_plan_id"
+                ]
+                assert len(roads) == before
+        # A selected endpoint can also have a visit window and flexible duration.
+        # Its visit does not introduce a road from the endpoint to itself.
+        continuation = client.post("/api/sessions", json={}).json()
+        headers = {"X-Session-Token": continuation["mutation_token"]}
+        session = continuation["session"]
+        assert session["accepted_plan_id"] == accepted_id
+        before = len(roads)
+        session = append(
+            client,
+            session,
+            headers,
+            "set_stop_time_window",
+            "golden_gate_bridge",
+            {"earliest_arrival": "09:00", "latest_departure": "18:00"},
+        )
+        window_payload = preview(client, session, headers)
+        session = window_payload["session"]
+        window_proposal = window_payload["proposal"]
+        assert window_proposal["state"] == "eligible"
+        origin_trace = window_proposal["schedule_impact"]["child"]["stop_traces"][0]
+        assert origin_trace["stop_id"] == "golden_gate_bridge"
+        assert origin_trace["incoming_travel_minutes"] == 0
+        assert origin_trace["incoming_origin_id"] is origin_trace["incoming_route_query_hash"] is None
+        session = append(
+            client,
+            session,
+            headers,
+            "set_stop_duration",
+            "golden_gate_bridge",
+            {"duration": {"mode": "range", "preferred_minutes": None, "minimum_minutes": 60, "maximum_minutes": 120}},
+        )
+        schedule_proposal = preview(client, session, headers)["proposal"]
+        assert schedule_proposal["state"] == "eligible"
+        assert schedule_proposal["route_validation"] == window_proposal["route_validation"]
+        schedule_diff = schedule_proposal["runtime_execution"]["plan_diff"]
+        assert not schedule_diff["road_changes"]
+        assert len(schedule_diff["duration_changes"]) == len(schedule_diff["time_window_changes"]) == 1
+        assert len(roads) == before
+        # An accepted endpoint cannot be duplicated or moved to an interior day.
+        for kind, target, params, code in [
+            ("set_stop_role", "stanford_university_main_quad", {"role": "origin"}, "trip_endpoint_conflict"),
+            ("set_stop_day", "golden_gate_bridge", {"day": 2}, "trip_endpoint_position_conflict"),
+        ]:
+            created = client.post("/api/sessions", json={}).json()
+            headers = {"X-Session-Token": created["mutation_token"]}
+            session = append(client, created["session"], headers, kind, target, params)
+            before = len(roads)
+            refused = client.post(
+                f"/api/sessions/{session['session_id']}/preview",
+                headers=headers,
+                json={"expected_revision": session["revision"]},
+            )
+            assert refused.status_code == 409 and refused.json()["detail"] == code, refused.text
+            assert len(roads) == before
+            assert (
+                client.get(f"/api/sessions/{session['session_id']}", headers=headers).json()["session"][
+                    "accepted_plan_id"
+                ]
+                == accepted_id
+            )
+        created = client.post("/api/sessions", json={}).json()
+        headers = {"X-Session-Token": created["mutation_token"]}
+        session = append(
+            client, created["session"], headers, "set_stop_role", "golden_gate_bridge", {"role": "activity"}
+        )
+        impact = client.post(
+            f"/api/sessions/{session['session_id']}/draft/impact-preview",
+            headers=headers,
+            json={"expected_revision": session["revision"]},
+        ).json()
+        payload = preview(client, session, headers)
+        assert payload["proposal"]["state"] == "eligible"
+        path = sorted(
+            payload["proposal"]["geography_plan"]["route_path"]["features"],
+            key=lambda row: row["properties"]["occurrence_index"],
+        )
+        assert path[0]["properties"]["node_id"] == "san_francisco_international_airport"
+        expected = {
+            key: session[key]
+            for key in (
+                "session_id",
+                "trip_id",
+                "run_id",
+                "revision",
+                "accepted_plan_id",
+                "draft",
+                "permission_decisions",
+                "conversation_id",
+            )
+        }
+        expected["parent_plan_content_hash"] = impact["parent_plan_content_hash"]
+        cases.append(
+            {
+                "workspace": created["workspace"],
+                "before_session": session,
+                "impact": impact,
+                "preview": payload,
+                "expected": expected,
+            }
+        )
+        # Clearing the old endpoint allows a simultaneous day move; an uncleared
+        # origin remains protected by the separate negative above.
+        created = client.post("/api/sessions", json={}).json()
+        headers = {"X-Session-Token": created["mutation_token"]}
+        session = append(
+            client, created["session"], headers, "set_stop_role", "golden_gate_bridge", {"role": "activity"}
+        )
+        session = append(client, session, headers, "set_stop_day", "golden_gate_bridge", {"day": 2})
+        impact = client.post(
+            f"/api/sessions/{session['session_id']}/draft/impact-preview",
+            headers=headers,
+            json={"expected_revision": session["revision"]},
+        ).json()
+        payload = preview(client, session, headers)
+        assert payload["proposal"]["state"] == "eligible", payload["proposal"].get("reason")
+        child = payload["proposal"]["runtime_execution"]["child_plan"]
+        assert child["ordered_days"][0]["stop_ids"] == []
+        assert child["day_assignments"]["golden_gate_bridge"] == 2
+        expected = {
+            key: session[key]
+            for key in (
+                "session_id",
+                "trip_id",
+                "run_id",
+                "revision",
+                "accepted_plan_id",
+                "draft",
+                "permission_decisions",
+                "conversation_id",
+            )
+        }
+        expected["parent_plan_content_hash"] = impact["parent_plan_content_hash"]
+        cases.append(
+            {
+                "workspace": created["workspace"],
+                "before_session": session,
+                "impact": impact,
+                "preview": payload,
+                "expected": expected,
+            }
+        )
+        accepted_id = accept(client, payload, headers, "global-endpoint-clear-accept")["session"]["accepted_plan_id"]
+        (tmp_path / "actual-endpoint-api.json").write_text(json.dumps({"cases": cases}), encoding="utf-8")
+    with _client(state) as client:
+        created = client.post("/api/sessions", json={}).json()
+        assert created["session"]["accepted_plan_id"] == accepted_id
+        plan = next(row for row in created["workspace"]["geography"]["plans"] if row["plan_id"] == accepted_id)
+        path = sorted(plan["route_path"]["features"], key=lambda row: row["properties"]["occurrence_index"])
+        assert path[0]["properties"]["node_id"] == "san_francisco_international_airport"
+        assert path[-1]["properties"]["node_id"] == "griffith_observatory"
+
+
+@pytest.mark.usefixtures("without_frozen_move_legs")
+def test_endpoint_anchor_projection_does_not_reject_order_that_becomes_valid_after_addition(tmp_path):
+    from itinerary_system.product_app.draft_compiler import _operation_record
+
+    with _client(tmp_path / "projection-state") as client:
+        created = client.post("/api/sessions", json={}).json()
+        service = client.app.state.product_service
+        compiler = service.compiler_for_session(service.workspace.get(created["session"]["session_id"]))
+        operations = tuple(
+            _operation_record(row)
+            for row in [
+                {"type": "set_stop_role", "target": "stanford_university_main_quad", "parameters": {"role": "origin"}},
+                {"type": "add_candidate", "target": "pfeiffer_big_sur_state_park", "parameters": {"day": 1}},
+                {
+                    "type": "set_stop_order",
+                    "target": "golden_gate_bridge",
+                    "parameters": {"day": 1, "sequence_index": 2},
+                },
+            ]
+        )
+        assert compiler._expected_day_stops(operations)[1] == [
+            "stanford_university_main_quad",
+            "pfeiffer_big_sur_state_park",
+            "golden_gate_bridge",
+        ]
+        with pytest.raises(WorkspaceError, match="route_edit_evidence_required"):
+            compiler._prepare_day_routes(operations, read_only=True)
+
+
+@pytest.mark.parametrize(
+    ("target", "before_role", "after_role"),
+    [("golden_gate_bridge", "origin", "destination"), ("griffith_observatory", "destination", "origin")],
+)
+def test_endpoint_kind_change_clears_old_semantics_before_day_move(tmp_path, target, before_role, after_role):
+    from itinerary_system.product_app.draft_compiler import _operation_record
+
+    with _client(tmp_path / "kind-phase") as client:
+        created = client.post("/api/sessions", json={}).json()
+        service = client.app.state.product_service
+        compiler = service.compiler_for_session(service.workspace.get(created["session"]["session_id"]))
+        parent = compiler._parent_artifact
+        stops = tuple(
+            {**stop, "itinerary_role": before_role, "itinerary_role_source": ROLE_SOURCE}
+            if stop.get("poi_id") == target
+            else stop
+            for stop in parent.selected_stops
+        )
+        compiler = compiler.for_parent(replace(parent, selected_stops=stops).to_record())
+        days = sorted(row["day"] for row in compiler.parent_plan["ordered_days"])
+        day = days[0] if after_role == "origin" else days[-1]
+        operations = tuple(
+            _operation_record(row)
+            for row in [
+                {"type": "set_stop_role", "target": target, "parameters": {"role": after_role}},
+                {"type": "set_stop_day", "target": target, "parameters": {"day": day}},
+            ]
+        )
+        intermediate = compiler._day_phase_compiler(operations)
+        stop = next(stop for stop in intermediate.parent_plan["selected_stops"] if stop.get("poi_id") == target)
+        assert stop["itinerary_role"] == "activity", "New endpoint placement must remain deferred"
+        assert target in intermediate._expected_day_stops((operations[1],))[day]
+        final = compiler._endpoint_projection(operations)
+        assert final.day_assignments[target] == day
+        assert (
+            next(stop for stop in final.selected_stops if stop.get("poi_id") == target)["itinerary_role"] == after_role
+        )
+        assert (
+            list(final.ordered_days[0 if after_role == "origin" else -1]["stop_ids"])[
+                0 if after_role == "origin" else -1
+            ]
+            == target
+        )

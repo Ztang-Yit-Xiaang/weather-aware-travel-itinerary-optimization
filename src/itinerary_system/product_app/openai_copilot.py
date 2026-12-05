@@ -6,11 +6,23 @@ import asyncio
 import re
 from collections.abc import Sequence
 from dataclasses import replace
+from datetime import date, timedelta
 from typing import Any, Literal, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from .trip_planning import IndividualizedTripParameters, TripPlanParameters, YosemiteExtensionParameters
+from .trip_planning import (
+    BIXBY,
+    POINT_LOBOS,
+    TRIP_PLACE_IDS,
+    DatedBigSurParameters,
+    IndividualizedTripParameters,
+    TripPlanParameters,
+    YosemiteExtensionParameters,
+    dated_big_sur_dates,
+    dated_big_sur_day_counts,
+    is_dated_big_sur_request,
+)
 
 try:
     from openai import (
@@ -43,6 +55,7 @@ from .copilot import (
     known_place_clarification,
     matched_known_place,
     request_semantic_guard,
+    resume_compound_clarification,
     unsupported_stop_removal,
     validate_copilot_interpretation,
 )
@@ -53,10 +66,12 @@ from .copilot_place_translation import INSTRUCTIONS as PLACE_TRANSLATION_INSTRUC
 from .copilot_place_translation import (
     PlaceTranslationSchemaV1,
     apply_place_mentions,
+    has_unnamed_chinese,
     needs_place_translation,
 )
 from .copilot_place_translation import translation_input as place_translation_input
 from .copilot_prompt import PromptBudgetError, build
+from .copilot_typed_edits import TYPED_CHAT_OPERATIONS
 from .models import (
     CopilotContextV1,
     CopilotContextV2,
@@ -100,6 +115,7 @@ _SAFE_MESSAGES = {
     "openai_timeout": "OpenAI did not respond within the request deadline.",
     "openai_rate_limited": "OpenAI is temporarily rate limited. Try again later.",
     "openai_quota_exhausted": "OpenAI API quota or credits are unavailable.",
+    "copilot_weekly_budget_reached": "This week's Copilot budget is used up. Try again later; nothing was changed.",
     "openai_provider_unavailable": "OpenAI is temporarily unavailable. Try again later.",
     "openai_invalid_structured_output": "OpenAI returned an unusable structured response.",
 }
@@ -107,6 +123,7 @@ _SAFE_MESSAGES = {
 _SAFE_DIAGNOSTIC_CODES = frozenset(
     {
         "local_not_configured",
+        "local_spend_limit_reached",
         "local_timeout",
         "parsed_output_missing",
         "provider_authentication_rejected",
@@ -235,6 +252,7 @@ class OpenAIIntentSchemaV2(OpenAIIntentSchemaV1):
         | OpenAIOrderEditV1
         | OpenAITimeWindowEditV1
         | OpenAIRoleEditV1
+        | DatedBigSurParameters
         | YosemiteExtensionParameters
         | IndividualizedTripParameters
         | TripPlanParameters
@@ -289,6 +307,7 @@ class OpenAICopilotAdapter:
         history_characters: int = 12_000,
         reasoning_effort: Literal["low", "medium"] = "low",
         client: Any | None = None,
+        spend_budget: Any | None = None,
     ) -> None:
         if not isinstance(model, str) or not model.strip():
             raise ValueError("openai_model_invalid")
@@ -309,6 +328,8 @@ class OpenAICopilotAdapter:
         self.history_characters = history_characters
         self.reasoning_effort = reasoning_effort
         self._client = client
+        self._spend_budget = spend_budget
+        self._budgeted_client: Any | None = None
 
     def __repr__(self) -> str:
         return f"{type(self).__name__}(model={self.model!r}, timeout_seconds={self.timeout_seconds!r})"
@@ -327,10 +348,24 @@ class OpenAICopilotAdapter:
                 assistant_message="Context validation.",
             ),
         )
-        guarded = request_semantic_guard(context, message)
+        dated_request = (
+            isinstance(context, CopilotContextV2)
+            and context.capabilities.get("operations", {}).get("replan_trip", {}).get("enabled") is True
+            and is_dated_big_sur_request(message)
+        )
+        resumed = resume_compound_clarification(context, history, message)
+        guarded = resumed or request_semantic_guard(context, message, provider_dated_trip=dated_request)
         # Places named in Chinese: the provider says which span names which listed place, and the
-        # English names replace those spans before any local check reads the message.
-        if isinstance(context, CopilotContextV2) and CJK_TEXT.search(message) and not named_places(context, message):
+        # English names replace those spans before any local check reads the message. A message that
+        # also names a place in English ("把 Sequoia 移到第六天，然后在國王峽谷停留") still has its
+        # Chinese place names resolved; otherwise their clauses would be read as about the English one.
+        # A message whose Chinese is only request words ("請把 A 換成 B") needs no translation call.
+        if (
+            resumed is None
+            and isinstance(context, CopilotContextV2)
+            and CJK_TEXT.search(message)
+            and (not named_places(context, message) or has_unnamed_chinese(message))
+        ):
             from .copilot_memory import interpret_context_request as _context_request
 
             local_gap = is_parser_gap(guarded, message) or (
@@ -340,7 +375,7 @@ class OpenAICopilotAdapter:
                 translated = await self._translate_place_names(context, message)
                 if translated != message:
                     message = translated
-                    guarded = request_semantic_guard(context, message)
+                    guarded = request_semantic_guard(context, message, provider_dated_trip=dated_request)
         # A clarification that only reflects the bounded parser's wording
         # coverage goes to the provider instead of back to the traveler. The
         # provider's edit must then restate the message exactly (see below).
@@ -350,11 +385,24 @@ class OpenAICopilotAdapter:
         combined = (
             guarded if guarded is not None and guarded.state == "proposal_ready" and len(guarded.intents) > 1 else None
         )
-        if guarded is not None and combined is None:
+        endpoint_pair = (
+            combined is not None
+            and len(combined.intents) == 2
+            and all(intent.type == "set_stop_role" for intent in combined.intents)
+            and {intent.parameters["role"] for intent in combined.intents} == {"origin", "destination"}
+        )
+        if guarded is not None and (combined is None or endpoint_pair):
             return validate_copilot_interpretation(context=context, interpretation=guarded)
+        dated_replan_parameters = None
+        if dated_request:
+            dates = dated_big_sur_dates(message)
+            question = _dated_trip_calendar_question(message, dates)
+            if question is not None:
+                return validate_copilot_interpretation(context=context, interpretation=_dated_trip_question(question))
+            dated_replan_parameters = _dated_trip_parameters(context, dates[0])
         from .copilot_memory import guard_contextual_output, interpret_context_request, is_local_choice
 
-        contextual = interpret_context_request(context, message) if combined is None else None
+        contextual = interpret_context_request(context, message) if combined is None and not dated_request else None
         if is_parser_gap(contextual, message, context):
             wording_gap = wording_gap or contextual
             contextual = None
@@ -386,7 +434,7 @@ class OpenAICopilotAdapter:
         # A wording gap is already headed to the provider; one named stop must not answer for the whole request.
         inclusion = (
             _accepted_stop_inclusion(context, message)
-            if combined is None and contextual is None and wording_gap is None
+            if combined is None and contextual is None and wording_gap is None and not dated_request
             else None
         )
         if inclusion is not None:
@@ -394,6 +442,13 @@ class OpenAICopilotAdapter:
                 context=context,
                 interpretation=inclusion,
             )
+        resolved_request = combined or contextual
+        resolved_stop_edits = (
+            resolved_request.intents
+            if resolved_request is not None
+            and any(intent.type in TYPED_CHAT_OPERATIONS for intent in resolved_request.intents)
+            else ()
+        )
         bounded_history = self._bounded_history(history)
         try:
             bundle = build(
@@ -401,6 +456,8 @@ class OpenAICopilotAdapter:
                 bounded_history,
                 message,
                 reasoning_effort=self.reasoning_effort,
+                resolved_stop_edits=resolved_stop_edits,
+                verified_dated_trip=dated_replan_parameters,
             )
         except (PromptBudgetError, TypeError) as exc:
             raise CopilotContractError from exc
@@ -431,13 +488,22 @@ class OpenAICopilotAdapter:
                 diagnostic_code="parsed_output_missing",
             )
         interpretation = _to_dataclass(parsed)
+        if interpretation.state == "proposal_ready":
+            interpretation = _validate_dated_trip_reply(
+                message,
+                interpretation,
+                dated_request=dated_request,
+                expected=dated_replan_parameters,
+            )
+            if interpretation.state == "clarification_required":
+                return validate_copilot_interpretation(context=context, interpretation=interpretation)
         # A provider may resolve an edit from pronouns or wording the bounded
         # local parser does not recognize. Recheck the complete request before
         # exposing that edit; review-only replies do not apply plan changes.
         if interpretation.state == "proposal_ready" and any(
             intent.type != "review_registered_repair" for intent in interpretation.intents
         ):
-            guarded = request_semantic_guard(context, message, proposed_edit=True)
+            guarded = request_semantic_guard(context, message, proposed_edit=True, provider_dated_trip=dated_request)
             if (
                 guarded is not None
                 and guarded.state != "proposal_ready"
@@ -453,7 +519,18 @@ class OpenAICopilotAdapter:
             and not faithful_to_message(context, message, [intent.as_dict() for intent in interpretation.intents])
         ):
             return validate_copilot_interpretation(context=context, interpretation=wording_gap)
-        resolved_request = combined or contextual
+        if resolved_stop_edits and interpretation.state == "unsupported":
+            return validate_copilot_interpretation(
+                context=context,
+                interpretation=CopilotInterpretationV1(
+                    state="unsupported",
+                    assistant_message=(
+                        "I recognized the requested stop edits, but could not return a complete typed suggestion. "
+                        "Nothing was staged or evaluated."
+                    ),
+                    intents=(CopilotIntentV1(type="unsupported_request"),),
+                ),
+            )
         if resolved_request is not None and interpretation.state == "proposal_ready":
             expected = [
                 {**intent.as_dict(), "parameters": getattr(intent, "parameters", None)}
@@ -481,6 +558,22 @@ class OpenAICopilotAdapter:
         )
 
     def _require_client(self) -> Any:
+        # With a spend budget every model call is checked before it starts and charged after.
+        if self._spend_budget is not None:
+            if self._budgeted_client is None:
+                from .provider_spend import BudgetedClient
+
+                self._budgeted_client = BudgetedClient(
+                    self._raw_client(),
+                    self._spend_budget,
+                    lambda: OpenAICopilotError(
+                        "copilot_weekly_budget_reached", 429, diagnostic_code="local_spend_limit_reached"
+                    ),
+                )
+            return self._budgeted_client
+        return self._raw_client()
+
+    def _raw_client(self) -> Any:
         if self._client is not None:
             return self._client
         if not self._api_key.strip():
@@ -605,6 +698,82 @@ def _to_dataclass(parsed: OpenAIInterpretationSchemaV1) -> CopilotInterpretation
     )
 
 
+def _dated_trip_calendar_question(message: str, dates: tuple[date, date | None] | None) -> str | None:
+    chinese = re.search(r"[\u3400-\u9fff]", message) is not None
+    if dates is None or not 2026 <= dates[0].year <= 2099 or (dates[1] is not None and dates[1] < dates[0]):
+        return (
+            "這個修復需要明確的七天日期。請問出發日是哪一天？如果要給日期範圍，請用 YYYY-MM-DD 寫出起訖兩天。"
+            if chinese
+            else "What is the departure date for the seven-day repair? If giving a range, use YYYY-MM-DD for both dates."
+        )
+    start, end = dates
+    expected_end = start + timedelta(days=6)
+    if end is not None and end != expected_end:
+        days = (end - start).days + 1
+        return (
+            f"{start} 至 {end} 含首尾共 {days} 天。這個修復需要 7 天。你要改成 {start} 至 {expected_end} 嗎？"
+            if chinese
+            else f"{start} through {end} is {days} days including both dates. This repair requires seven days. "
+            f"Should the preview run through {expected_end}?"
+        )
+    counts = dated_big_sur_day_counts(message)
+    if counts - {7}:
+        return (
+            f"你寫的天數和七天修復不符。要預覽 {start} 至 {expected_end} 這 7 天嗎？"
+            if chinese
+            else f"The stated trip length conflicts with the seven-day repair. Should I preview {start} through {expected_end}?"
+        )
+    return None
+
+
+def _dated_trip_question(question: str) -> CopilotInterpretationV1:
+    return CopilotInterpretationV1(
+        state="clarification_required",
+        assistant_message=question,
+        intents=(CopilotIntentV1(type="request_clarification", clarification_question=question),),
+    )
+
+
+def _dated_trip_parameters(context: CopilotContextV1, start: date) -> dict[str, Any] | None:
+    stops = set(context.allowed_stop_ids)
+    if (
+        context.allowed_days != tuple(range(1, 8))
+        or len(stops) != 8
+        or BIXBY not in stops
+        or POINT_LOBOS in stops
+        or not stops <= TRIP_PLACE_IDS
+    ):
+        return None
+    return DatedBigSurParameters(
+        start_date=start.isoformat(),
+        required_place_ids=sorted(stops - {BIXBY} | {POINT_LOBOS}),
+        excluded_place_ids=[BIXBY],
+        avoid_regions=["big_sur"],
+        verify_official=True,
+    ).model_dump()
+
+
+def _validate_dated_trip_reply(message, interpretation, *, dated_request, expected):
+    intents = interpretation.intents
+    dated_intent = any(intent.type == "replan_trip" and "start_date" in (intent.parameters or {}) for intent in intents)
+    if not (dated_request or dated_intent):
+        return interpretation
+    if expected is not None and dated_intent and len(intents) == 1:
+        intent = intents[0]
+        params = intent.parameters
+        if {**params, "required_place_ids": sorted(params["required_place_ids"])} == expected:
+            # The future itinerary is shown by the evaluated preview. Map
+            # highlights here belong to the current accepted itinerary.
+            return replace(
+                interpretation, intents=(replace(intent, parameters=expected),), highlights=CopilotHighlightsV1()
+            )
+    return _dated_trip_question(
+        "目前無法確認完整的七天修復。請問要在原行程中只將 Bixby 換成 Point Lobos，並保留原日次、住宿和其他七站嗎？"
+        if re.search(r"[\u3400-\u9fff]", message)
+        else "I couldn't verify the complete seven-day repair. Should I swap only Bixby for Point Lobos and keep the original days, lodging, and other seven stops?"
+    )
+
+
 def _canonical_assistant_copy(interpretation: CopilotInterpretationV1) -> str:
     if interpretation.state == "proposal_ready":
         return "I prepared a typed itinerary suggestion for your review. Nothing was changed or executed automatically."
@@ -707,6 +876,15 @@ def _canonicalize_provider_copy(
     if interpretation.state == "proposal_ready" and len(interpretation.intents) == 1:
         intent = interpretation.intents[0]
         parameters = getattr(intent, "parameters", None)
+        if intent.type == "replan_trip" and parameters and "start_date" in parameters:
+            start = parameters["start_date"]
+            copy = (
+                f"已理解 {start} 出發的七天行程。預覽會用 Point Lobos 替換 Bixby，保留原日次與住宿，"
+                "並驗證金門大橋東南側遊客停車場、Grant Grove 遊客中心和八站時段。"
+                if re.search(r"[\u3400-\u9fff]", message)
+                else f"The seven-day preview starting {start} will keep the original days and lodging, swap only Bixby for Point Lobos, and check Golden Gate visitor parking, Grant Grove and all eight visit times."
+            )
+            return replace(interpretation, assistant_message=copy)
         if intent.type == "replan_trip" and parameters and "total_days" in parameters:
             p = IndividualizedTripParameters.model_validate(parameters)
             details = f"{p.total_days} 天；節奏 {p.pace}；每日開車上限 {p.max_daily_drive_minutes} 分鐘；興趣 {', '.join(p.interests) or '沿用既有偏好'}；必去 {', '.join(p.required_place_ids) or '保留既有景點'}；避開 {', '.join(p.excluded_place_ids) or '無新增排除'}"

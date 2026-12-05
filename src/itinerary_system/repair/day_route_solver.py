@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
+from ..evaluation.plan_evaluator import _time_window_constraint
 from ..research_artifacts import stable_content_hash
 from ..routing import RouteMatrix, RouteMatrixError, RouteMatrixMissing
 from .master_model import RepairModel, RepairSolution
@@ -155,6 +156,42 @@ def solve_day_route_subproblem(
     )
 
 
+def _visit_stop(
+    stop_id: str,
+    stop: dict[str, Any],
+    current_time: float,
+    config: DayRouteSolverConfig,
+    violations: list[str],
+) -> tuple[float, float, float]:
+    """Wait, visit and leave one stop; return the departure time, the wait and the visit length.
+
+    The order matches the plan evaluator: opening wait, required earliest arrival, opening
+    check, visit, then the required latest departure.
+    """
+    waited = 0.0
+    window_start, window_end = _opening_window(stop)
+    if config.enforce_opening_windows and window_start is not None and current_time < window_start:
+        waited += float(window_start - current_time)
+        current_time = float(window_start)
+    try:
+        required = _time_window_constraint(stop.get("time_window_constraint"))
+    except ValueError:
+        required = None
+        violations.append(f"time_window_constraint_invalid:{stop_id}")
+    earliest = _parse_minutes(required.get("earliest_arrival")) if required is not None else None
+    if earliest is not None and current_time < earliest:
+        waited += float(earliest - current_time)
+        current_time = float(earliest)
+    if config.enforce_opening_windows and window_end is not None and current_time > window_end:
+        violations.append(f"opening_window_missed:{stop_id}")
+    duration = _visit_duration(stop, config.default_visit_minutes)
+    current_time += duration
+    latest = _parse_minutes(required.get("latest_departure")) if required is not None else None
+    if latest is not None and current_time > latest:
+        violations.append(f"time_window_latest_departure_exceeded:{stop_id}")
+    return current_time, waited, duration
+
+
 def evaluate_route_sequence(
     route_matrix: RouteMatrix,
     *,
@@ -204,15 +241,9 @@ def evaluate_route_sequence(
         stop = lookup.get(stop_id, {"stop_id": stop_id})
         if stop_id not in lookup:
             violations.append(f"unknown_stop:{stop_id}")
-        window_start, window_end = _opening_window(stop)
-        if config.enforce_opening_windows and window_start is not None and current_time < window_start:
-            waiting_minutes += float(window_start - current_time)
-            current_time = float(window_start)
-        if config.enforce_opening_windows and window_end is not None and current_time > window_end:
-            violations.append(f"opening_window_missed:{stop_id}")
-        duration = _visit_duration(stop, config.default_visit_minutes)
+        current_time, waited, duration = _visit_stop(stop_id, stop, current_time, config, violations)
+        waiting_minutes += waited
         visit_minutes += duration
-        current_time += duration
         current_id = stop_id
     end_anchor = route_sequence[-1] if route_sequence and route_sequence[-1] not in sequence else None
     if end_anchor and current_id:
@@ -280,15 +311,9 @@ def _evaluate_sequence(
             travel_minutes += float(leg_minutes)
             current_time += float(leg_minutes)
         stop = stop_lookup.get(stop_id, {"stop_id": stop_id})
-        window_start, window_end = _opening_window(stop)
-        if config.enforce_opening_windows and window_start is not None and current_time < window_start:
-            waiting_minutes += float(window_start - current_time)
-            current_time = float(window_start)
-        if config.enforce_opening_windows and window_end is not None and current_time > window_end:
-            violations.append(f"opening_window_missed:{stop_id}")
-        duration = _visit_duration(stop, config.default_visit_minutes)
+        current_time, waited, duration = _visit_stop(stop_id, stop, current_time, config, violations)
+        waiting_minutes += waited
         visit_minutes += duration
-        current_time += duration
         current_id = stop_id
     end_anchor = route_sequence[-1] if route_sequence and route_sequence[-1] not in sequence else None
     if end_anchor and current_id:
@@ -562,3 +587,59 @@ def _dedupe_sequences(sequences: tuple[tuple[str, ...], ...]) -> tuple[tuple[str
         seen.add(normalized)
         result.append(normalized)
     return tuple(result)
+
+
+def merge_day_candidates(
+    model: RepairModel,
+    selected_by_day: dict[int, DayRouteCandidate],
+    *,
+    method_id: str,
+) -> RepairSolution:
+    """One whole-trip solution from per-day candidates; days without a candidate keep the parent.
+
+    Shared by the heuristic baseline and progressive repair, so both combine days the same way.
+    """
+    parent = model.metadata["parent_plan"]
+    parent_day_by_stop = model.metadata.get("parent_day_by_stop", {})
+    # Days left without stops still exist in the trip (lodging and route), so merge them too.
+    parent_days = sorted(
+        {int(row["day"]) for row in parent.ordered_days}
+        | set(int(day) for day in parent_day_by_stop.values())
+        | set(selected_by_day)
+    )
+    day_sequences: dict[str, tuple[str, ...]] = {}
+    selected_stop_ids: list[str] = []
+    day_assignments: dict[str, int] = {}
+    route_ids = {int(day): str(route_id) for day, route_id in parent.route_ids_by_day.items()}
+    selected_candidate_ids: list[str] = []
+    for day in parent_days:
+        candidate = selected_by_day.get(day)
+        if candidate is None:
+            sequence = tuple(
+                str(stop_id) for stop_id in parent.sequence if int(parent_day_by_stop.get(str(stop_id), -1)) == day
+            )
+        else:
+            sequence = candidate.stop_sequence
+            # Take only this day's route id: each day candidate also carries the
+            # parent's ids for every other day, which would overwrite the new
+            # ids of days merged earlier when several days change.
+            own_route_ids = {int(key): str(value) for key, value in candidate.repair_solution.route_ids_by_day.items()}
+            if day in own_route_ids:
+                route_ids[day] = own_route_ids[day]
+            selected_candidate_ids.append(str(candidate.repair_solution.metadata.get("candidate_id", "")))
+        day_sequences[str(day)] = sequence
+        for stop_id in sequence:
+            if stop_id not in selected_stop_ids:
+                selected_stop_ids.append(stop_id)
+            day_assignments[str(stop_id)] = day
+    return RepairSolution(
+        selected_stop_ids=tuple(selected_stop_ids),
+        day_assignments=day_assignments,
+        lodging_assignments={str(day): str(value) for day, value in parent.lodging_assignments.items()},
+        route_ids_by_day=route_ids,
+        metadata={
+            "candidate_id": f"{method_id}:{stable_content_hash(selected_candidate_ids)}",
+            "day_sequences": day_sequences,
+            "selected_candidate_ids": tuple(selected_candidate_ids),
+        },
+    )

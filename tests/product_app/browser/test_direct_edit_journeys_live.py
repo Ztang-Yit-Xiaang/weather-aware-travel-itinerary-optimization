@@ -10,6 +10,13 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import pytest
+from waypoint_ui_fixture import (
+    CURRENT_MAP,
+    OBSERVE_REAL_MAPS,
+    browser_network_record,
+    classify_browser_network,
+    map_cancellation_policy,
+)
 
 pytest.importorskip("playwright.sync_api")
 from test_e2e1_live_copilot_chat import (
@@ -18,6 +25,7 @@ from test_e2e1_live_copilot_chat import (
     _http_record,
     _independent_geometry_hash,
     _map_ack,
+    _open_visit_details,
     _preserve_browser_evidence,
     _write_json,
     expect,
@@ -52,18 +60,22 @@ def test_direct_edit_browser_renders_exact_evaluated_child(tmp_path: Path, kind:
     evidence = Path(os.environ.get("PRODUCT_E2E_DIRECT_EDITS_EVIDENCE_DIR", tmp_path)) / kind
     evidence.mkdir(parents=True, exist_ok=True)
     errors, failures, requests, responses = [], [], [], []
+    phase = "direct_edit_journey"
     with sync_playwright() as runtime:
         browser = runtime.chromium.launch(
             headless=True, **({"executable_path": str(CHROME)} if CHROME.is_file() else {})
         )
         context = browser.new_context(viewport={"width": 1440, "height": 900})
+        context.add_init_script(OBSERVE_REAL_MAPS)
         page = context.new_page()
         page.on("console", lambda message: errors.append(message.text) if message.type == "error" else None)
         page.on("pageerror", lambda error: errors.append(str(error)))
-        page.on("requestfailed", lambda request: failures.append({"url": request.url, "failure": request.failure}))
+        page.on("requestfailed", lambda request: failures.append(browser_network_record(request, phase)))
         page.on("request", lambda request: requests.append({"url": request.url, "method": request.method}))
 
         def record(response):
+            if response.status >= 400:
+                failures.append(browser_network_record(response.request, phase, http_status=response.status))
             if urlsplit(response.url).path.startswith("/api/"):
                 row = _http_record(response)
                 # Reading a body can dispatch another Playwright response callback.
@@ -77,6 +89,7 @@ def test_direct_edit_browser_renders_exact_evaluated_child(tmp_path: Path, kind:
         def open_edit(selected_day):
             page.locator(f'.day-card[data-day="{selected_day}"]').click()
             page.locator("#map-edit-button").click()
+            _open_visit_details(page)
             page.locator("#inspect-edit-stop").click()
 
         def preview():
@@ -350,8 +363,64 @@ def test_direct_edit_browser_renders_exact_evaluated_child(tmp_path: Path, kind:
                         "text": accepted_evidence.inner_text(),
                     },
                 )
+                # Return through a real navigation click so cancellations from the
+                # Evidence transition must precede a newly acknowledged current map.
+                phase = "network_settled"
+                page.locator('[data-route="/app/itinerary"]').first.click()
+                settled = _map_ack(page)
+                assert settled == accepted_ack
+                _capture_ready(page, evidence / "network_settled.png")
+                ready = json.loads((evidence / "network_settled.readiness.json").read_text(encoding="utf-8"))
+                assets = page.evaluate(
+                    """() => {
+                  const map = """
+                    + CURRENT_MAP
+                    + """,style=map.getStyle();
+                  return {observed_at:new Date().toISOString(),container_id:map.getContainer().id,
+                    map_dataset:{...map.getContainer().dataset},sprite:style.sprite??null,
+                    vector_sources:Object.fromEntries(Object.entries(style.sources)
+                      .filter(([,source])=>source.type==='vector'))};
+                }"""
+                )
+                config_file = [
+                    row["file"]
+                    for row in responses
+                    if urlsplit(row["url"]).path == "/api/map/config" and row["status"] == 200
+                ][-1]
+                config = json.loads(
+                    json.loads((evidence / config_file).read_text(encoding="utf-8"))["response_body_utf8"]
+                )
+                assets.update(
+                    schema_version="real-map-asset-sources-v1",
+                    context=kind,
+                    phase=phase,
+                    map_configuration_http_file=config_file,
+                )
+                _write_json(evidence / "map_asset_sources.json", assets)
+                policy = map_cancellation_policy(
+                    config, {"sources": assets["vector_sources"], "sprite": assets["sprite"]}
+                )
+                network = {
+                    "map_configuration_http_file": config_file,
+                    "rendered_map_asset_sources_file": "map_asset_sources.json",
+                    **classify_browser_network(failures, policy),
+                }
+                _write_json(evidence / "network_classification.json", network)
+                assert network["blocking_failure_indexes"] == []
+                assert assets["map_dataset"]["mapReady"] == "true"
+                assert 0.95 <= float(assets["map_dataset"]["mapTileCoverage"]) <= 1
+                assert assets["map_dataset"]["mapReadyAt"] == ready["map_ready_at"]
+                assert assets["map_dataset"]["renderedMapPlanId"] == settled["active_plan_id"]
+                assert assets["map_dataset"]["renderedPlanContentHash"] == settled["active_plan_content_hash"]
+                assert assets["map_dataset"]["renderedGeometryHash"] == settled["rendered_geometry_hash"]
+                assert all(
+                    datetime.fromisoformat(row["observed_at"]) <= datetime.fromisoformat(ready["map_ready_at"])
+                    for row in failures
+                )
+                assert datetime.fromisoformat(ready["screenshot_completed_at"]) <= datetime.fromisoformat(
+                    assets["observed_at"]
+                )
                 assert errors == []
-                assert failures == []
                 assert len({row["file"] for row in responses}) == len(responses)
                 assert not any(row["method"] == "POST" and "/copilot/messages" in row["url"] for row in requests)
                 _write_json(
@@ -364,6 +433,7 @@ def test_direct_edit_browser_renders_exact_evaluated_child(tmp_path: Path, kind:
                         "rendered": rendered,
                         "reloaded": reloaded,
                         "accepted": accepted_ack,
+                        "network_settled": settled,
                         "child_plan_id": proposal["child_plan_id"],
                         "child_plan_content_hash": proposal["child_plan_content_hash"],
                         "evaluation_id": proposal["certificate_id"],

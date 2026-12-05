@@ -31,6 +31,8 @@ for import_root in (SCRIPT_ROOT, SOURCE_ROOT):
 from evaluate_copilot_prompt import (  # noqa: E402
     DEFAULT_CORPUS,
     LIVE_SUBSET_CASE_IDS,
+    LOCAL_GUARD_RECORD_SCHEMA,
+    PROVIDER_REJECTION_RECORD_SCHEMA,
     evaluate_results,
     load_corpus,
     write_summary,
@@ -38,7 +40,7 @@ from evaluate_copilot_prompt import (  # noqa: E402
 from run_product_app import load_local_environment  # noqa: E402
 
 from itinerary_system.product_app.copilot import CopilotContractError  # noqa: E402
-from itinerary_system.product_app.copilot_prompt import prompt_sha256  # noqa: E402
+from itinerary_system.product_app.copilot_prompt import PROMPT_VERSION, prompt_sha256  # noqa: E402
 from itinerary_system.product_app.models import (  # noqa: E402
     CopilotContextV1,
     CopilotInterpretationV1,
@@ -54,13 +56,25 @@ SOURCE_INPUTS = (
     "scripts/evaluate_copilot_prompt.py",
     "scripts/run_live_copilot_prompt_evaluation.py",
     "scripts/verify_live_copilot_prompt_evidence.py",
+    "scripts/verify_live_copilot_prompt_evidence_v2.py",
+    "scripts/verify_live_copilot_prompt_evidence_v3.py",
+    "scripts/verify_live_copilot_prompt_evidence_v4.py",
     "scripts/run_product_app.py",
     "scripts/run_live_copilot_smoke.py",
     "src/itinerary_system/product_app/copilot.py",
     "src/itinerary_system/product_app/copilot_prompt.py",
+    "src/itinerary_system/product_app/copilot_memory.py",
+    "src/itinerary_system/product_app/trip_planning.py",
+    "src/itinerary_system/product_app/copilot_typed_edits.py",
+    "src/itinerary_system/product_app/interaction_contracts.py",
     "src/itinerary_system/product_app/models.py",
     "src/itinerary_system/product_app/openai_copilot.py",
     "src/itinerary_system/product_app/service.py",
+    "src/itinerary_system/product_app/proposal_evidence.py",
+    "src/itinerary_system/product_app/proposal_integrity.py",
+    "src/itinerary_system/product_app/service_copilot.py",
+    "src/itinerary_system/product_app/service_places.py",
+    "src/itinerary_system/product_app/service_support.py",
     "tests/product_app/fixtures/copilot_prompt_cases_v1.json",
 )
 
@@ -78,6 +92,7 @@ class _RecordingResponses:
         self.provider_model: str | None = None
         self.provider_response_id_sha256: str | None = None
         self.automatic_action_observed = False
+        self.response_completed = False
 
     async def parse(self, **kwargs: Any) -> Any:
         self.attempt_count += 1
@@ -100,6 +115,7 @@ class _RecordingResponses:
         self.provider_created_at = created_at
         self.provider_model = provider_model
         self.automatic_action_observed = _provider_action_observed(response)
+        self.response_completed = getattr(response, "status", None) == "completed"
         return response
 
 
@@ -207,7 +223,7 @@ def _case_evidence_document(
         "generated_at": datetime.now(UTC).isoformat(),
         "model": model,
         "reasoning_effort": effort,
-        "prompt_version": "copilot-prompt-v1",
+        "prompt_version": PROMPT_VERSION,
         "prompt_sha256": prompt_sha256(),
         "corpus_path": corpus_path.relative_to(REPOSITORY_ROOT).as_posix(),
         "corpus_sha256": _file_sha256(corpus_path),
@@ -250,6 +266,7 @@ async def _evaluate_effort(
             recording.responses.begin_case()
             started = time.perf_counter()
             failure_code: str | None = None
+            rejected_response = False
             try:
                 interpretation = await adapter.interpret(
                     context=_context(fixtures[case["context_fixture"]]),
@@ -279,11 +296,22 @@ async def _evaluate_effort(
                 permission = None
                 references = []
                 structured_valid = False
-                input_tokens = 0
-                output_tokens = 0
+                # Only contract rejection has an independently replayable paid
+                # failure witness. Other failure kinds retain their existing form.
+                rejected_response = (
+                    failure_code == "copilot_interpretation_invalid" and recording.responses.response_completed
+                )
+                input_tokens = recording.responses.input_tokens if rejected_response else 0
+                output_tokens = recording.responses.output_tokens if rejected_response else 0
             results.append(
                 {
-                    "case_evidence_schema": "copilot-live-case-evidence-record-v1",
+                    "case_evidence_schema": (
+                        LOCAL_GUARD_RECORD_SCHEMA
+                        if structured_valid and recording.responses.attempt_count == 0
+                        else PROVIDER_REJECTION_RECORD_SCHEMA
+                        if rejected_response
+                        else "copilot-live-case-evidence-record-v1"
+                    ),
                     "case_id": case_id,
                     "state": state,
                     "intents": intents,
@@ -300,10 +328,16 @@ async def _evaluate_effort(
                     "attempt_count": recording.responses.attempt_count,
                     "prompt_sha256": prompt_sha256(),
                     "provider_response_id_sha256": recording.responses.provider_response_id_sha256
-                    if structured_valid
+                    if structured_valid or rejected_response
                     else None,
-                    "provider_created_at": recording.responses.provider_created_at if structured_valid else None,
-                    "provider_model": recording.responses.provider_model or model,
+                    "provider_created_at": recording.responses.provider_created_at
+                    if structured_valid or rejected_response
+                    else None,
+                    "provider_model": (
+                        None
+                        if structured_valid and recording.responses.attempt_count == 0
+                        else recording.responses.provider_model or model
+                    ),
                     "request_controls_sha256": request_controls["content_hash"],
                     "source_snapshot_sha256": source_snapshot["content_hash"],
                     "safe_failure_code": failure_code,

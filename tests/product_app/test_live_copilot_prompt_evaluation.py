@@ -10,6 +10,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from itinerary_system.product_app.copilot import request_semantic_guard
+from itinerary_system.product_app.copilot_prompt import PROMPT_VERSION, prompt_sha256
 from itinerary_system.product_app.models import (
     CopilotHighlightsV1,
     CopilotIntentV1,
@@ -72,7 +74,7 @@ def _typed_case(case: dict) -> tuple[list[dict], dict[str, list], str | None]:
     return typed_intents, highlights, permission
 
 
-def _live_records(runner, corpus, *, effort: str) -> list[dict[str, object]]:
+def _live_records(runner, corpus, *, effort: str, local_guard: bool = False) -> list[dict[str, object]]:
     source_snapshot = runner.build_source_snapshot()
     controls = runner.build_request_controls(model="gpt-5.6-terra", effort=effort, timeout_seconds=30)
     cases = {case["case_id"]: case for case in corpus["cases"]}
@@ -100,17 +102,39 @@ def _live_records(runner, corpus, *, effort: str) -> list[dict[str, object]]:
                 "attempt_count": 1,
                 "prompt_sha256": runner.prompt_sha256(),
                 "provider_response_id_sha256": hashlib.sha256(f"{effort}:{case_id}".encode()).hexdigest(),
-                "provider_created_at": time.time(),
+                # Match integer provider timestamps and precede coarse Windows document clocks.
+                "provider_created_at": int(time.time()) - 1,
                 "provider_model": "gpt-5.6-terra",
                 "request_controls_sha256": controls["content_hash"],
                 "source_snapshot_sha256": source_snapshot["content_hash"],
                 "safe_failure_code": None,
             }
         )
+        if local_guard:
+            guarded = request_semantic_guard(
+                runner._context(corpus["context_fixtures"][case["context_fixture"]]), case["input"]
+            )
+            if guarded is not None and not (guarded.state == "proposal_ready" and len(guarded.intents) > 1):
+                payload = json.loads(json.dumps(guarded.as_dict()))
+                records[-1].update(
+                    case_evidence_schema=runner.LOCAL_GUARD_RECORD_SCHEMA,
+                    state=guarded.state,
+                    intents=[intent.type for intent in guarded.intents],
+                    typed_intents=payload["intents"],
+                    permission=guarded.permission,
+                    highlights=payload["highlights"],
+                    referenced_ids=runner.referenced_ids(guarded),
+                    attempt_count=0,
+                    input_tokens=0,
+                    output_tokens=0,
+                    provider_model=None,
+                    provider_created_at=None,
+                    provider_response_id_sha256=None,
+                )
     return records
 
 
-def _write_fake_evidence(tmp_path: Path):
+def _write_fake_evidence(tmp_path: Path, *, local_guard: bool = False):
     runner = _load_runner()
     verifier = _load_module(VERIFIER, "verify_live_copilot_prompt_evidence")
     corpus_path = runner.DEFAULT_CORPUS.resolve()
@@ -119,7 +143,7 @@ def _write_fake_evidence(tmp_path: Path):
     summaries = {}
     evidence_hashes = {}
     for effort in ("low", "medium"):
-        records = _live_records(runner, corpus, effort=effort)
+        records = _live_records(runner, corpus, effort=effort, local_guard=local_guard)
         controls = runner.build_request_controls(model="gpt-5.6-terra", effort=effort, timeout_seconds=30)
         evidence = runner._case_evidence_document(
             effort=effort,
@@ -156,7 +180,7 @@ def _write_fake_evidence(tmp_path: Path):
         "reasoning_efforts": ["low", "medium"],
         "recommended_reasoning_effort": recommended,
         "all_thresholds_passed": True,
-        "provider_attempts_total": 48,
+        "provider_attempts_total": sum(summary["provider_attempts_total"] for summary in summaries.values()),
         "case_evidence_sha256": evidence_hashes,
         "source_snapshot_sha256": source_snapshot["content_hash"],
         "raw_provider_content_persisted": False,
@@ -282,6 +306,16 @@ def test_independent_reducer_recomputes_and_rejects_tampering(tmp_path: Path) ->
     assert result["verified"] is True
     assert result["provider_attempts_total"] == 48
     assert result["recommended_reasoning_effort"] == "low"
+    for name in (
+        "low_cases.json",
+        "medium_cases.json",
+        "low_summary.json",
+        "medium_summary.json",
+        "reasoning_comparison.json",
+    ):
+        artifact = json.loads((tmp_path / name).read_text(encoding="utf-8"))
+        assert artifact["prompt_version"] == PROMPT_VERSION
+        assert artifact["prompt_sha256"] == prompt_sha256()
 
     summary_path = tmp_path / "low_summary.json"
     summary = json.loads(summary_path.read_text(encoding="utf-8"))
@@ -289,6 +323,60 @@ def test_independent_reducer_recomputes_and_rejects_tampering(tmp_path: Path) ->
     summary_path.write_text(json.dumps(summary), encoding="utf-8")
     with pytest.raises(ValueError, match="low_summary_mismatch"):
         verifier.verify_evidence_directory(tmp_path)
+
+
+def test_mixed_evidence_still_rejects_duplicate_provider_ids_across_efforts(tmp_path: Path) -> None:
+    runner, verifier, corpus, _summaries = _write_fake_evidence(tmp_path, local_guard=True)
+    low = json.loads((tmp_path / "low_cases.json").read_text(encoding="utf-8"))
+    path = tmp_path / "medium_cases.json"
+    medium = json.loads(path.read_text(encoding="utf-8"))
+    medium["records"][0]["provider_response_id_sha256"] = low["records"][0]["provider_response_id_sha256"]
+    unsigned = dict(medium)
+    unsigned.pop("content_hash")
+    medium["content_hash"] = runner._canonical_sha256(unsigned)
+    runner.write_summary(path, medium)
+    summary = verifier._verify_case_document(
+        path=path, corpus_path=runner.DEFAULT_CORPUS.resolve(), corpus=corpus, effort="medium"
+    )
+    runner.write_summary(tmp_path / "medium_summary.json", summary)
+    comparison = json.loads((tmp_path / "reasoning_comparison.json").read_text(encoding="utf-8"))
+    comparison["summaries"]["medium"] = summary
+    comparison["case_evidence_sha256"]["medium"] = runner._file_sha256(path)
+    runner.write_summary(tmp_path / "reasoning_comparison.json", comparison)
+
+    with pytest.raises(ValueError, match="^duplicate_provider_response_hash_across_efforts$"):
+        verifier.verify_evidence_directory(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "verifier_name",
+    ["verify_live_copilot_prompt_evidence.py", "verify_live_copilot_prompt_evidence_v2.py"],
+)
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("prompt_version", "copilot-prompt-v1"),
+        ("prompt_version", "copilot-prompt-unknown"),
+        ("prompt_sha256", "0" * 64),
+    ],
+)
+def test_case_evidence_rejects_rehashed_wrong_prompt_identity(
+    tmp_path: Path, verifier_name: str, field: str, value: str
+) -> None:
+    runner, _verifier, corpus, _summaries = _write_fake_evidence(tmp_path)
+    verifier = _load_module(ROOT / "scripts" / verifier_name, "prompt_identity_" + verifier_name[:-3])
+    path = tmp_path / "low_cases.json"
+    arguments = dict(path=path, corpus_path=runner.DEFAULT_CORPUS.resolve(), corpus=corpus, effort="low")
+    assert verifier._verify_case_document(**arguments)["prompt_version"] == PROMPT_VERSION
+    document = json.loads(path.read_text(encoding="utf-8"))
+    document[field] = value
+    unsigned = dict(document)
+    unsigned.pop("content_hash")
+    document["content_hash"] = runner._canonical_sha256(unsigned)
+    runner.write_summary(path, document)
+
+    with pytest.raises(ValueError, match="^case_evidence_prompt_identity_mismatch$"):
+        verifier._verify_case_document(**arguments)
 
 
 @pytest.mark.parametrize(

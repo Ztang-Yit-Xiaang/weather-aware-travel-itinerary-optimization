@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from copy import deepcopy
 from pathlib import Path
 
@@ -348,9 +349,57 @@ def post_restart_contract(records, session, pointer):
         )
         request = json.loads(row["request_body_utf8"])
         response = json.loads(row["response_body_utf8"])
-        require(request["expected_revision"] == current["revision"], "post_restart_revision_unbound")
+        require(
+            type(current["revision"]) is int
+            and current["revision"] >= 0
+            and type(request.get("expected_revision")) is int
+            and request["expected_revision"] >= 0
+            and request["expected_revision"] == current["revision"],
+            "post_restart_revision_unbound",
+        )
         if row["url"].endswith("/selection"):
             selected = response["session"]
+            selection_fields = {
+                "selected_day",
+                "selected_stop_id",
+                "selected_segment_id",
+                "selected_candidate_id",
+                "selected_alternative_id",
+            }
+            receipt = response.get("mutation_receipt")
+            require(
+                set(request) <= selection_fields | {"expected_revision", "mutation_id"}
+                and {"expected_revision", "mutation_id"} <= set(request)
+                and set(response) == {"session", "mutation_receipt"}
+                and isinstance(request["mutation_id"], str)
+                and re.fullmatch(r"mutation_[0-9a-f]{32}", request["mutation_id"]) is not None
+                and isinstance(receipt, dict)
+                and all(
+                    type(value) is int and value >= 0
+                    for value in (
+                        selected.get("revision"),
+                        receipt.get("expected_revision"),
+                        receipt.get("committed_revision"),
+                    )
+                )
+                and receipt
+                == {
+                    "action": "selection",
+                    "mutation_id": request["mutation_id"],
+                    "expected_revision": request["expected_revision"],
+                    "committed_revision": selected["revision"],
+                    "request_sha256": hashlib.sha256(
+                        json.dumps(
+                            {"action": "selection", "payload": request},
+                            sort_keys=True,
+                            separators=(",", ":"),
+                            ensure_ascii=False,
+                            allow_nan=False,
+                        ).encode("utf-8")
+                    ).hexdigest(),
+                },
+                "post_restart_selection_receipt_unbound",
+            )
             require(
                 all(
                     selected[key] == current[key]
@@ -358,7 +407,7 @@ def post_restart_contract(records, session, pointer):
                 )
                 and selected["draft"] == []
                 and selected["revision"] == current["revision"] + 1
-                and all(selected[key] == value for key, value in request.items() if key != "expected_revision"),
+                and all(selected[key] == value for key, value in request.items() if key in selection_fields),
                 "post_restart_selection_mutated_parent",
             )
             current = selected
@@ -387,12 +436,49 @@ def post_restart_contract(records, session, pointer):
             )
 
 
-def raw_http_contract(requests, records, witnesses):
+def raw_http_contract(requests, records, witnesses, cancelled=frozenset()):
     require([row["sequence"] for row in requests] == list(range(1, len(requests) + 1)), "request_sequence_invalid")
     indexed = {row["request_sequence"]: row for row in records}
     require(len(indexed) == len(records), "duplicate_http_binding")
     observed = set()
+    require(
+        isinstance(cancelled, frozenset)
+        and all(type(n) is int and n > 0 for n in cancelled)
+        and cancelled <= {row["sequence"] for row in requests},
+        "cancelled_ids_unbound",
+    )
     for row in requests:
+        require(
+            set(row)
+            == {
+                "sequence",
+                "phase",
+                "method",
+                "url",
+                "request_body_sha256",
+                "started_at",
+                "response_at",
+                "finished_at",
+                "failed_at",
+                "status",
+                "failure",
+                "http_file",
+                "resource_type",
+                "is_navigation_request",
+                "is_main_frame_navigation",
+                "network_record",
+            }
+            and isinstance(row["resource_type"], str)
+            and row["resource_type"]
+            and type(row["is_navigation_request"]) is bool
+            and type(row["is_main_frame_navigation"]) is bool
+            and (
+                not row["is_main_frame_navigation"]
+                or row["is_navigation_request"]
+                and row["resource_type"] == "document"
+            ),
+            "request_metadata_invalid",
+        )
         require(
             row["phase"]
             in {
@@ -406,15 +492,29 @@ def raw_http_contract(requests, records, witnesses):
             "request_phase_invalid",
         )
         lifecycle = witnesses[0 if row["phase"] == "generation_a" else 1]
+        if row["sequence"] in cancelled:
+            require(
+                row["method"] == "GET"
+                and row["status"] == 206
+                and row["resource_type"] in {"fetch", "xhr"}
+                and row["is_navigation_request"] is row["is_main_frame_navigation"] is False
+                and row["http_file"] is row["finished_at"] is None
+                and row["failure"] == "net::ERR_ABORTED"
+                and isinstance(row["network_record"], dict),
+                "cancelled_request_invalid",
+            )
+            terminal = row["failed_at"]
+        else:
+            require(row["failed_at"] is row["failure"] is row["network_record"] is None, "unclassified_request_failure")
+            terminal = row["finished_at"]
         require(
-            row["failed_at"] is None
-            and row["failure"] is None
+            type(row["sequence"]) is int
             and type(row["status"]) is int
             and 200 <= row["status"] < 400
             and stamp(lifecycle["installed_at"])
             <= stamp(row["started_at"])
             <= stamp(row["response_at"])
-            <= stamp(row["finished_at"])
+            <= stamp(terminal)
             <= stamp(lifecycle["finalized_at"]),
             "request_failed_or_incomplete",
         )
@@ -528,7 +628,26 @@ def verify_scenarios(root, run_id, process, nodes):
         and stamp(witnesses[0]["finalized_at"]) <= stamp(witnesses[1]["installed_at"]),
         "generation_order_invalid",
     )
-    raw_http_contract(load(base / "browser_requests.json"), records, witnesses)
+    requests = load(base / "browser_requests.json")
+    cancelled = core._verify_cohort_map_network(
+        base,
+        BASE_URL,
+        {
+            "generation_a": value["checkpoints"]["accepted_before_fault"],
+            "generation_b": value["checkpoints"]["accepted_after_back"],
+        },
+        lifecycles=dict(zip(("generation_a", "generation_b"), witnesses, strict=True)),
+        requests=requests,
+    )
+    raw_http_contract(requests, records, witnesses, cancelled)
+    require(
+        load(base / "network_failures.json")
+        == [
+            next(row for row in requests if row["failed_at"] is not None and row["network_record"] == event)
+            for event in load(base / "network_observations.json")
+        ],
+        "raw_failures_unbound",
+    )
     require(
         stamp(witnesses[1]["installed_at"]).timestamp() * 1000
         <= events[0]["at"]
@@ -543,7 +662,7 @@ def verify_scenarios(root, run_id, process, nodes):
     require(
         llm["provider_call_count"] == 0
         and llm["llm_input"] is llm["llm_output"] is None
-        and load(base / "console_errors.json") == load(base / "network_failures.json") == [],
+        and load(base / "console_errors.json") == [],
         "errors_or_provider_calls",
     )
     return witnesses

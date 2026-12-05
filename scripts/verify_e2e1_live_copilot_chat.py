@@ -119,7 +119,7 @@ HISTORICAL_CONTEXT_KEYS = {
     "evaluated_proposal",
 }
 CONTEXT_KEYS = HISTORICAL_CONTEXT_KEYS | {"accepted_plan_content_hash", "capabilities", "conversation_memory"}
-EXPECTED_NORMALIZED_CONTEXT_SHA256 = "b75f23d207d644856b6aeff03cb701ec1bdf060fbfb33529f43ec24199522b7b"
+EXPECTED_NORMALIZED_CONTEXT_SHA256 = "6c9c94496b4e5491c0a10d89a7064c4099c661c265a3814a6d56b5365ebbde3a"
 AUTHORIZED_HISTORICAL_NORMALIZED_CONTEXT_SHA256 = {
     "9e11b56b6d6e61481f9f4cc55ef6210d7303fa25dd6ea124ae2579ad79f3eb62",
 }
@@ -489,6 +489,8 @@ def _verify_current_context_extensions(context: dict[str, Any]) -> None:
     # and adds the deterministic-repair row for lock and cross-day moves; stop
     # removal (2026-11-27) joins that row. Direct edits join it on 2026-11-29:
     # attributes before the repair, same-day order after it, one evaluation.
+    # The 2026-12-03 merge of the deployed snapshot adds cross-day moves to the
+    # atomic row and publishes a separate single-stop removal row.
     _require(
         caps["executable_combinations"]
         == [
@@ -496,6 +498,7 @@ def _verify_current_context_extensions(context: dict[str, Any]) -> None:
                 "operations": [
                     "add_candidate",
                     "keep_stop",
+                    "move_day",
                     "replace_nearby",
                     "set_stop_duration",
                     "set_stop_order",
@@ -504,6 +507,7 @@ def _verify_current_context_extensions(context: dict[str, Any]) -> None:
                 ],
                 "cardinality": 32,
             },
+            {"operations": ["remove_stop"], "cardinality": 1},
             {
                 "operations": [
                     "add_candidate",
@@ -938,6 +942,10 @@ def _independent_geometry_hash(geography: dict[str, Any]) -> str:
 def _verify_visible_metrics(snapshot: dict[str, Any], proposal: dict[str, Any]) -> None:
     """Bind the visible metric values to the independently evaluated map plan."""
     identity = {"planId": proposal["child_plan_id"], "planContentHash": proposal["child_plan_content_hash"]}
+    # Pages built from 2026-12-03 on show the saved-plan assessment and mark the strip with its hash.
+    if isinstance(snapshot.get("scope"), dict) and "assessmentHash" in snapshot["scope"]:
+        _verify_assessed_visible_metrics(snapshot, proposal, identity)
+        return
     _require(
         snapshot.get("scope") == {**identity, "evaluationId": proposal["certificate_id"]},
         "e2e1_live_visible_metrics_identity_mismatch",
@@ -947,33 +955,98 @@ def _verify_visible_metrics(snapshot: dict[str, Any], proposal: dict[str, Any]) 
         len(rows) == 5 and all(row.get("scope") == identity for row in rows),
         "e2e1_live_visible_metrics_identity_mismatch",
     )
-    legs = proposal["geography_plan"]["validated_legs"]["features"]
-    route_minutes = sum(leg["properties"]["duration_s"] / 60 for leg in legs)
     tradeoffs = proposal["repair"]["tradeoffs"]
-
-    def display(value: float | None) -> str:
-        return "Unavailable" if value is None else f"{value:.2f}".rstrip("0").rstrip(".")
-
-    def hours_and_minutes(minutes: float) -> str:
-        # Same rule as renderMetrics: round to whole minutes, then split.
-        whole = int(Decimal(str(minutes)).quantize(Decimal(1), rounding=ROUND_HALF_UP))
-        if whole < 60:
-            return display(minutes) + " min"
-        return f"{whole // 60} h {whole % 60:02d} min"
-
     preservation = tradeoffs["preservation_rate"]
     expected = {
-        "Contextual risk": display(tradeoffs["weather_risk_delta"]),
+        "Contextual risk": _metric_display(tradeoffs["weather_risk_delta"]),
         "Preservation": "Unavailable" if preservation is None else f"{int(preservation * 100 + 0.5)}%",
-        "Edit cost": display(tradeoffs["weighted_edit_cost"]),
+        "Edit cost": _metric_display(tradeoffs["weighted_edit_cost"]),
         "Certificate": proposal["eligibility"],
     }
     visible = {row.get("label"): row.get("value") for row in rows}
+    _require(
+        visible.pop("Route time", None) in _route_time_formats(proposal) and visible == expected,
+        "e2e1_live_visible_metrics_values_mismatch",
+    )
+
+
+def _metric_display(value: float | None, places: int = 2) -> str:
+    """The page's number text: fixed decimals, then trailing zeros dropped."""
+    return "Unavailable" if value is None else f"{value:.{places}f}".rstrip("0").rstrip(".")
+
+
+def _route_time_formats(proposal: dict[str, Any]) -> set[str]:
+    """Route time of the evaluated legs as the page may show it."""
+    legs = proposal["geography_plan"]["validated_legs"]["features"]
+    minutes = sum(leg["properties"]["duration_s"] / 60 for leg in legs)
+    # Same rule as renderMetrics: round to whole minutes, then split.
+    whole = int(Decimal(str(minutes)).quantize(Decimal(1), rounding=ROUND_HALF_UP))
+    plain = _metric_display(minutes) + " min"
     # Bundles recorded before 2026-11-26 show route time in minutes only;
     # later pages show hours and minutes. Both encode the same evaluated legs.
-    route_formats = {hours_and_minutes(route_minutes), display(route_minutes) + " min"}
+    return {plain, plain if whole < 60 else f"{whole // 60} h {whole % 60:02d} min"}
+
+
+_EVALUATION_LABELS = {"PASSED": "Passed", "PASSED_WITH_WARNINGS": "Passed with warnings", "FAILED": "Failed"}
+
+
+def _verify_assessed_visible_metrics(
+    snapshot: dict[str, Any], proposal: dict[str, Any], identity: dict[str, str]
+) -> None:
+    """Bind the assessed metric strip to the child plan, its certificate and its saved-plan assessment."""
+    assessment = proposal["repair"].get("plan_assessment")
+    certificate = (proposal.get("runtime_execution") or {}).get("evaluation_certificate") or {}
     _require(
-        visible.pop("Route time", None) in route_formats and visible == expected,
+        isinstance(assessment, dict)
+        and assessment.get("schema_version") == "plan-assessment-v1"
+        and assessment.get("plan_id") == proposal["child_plan_id"]
+        and assessment.get("plan_content_hash") == proposal["child_plan_content_hash"]
+        and assessment.get("certificate_id") == proposal["certificate_id"]
+        and assessment.get("certificate_content_hash") == proposal["certificate_content_hash"]
+        and certificate.get("certificate_id") == proposal["certificate_id"]
+        and certificate.get("content_hash") == proposal["certificate_content_hash"]
+        and certificate.get("plan_id") == proposal["child_plan_id"]
+        and certificate.get("plan_content_hash") == proposal["child_plan_content_hash"]
+        and snapshot.get("scope")
+        == {**identity, "evaluationId": proposal["certificate_id"], "assessmentHash": assessment.get("content_hash")},
+        "e2e1_live_visible_metrics_identity_mismatch",
+    )
+    rows = snapshot.get("metrics", [])
+    _require(
+        len(rows) == 5 and all(row.get("scope") == identity for row in rows),
+        "e2e1_live_visible_metrics_identity_mismatch",
+    )
+    weather, retained, cost = assessment["weather"], assessment["preservation"], assessment["edit_cost"]
+    tradeoffs = proposal["repair"]["tradeoffs"]
+    # Check the assessment's own arithmetic and its agreement with the repair tradeoffs.
+    mean = weather["mean"]
+    _require(
+        (
+            mean is None
+            if weather["state"] != "complete"
+            else weather["known_stop_count"] == weather["stop_count"] > 0
+            and abs(mean - weather["total"] / weather["known_stop_count"]) <= 1e-9
+        )
+        and retained["rate"] == tradeoffs["preservation_rate"]
+        and (
+            retained["rate"] is None
+            or abs(retained["rate"] - retained["preserved_stop_count"] / retained["reference_stop_count"]) <= 1e-9
+        )
+        and cost["weighted"] == tradeoffs["weighted_edit_cost"]
+        and abs(cost["weighted"] - sum(row["cost"] for row in cost["components"])) <= 1e-9
+        and cost["change_count"] == sum(row["count"] for row in cost["components"]),
+        "e2e1_live_visible_metrics_assessment_invalid",
+    )
+    rate = retained["rate"]
+    expected = {
+        "Weather exposure": _metric_display(mean, places=4),
+        "Stop preservation": "Unavailable" if rate is None else f"{int(rate * 100 + 0.5)}%",
+        "Edit cost": f"{_metric_display(cost['weighted'])} points",
+        "Certificate": _EVALUATION_LABELS.get(certificate.get("evaluation_status"), proposal["eligibility"]),
+    }
+    visible = {row.get("label"): row.get("value") for row in rows}
+    _require(
+        visible.pop("Route time", None) in _route_time_formats(proposal) and visible == expected,
         "e2e1_live_visible_metrics_values_mismatch",
     )
 
@@ -1124,6 +1197,40 @@ def _verify_runtime_execution(proposal: dict[str, Any]) -> dict[str, Any]:
     return receipt
 
 
+def _verify_combined_mutation(request: dict[str, Any], response: dict[str, Any], *, expected_revision: int) -> None:
+    code = "e2e1_live_combined_staging_invalid"
+    _require(
+        set(request) == {"expected_revision", "operations", "mutation_id"}
+        and set(response) == {"operations", "session", "mutation_receipt"}
+        and isinstance(request["operations"], list)
+        and isinstance(response["operations"], list)
+        and isinstance(request["mutation_id"], str)
+        and re.fullmatch(r"mutation_[0-9a-f]{32}", request["mutation_id"]) is not None
+        and type(expected_revision) is int
+        and expected_revision >= 0
+        and type(request["expected_revision"]) is int
+        and request["expected_revision"] == expected_revision,
+        code,
+    )
+    receipt = response["mutation_receipt"]
+    session = response["session"]
+    _require(
+        isinstance(receipt, dict)
+        and set(receipt) == {"mutation_id", "action", "request_sha256", "expected_revision", "committed_revision"}
+        and receipt["mutation_id"] == request["mutation_id"]
+        and receipt["action"] == "operations"
+        and receipt["request_sha256"] == _canonical_sha256({"action": "operations", "payload": request})
+        and type(receipt["expected_revision"]) is int
+        and receipt["expected_revision"] == expected_revision
+        and type(receipt["committed_revision"]) is int
+        and receipt["committed_revision"] == expected_revision + 1
+        and isinstance(session, dict)
+        and type(session.get("revision")) is int
+        and session["revision"] == receipt["committed_revision"],
+        code,
+    )
+
+
 def _verify_bundle(root: Path, manifest: dict[str, Any]) -> None:
     base = root / SCENARIO
     context = _load(base / "browser_context.json")
@@ -1209,6 +1316,8 @@ def _verify_bundle(root: Path, manifest: dict[str, Any]) -> None:
     _require(turn["interpretation"] == interpretation, "e2e1_live_turn_projection_mismatch")
     _verify_approved_interpretation(provider_projection, interpretation, prompt=prompt)
 
+    if combined:
+        _verify_combined_mutation(draft_request, draft_response, expected_revision=provider_context["session_revision"])
     operations = draft_response["operations"] if combined else [draft_response["operation"]]
     operation = operations[0]
     draft_operations = draft_request["operations"] if combined else [draft_request]
@@ -1222,8 +1331,7 @@ def _verify_bundle(root: Path, manifest: dict[str, Any]) -> None:
     )
     if combined:
         _require(
-            set(draft_request) == {"expected_revision", "operations"}
-            and len(draft_operations) == len(operations) == 2
+            len(draft_operations) == len(operations) == 2
             and draft_response["session"]["draft"] == operations
             and draft_response["session"]["revision"] == draft_request["expected_revision"] + 1,
             "e2e1_live_combined_staging_invalid",

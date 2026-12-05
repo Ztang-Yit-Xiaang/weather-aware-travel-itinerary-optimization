@@ -1,6 +1,706 @@
 # Current Problem Manifest
 
+## November 7 — functional assessment is the current implementation priority
+
+The owner requests risk, preservation, edit cost and certification functionality
+before further experience work. The current deployment is build
+`5c45d1aaf31dcc3f`, with matching backend/Pages, 20/20 published file checks and
+basic hosted/auth protection verified. Physical iPhone recheck and full-phase
+acceptance are still open. Historical source4903/R17 results below retain their
+own evidence scope and do not qualify these new application changes.
+
+Resolved in this slice: the original plan now has an independently evaluated
+baseline; preview and accepted assessments use their exact certificate/diff and
+actual parent. Saved weather means and comparable mean changes, coverage,
+preservation denominators, weighted cost components and certificate findings now
+appear across the metric strip, Repair, Compare and Evidence. Conflicting or
+missing snapshot evidence stays unknown. Final focused suite: 159 passed; local
+browser acceptance/reload verified, followed by final-build preview/comparison.
+The full assessment remains included in the role proposal signature; a numeric
+serialization regression was fixed and the actual API/tamper test now passes.
+No evaluator metric semantics or frozen run bytes are changed.
+
+The original fixture also lacks a matching original planner-run record. Its new
+baseline evaluation must retain `source_run_not_found`, alongside the real Bixby
+`weather_infeasible` finding. Do not fabricate optimizer provenance or relabel the
+original as certified. Saved weather model scores are not live forecast evidence.
+The live browser requires sign-in; authenticated hosted mutation and physical
+iPhone acceptance were not repeated. The next functional work is the remaining
+solver/evaluator mappings, then existing offline/startup items.
+See the [functional report](../reports/plan_assessment_20261107/README.md).
+See the [current execution queue](../planning/current_execution_plan.md).
+
+Latest follow-up:source490390b0/1,012 files retains product build9984 and all299
+packaged runtime inputs. Whole15 is terminal FAILED despite72 passing child cases
+and23 cleanups. Its sole coverage rejection is a missing fault-wire reference:
+the original-context stale-workspace fault saved its HTTP list before a browser
+read finished recording primary GET http_087. That immutable response exactly
+matches the fault's request/response/status;the timestamps are already valid.
+The producer now waits for the exact completed primary/phase-bound wire before
+snapshotting,with a5-second bound. Strict consumers and recorded clocks are unchanged.
+The actual regression fails on the old helper,then the complete affected module
+passes64/64. Both changed-file Ruff checks,6,314 collected IDs and299 runtime-input
+parity verify. Qualification07 is RUNNING across the same51 required modules;
+fresh registered16 all72/23,FINAL,paid-model and official-source lanes remain
+pending. [Repair evidence](../../tmp/fault-wire-completion-fix-01/integration.json).
+
+## Prior qualification06 checkpoint
+
+Current November5 checkpoint:source `acecffa0`/1,012 files,build9984. Seven QA
+paths differ from55e7. Qualification06 passes3,205 affected units across51 modules,
+with no failures/errors/skips;6,313 full collected IDs are identical. Both531-file
+global quality passes and all299 packaged runtime inputs match;1,012 source/archive
+members and25 raw/durable evidence pairs verify. This remains baseline-plus-delta
+qualification,not a full current offline-body rerun. Registered14 is terminal FAILED despite
+72 passing child cases and23 verified cleanups. The root checker exposed missing
+conditional metadata, an overly narrow private-path rule and an empty-result text
+assumption. Those corrections have regression coverage. The complete retained
+interest diagnostic exposed six failures across36 actions;Explore/retry now have
+reviewed corrections and actual two-case RED then275-case GREEN evidence. The
+broader192-action diagnostic passes182 and fails10:two old scope no-ops,six
+phase/HTTP-inventory discrepancies and two saved-action retry status assumptions.
+Those latter families now have reviewed source corrections and338-case GREEN
+evidence. Fresh original/accepted-child native preflight passes both cases and all
+194 strict control-journey checks,with zero provider calls. Source,dependencies and
+process/port cleanup verify unchanged/clean. This targeted pass supplies no full72
+or downstream acceptance. [Closed receipt](../reports/e2e1_acceptance_20261101/control-native-preflight-01/execution.json).
+P05 stopped before collection/units because three frozen API1 report code copies
+entered global Ruff. The minimal qualification06 amendment excludes only those
+three archived paths;actual inventory confirms all531 Python files plus unchanged
+pyproject.toml remain checked. Current application/source bytes are unchanged.
+Qualification06 now passes;fresh registered15 all72/23 is RUNNING,with zero
+inherited outcomes and zero paid-provider allowance. Final whole verification and
+downstream service checks remain pending. Old failures stay
+unchanged. [Current detailed findings](../reports/e2e1_acceptance_20261101/qa_harness_corrections_20261105.md).
+
+## Earlier recorder-repair checkpoint
+
+Latest repair checkpoint:source55e7064b/1,012 pinned files,build9984. Exactly
+three files change relative to8977:two browser recorders and one existing unit
+module. Both new regression cases reproduce the old timestamp assertion failure,
+then pass after the reviewed repair. Three-file Ruff checks pass and the reviewed
+ASTs are preserved. Production code,strict consumers and chronology rules are
+unchanged. [Integration evidence](../reports/e2e1_acceptance_20261101/response-order-integration-01/integration.json).
+Qualification04 now passes3,205/3,205 affected units across51 modules,and collects
+6,313 identities (6,200 baseline plus113 additions,zero removals). Both531-file
+quality passes,1,012 source/archive members and299 packaging inputs match.
+This is scoped baseline-plus-delta evidence;the7 baseline skips were not all
+reexecuted. Fresh registered14 whole72/23 started16:00UTC,with zero inherited
+passes and zero paid-provider allowance;its later failed result is recorded above.
+
+One real Chinese API interpretation now passes on55e7,correctly extracting a
+three-day Yosemite extension from a seven-day context. One request,no retries;
+source/state and raw-I/O readback pass. This does not certify route,guide or
+official-access fulfillment. The earlier launcher failure was before credentials
+or SDK use;its missing runtime-input binding is corrected without product changes.
+
+Whole13 is terminal FAILED on8977:69/72 independently verified,with three browser
+bodies passing but failing strict chronology verification. All23 process/port
+cleanup checks pass,and source/helpers/archives are unchanged. Seven GET200
+map-config timestamps lag completion by1.025–2.997ms. The controlled regression
+executes the actual callbacks and reproduces body-read reentrancy. The correction
+uses the actual first response-callback time;original failed records stay unchanged.
+No full-native or release credit is claimed for the repaired version.
+
+Prior8977 qualification03 passes3,203 units across51 modules,with6,311 collected
+identities (6,200 baseline plus111 additions),531-file quality/build and299
+packaging-input checks. This remains evidence for8977,not the new source.
+Attempt02 retained3,188 passes/15 failures,all from duplicate shared-source entries.
+That registry fix preserves input membership/order. Attempt01's Windows access
+failure and focused827/5 result remain historical failures with saved raw evidence.
+
+November5 update:the bootstrap acceptance-tool correction passes387 focused checks
+and two real browser cases with independent verification,four contexts,12 screenshots,
+and zero provider calls. [Current native receipt](../reports/e2e1_acceptance_20261101/bootstrap-network-native-02/file_io_manifest.json).
+The last fully qualified source is d436/1,012 files,build9984;four harness files plus README changed,
+with no production application change. Full13 completed6,193PASS/7SKIP with zero
+failures/errors and6,200 exact selected identities. The independent audit verifies
+all six groups,source/harness/build/quality,1,012 ZIP members and70 evidence pairs.
+[Audit](../reports/e2e1_acceptance_20261101/regression/full13-kepler-independent-review.json).
+Registered12 whole72/23 is terminal FAILED:71 passed,one failed,zero inherited
+results,and all23 suite cleanup checks passed.Source/helpers/archives matched.
+
+Current registered12 has one failed optional-evidence case caused by a legacy
+zero-failure predicate on an incompletely typed local map cancellation. Preserve
+the original failure. The reviewed24-file recorder/consumer cohort is now applied;
+production code is unchanged. Its first focused run has827 passes and five
+failures across832 exactly accounted nodes. The failures are documented before
+fixing synthetic test fixtures and a missing helper-source dependency. Current
+source qualification and fresh whole72 are pending;the6193/7 baseline retains D436.
+
+Six finished full13 basetemps were cleaned:20,174 files/4,681,112,219 logical bytes.
+All1,012 source files and70 original/durable evidence pairs matched before/after.
+Physical reclaimed bytes were not measured. [Receipt](../reports/e2e1_acceptance_20261101/full13-cache-cleanup/execution.json).
+
+## Latest November 4 checkpoint — offline qualification and current Linux image pass
+
+The [resumed offline verification](../reports/e2e1_acceptance_20261101/regression/full12-resumed-finalization-02/full-execution.json)
+and [independent completion audit](../reports/e2e1_acceptance_20261101/full12-controller-interruption-01/recovery-audit.json)
+qualify the preceding1,012-file source
+`796bbcb8f97fe8d73d438e2de1d012290f9c01a8c1d7824f6304812127722632`:
+**6,171 passed,7 skipped,0 failed/errors;6,178 selected identities accounted exactly once**.
+All six original groups have measured exit0. Source/harness equality, post-Ruff
+checks on531 Python files, product build `9984fb6d156c6b90`, the1,012-member
+source archive and133 retained output files were independently verified.
+
+This is `resumed_finalization`, with original controller exit1 and zero test-body
+reruns. The original [full11 failure](../reports/e2e1_acceptance_20261101/regression/full11-recovery/full-execution.json),
+[full12 progress-writer interruption](../reports/e2e1_acceptance_20261101/full12-controller-interruption-01/finding-before-fix.json),
+[failed first recovery](../reports/e2e1_acceptance_20261101/regression/full12-resumed-finalization-01/full-execution.json)
+and [second recovery preflight](../reports/e2e1_acceptance_20261101/full12-controller-interruption-01/recovery02-preflight-finding-before-fix.json)
+remain preserved. Two explicit generated-evidence exclusions remove only seven
+new code copies and zero frozen inputs. No uninterrupted-run or current GitHub CI
+claim is made. The unique-preview fault-hook repair changes two test/harness
+files; production code is unchanged by that repair.
+
+The [current local Linux image](../reports/e2e1_acceptance_20261101/local-linux-image-9984fb6d156c6b90/20261105T021504Z-ecc19a2e/receipts/execution.json)
+now builds and passes network-disabled import/package checks on9984:299 frozen
+context files,45 packages, UID/GID10001 and pip check0. Immutable image ID is
+`sha256:464056d6a7c24afa3a057b8e346becac8c444bf3f96e0694fc8266c61153483c`.
+This is image/import proof. [Actual startup is explicitly deferred](../reports/e2e1_acceptance_20261101/local-linux-startup-9984-deferral.json)
+until after fresh whole72/23. No application, PostgreSQL or provider was called
+by the image probe; no shared container was changed.
+
+Fresh whole72/23 acceptance started at 2026-11-05 02:36 UTC with zero inherited
+suite passes. The sealed-child checkpoint at 03:00 UTC is 22 cases across seven
+suites passed; the remaining suites and final aggregate verification are pending.
+The subsequent [capability-controls failure](../reports/e2e1_acceptance_20261101/registered-10-tempbase-finding-before-fix.json)
+affects both contexts before browser construction: the clean launcher omitted
+the workspace temporary-directory settings required by the existing safety
+guard. Keep the original failed outcome. A separate attempt will correct the
+launcher environment and preserve the guard; no production repair is inferred
+from this setup failure. Paid/official launch gates remain closed.
+
+Attempt10 is now terminal:70 passed,2 pre-browser failures,23 suite cleanups
+verified; source, helpers and archives unchanged. [Attempt11](../reports/e2e1_acceptance_20261101/registered-11-source-inputs.json)
+started November 5 at04:40 UTC on the same796b/1,012-file source and9984 build.
+Its [actual temporary-directory probe](../reports/e2e1_acceptance_20261101/registered-11-temp-preflight.json)
+passes with a workspace-owned base. Both existing input ZIPs were fully read
+back; zero previous suite outcomes are inherited. Attempt11 subsequently failed:
+56 raw cases passed, one failed and15 were not run;55 cases belong to12 fully
+passed suites. The [pre-fix bootstrap finding](../reports/e2e1_acceptance_20261101/bootstrap11-finding-before-fix.md)
+records a cancelled local map read with missing request-type metadata. Its cause
+is unknown. Preserve the failure, add diagnostics and strict settled-map policy
+verification, then rerun the affected workflow and current-source acceptance.
+Paid/official launch still requires a terminal whole-suite PASS.
+Static review identified legend/attribution occlusion under the draft bar and
+compact inspector. The [source triage](../reports/e2e1_acceptance_20261101/registered-10-overlay-css-triage-hooke.md)
+records the issue before a fix. Preserve this run's source freeze; measure and
+repair the overlap after the run ends, with separate verification of the change.
+
+The [Railway availability recheck](../reports/e2e1_acceptance_20261101/railway-availability-recheck-20261105.json)
+supersedes the earlier signup-wait assumption: registration reopened, but new
+customers currently require a paid plan to deploy and free trial deployments
+remain unavailable. Keep the agreed architecture and continue local acceptance;
+no account, paid plan, service or billing setting was changed by this recheck.
+
+The remaining sequence includes two bounded paid website profiles, the official-source/positive-guide lane,
+current Linux startup/three real-PG checks, and separate real hosted Auth and
+physical-device acceptance. Registered-source guard preparation binds the one
+existing frozen data alias to its exact16-byte/hash identity; general path and
+context guards remain strict. The earlier native09 control results retain their
+original source scope and do not replace the fresh whole72 run.
+
+[Verified cleanup](../reports/e2e1_acceptance_20261101/full12-controller-interruption-01/unit-temp-cleanup-verification.json)
+removed five completed unit-test caches:14,258 files and4,015,219,757 logical bytes.
+Qualified evidence hashes remain unchanged. The [sixth-cache cleanup](../reports/e2e1_acceptance_20261101/full12-controller-interruption-01/remaining-c-cleanup02-verification.json)
+subsequently removed5,838 files and665,871,759 logical bytes;all1,012 source
+inputs and133 retained evidence pairs were rechecked unchanged before edits.
+Earlier transparent NTFS compression preserved12 evidence files while reducing
+reported file-data storage by1,890,961,572 bytes.
+
+The [fixed Yosemite catalog](../reports/e2e1_acceptance_20261101/yosemite-fixed-catalog-source-finding.md)
+and [seven-day extension limit](../reports/e2e1_acceptance_20261101/yosemite-non-seven-day-parent-source-finding.md)
+remain explicit limitations. Normal chat clarifies unsupported non-seven-day
+extensions before staging. A closed preset route does not prove all alternatives
+infeasible. No current positive-guide, cloud deployment or publication pass is
+claimed. Keep GitHub Pages and the agreed Railway/Supabase/ORS architecture.
+
+## November 4 UTC — conditional-control verification in progress
+
+The preceding1,012-file acceptance-tool checkpoint is
+`8e755a5946d7c847dbe6b61efad0e84bfa4685670e75372bb68ab49a441f6cd1`.
+The [four-file acceptance-tool check](../reports/e2e1_acceptance_20261101/conditional-control-unit-02/execution.json)
+passes all382 selected tests exactly once with unchanged source. This includes
+the earlier174-case scope; the counts must not be added together. The
+[381-pass/one-failure attempt](../reports/e2e1_acceptance_20261101/conditional-control-unit-01/execution.json)
+remains retained; its synthetic Open/Close source-anchor collision was corrected
+without relaxing the consumer.
+
+The [next native investigation](../reports/e2e1_acceptance_20261101/conditional-native-04/execution.json)
+completed with two failures after successfully closing the interest panel:
+the recorder then waited for the removed element. Both actual139-row inventory
+comparisons passed. The reviewed capture correction retains an actual empty
+DOM-match list only for explicit hidden outcomes; other cardinality checks remain.
+The [fresh investigation](../reports/e2e1_acceptance_20261101/conditional-native-05/execution.json)
+failed on1,012-file source
+`6d7385a59192bcc8f6edba0032ef6281b4e00ef1ac198b89dee0a1f08ce9b04c`.
+After80 completed general steps, an actual pointer click found the compact
+interest summary covering the exploratory-point Cancel button. Fail-fast stopped
+the original context; the accepted-child context did not run. The
+[documented UI defect](../reports/e2e1_acceptance_20261101/conditional-native-05/ui-overlap-finding-before-fix.json)
+was recorded before the production fix. The compact summary now yields while
+that inspector is active and returns after cancellation. The
+[regression check](../reports/e2e1_acceptance_20261101/ui-interest-pin-fix/frontend-red-green2/execution.json)
+fails once against the original source and passes all16 checks against the fix.
+Current product build is `9984fb6d156c6b90`. The
+[original-context pointer recovery](../reports/e2e1_acceptance_20261101/conditional-native-07/parent-visual-review.json)
+now succeeds through ordinary Cancel and Whole-region actions; before/after
+screenshots retain7days,8stops and0draft. Accepted-child recovery remains pending.
+No complete native-pass, full-regression or whole72 credit is claimed.
+
+The producer and independent consumer now retain repeated
+GeoJSON in hash-bound data files instead of duplicating it in every action row.
+Unused workspace copies were removed; authoritative responses, screenshots and
+checked fields remain required. The
+[fresh unit check](../reports/e2e1_acceptance_20261101/conditional-control-unit-03/execution.json)
+passes390 tests exactly once: the382 preceding cases and eight new tamper cases.
+Its unchanged1,012-file source is
+`b15ae2876ed9d9282bc802f265d7e875cfad0ee70bfa86939d6d58760a332df9`.
+The [next native attempt](../reports/e2e1_acceptance_20261101/conditional-native-06/launch-permission-finding.json)
+stopped at the first ready frame because the restricted worker could not read
+the existing Docker routing identity. No general journey ran. The
+[same-source rerun](../reports/e2e1_acceptance_20261101/conditional-native-07/execution.json)
+failed after87 general steps at the download hash check. Its observer recorded
+an empty200 ZIP body while the browser saved613,848 bytes. The
+[before-fix finding](../reports/e2e1_acceptance_20261101/conditional-native-07/binary-body-finding-before-fix.json)
+is retained. A
+[single-request diagnostic](../reports/e2e1_acceptance_20261101/binary-capture-diagnostic-03/single-request-verification.json)
+verifies the staged passive browser-response clone against the saved ZIP without
+request replay or Playwright binary-body reads. The recorder fix and three
+documented download-consumer provenance/category repairs are now implemented.
+The [fresh405-case check](../reports/e2e1_acceptance_20261101/conditional-control-unit-04/execution.json)
+passes every selected test once with unchanged1,012-file source
+`6677fe493f7954ef36a57af48c28b3097db50a9250982a46c777cefc39bd55c1`.
+Its [reviewed node delta](../reports/e2e1_acceptance_20261101/conditional-control-unit-04/reviewed-node-delta.json)
+retains all390 preceding cases and adds exactly15 download cases. Independent
+review confirms separate valid completion orders for file saving and clone
+hashing. The [same-source native rerun](../reports/e2e1_acceptance_20261101/conditional-native-08/execution.json)
+finished failed after95 general actions and successful legacy Keep/Undo.
+The corrected binary capture matches the actual613,848-byte ZIP, and the
+recovery journeys reach completion. The first draft-only duration case then
+finds that the new prelude left Map selected while the legacy driver expects
+Trip's disabled acceptance control. The
+[caller-route finding](../reports/e2e1_acceptance_20261101/conditional-native-08/caller-route-finding-before-fix.json)
+and [separate count finding](../reports/e2e1_acceptance_20261101/conditional-native-08/recovery-count-finding-before-fix.json)
+were documented before their fixes. The staged correction uses normal Trip
+navigation and preserves the original disabled assertion. The added recovery
+role operation also needs exact Stage/Undo evidence in the standalone verifier's
+global mutation count. Original source6677 remains unchanged; accepted-child
+did not run. Complete two-context and whole-gate acceptance remain open.
+The [evidence-preserving compression](../reports/e2e1_acceptance_20261101/evidence-compression-20261104.json)
+of five completed records reduced reported physical file storage by
+1,504,779,460 bytes. Every logical file hash and size is unchanged; no screenshot,
+source or failure record was deleted.
+The independent semantic consumer is now integrated and covered by the382-case
+scope. The registry explicitly requires all five destination tabs and both
+expansion states; configured absence of hosted/guide controls retains required
+external acceptance gates.
+
+The [prior native investigation](../reports/e2e1_acceptance_20261101/conditional-native-03/execution.json)
+remains failed on unchanged sourcefe5f. Each context completed67 general steps;
+141 screenshots are retained. Both stopped because the test looked for the
+route inspector's Explore button while the interest panel intentionally hid
+that inspector. The corrected order uses actual Close before Explore. Both
+cooldown fixtures restored and the isolated server stopped, with zero console
+errors, blocked browser requests or provider calls. Earlier startup-record and
+archive-reference setup failures are also retained as separate attempts.
+
+The [image-input recheck](../reports/e2e1_acceptance_20261101/local-linux-image-17a992bf69b154e1/current-input-recheck-20261104.json)
+found all299 retained build-input originals unchanged before the UI fix above.
+The later app.js change requires a new final image; that recheck is historical.
+No new image/context
+copy, hosted startup, cloud resource or publication was performed by that read.
+Current full regression, whole browser acceptance, the required fresh official
+replan/positive guide lane, hosted authentication and physical-phone input remain
+open. Offline photo tabs exercise the genuine no-sourced-photo branch; positive
+NPS image delivery needs separate live proof. Original full-gate failures remain
+unchanged.
+
+## November 3 UTC — routing repair verified; complete interaction coverage pending
+
+The November 3 four-file repair checkpoint builds as `17a992bf69b154e1`. Its interim 1,008-file
+source identity is `a8e55949a0b3841845a983a15fdb57194afaab73bcb80affb8b5c6a20595d36a`.
+The closed whole09/full10 cohort remains build `71f5b487345dfa2f`, source
+`5157b53b7f0c67c62bd5e4fd463c90fc899dc8f1639fefee46204560e0d48b33`;
+its complete archive has been read back and verified. These are separate epochs.
+The completed registered07/full9 source `b2c2619b4fbc23eaef860ec82c5acb89d6eb48a8a8b0c310421e563bbb9b544c`
+remains retained separately.
+The [current evidence report](../reports/e2e1_acceptance_20261101/README.md)
+retains original failures, screenshots, source archives, and the scoped checks.
+
+- Mobile warnings, interest panels, map legend and attribution now use reachable
+  normal-flow layout with a bounded map height. Native workspace/mobile checks
+  pass; the exact accepted-child combined checkpoint has real wheel/hit evidence.
+- Map readiness callbacks no longer rebuild an unchanged Copilot transcript.
+  Recovery and selection revision changes explicitly refresh action eligibility.
+  Retained-source counterexamples fail before these changes and pass afterward.
+- Evaluated variant tests wait for the actual selected stop before editing.
+  Both contexts pass their ten-variant scoped journeys.
+- Reduce driving correctly asks for a numeric daily cap. The old negative-case
+  expectation was repaired; the verifier rejects an irrelevant question.
+- Undo and combined-edit evidence now require the current mutation nonce,
+  canonical request hash, committed revision and matching server receipt.
+  Their focused verifier checks pass 74 and 61. Historical legacy envelopes
+  remain rejected; no previous failed bundle is reclassified as a pass.
+
+Batch7 executed seven native cases with seven raw pytest passes. Its overall
+chat verification failed on the old Undo envelope expectation, so that bundle
+remains failed. The subsequent semantic replay verifies the repaired contract;
+it does not replace a fresh complete browser gate.
+
+Fresh `paid-website-release3` passes both registered website profiles on one
+unchanged source: single replacement (63.35 seconds) and combined edit
+(69.68 seconds), with complete exact-I/O checks and continuous videos. Each
+uses one new paid response; no real itinerary was accepted. The recorded
+combined replay also passes with zero new provider calls. The fixed24 API
+checkpoint passes both reasoning efforts (44 real responses, four local guards);
+its core API and runtime inputs are checked separately from its historical
+extended harness snapshot.
+
+Full acceptance requires 72 cases across 23 suites plus the complete current
+offline inventory. Full9 selected 5,865 tests; its reviewed collection delta is
++58/-1 from final7:
+new adversarial contract checks and replacement of one obsolete historical
+positive-envelope test with explicit legacy-envelope rejection. Full8 stopped
+at formatting preflight before any test bodies. Its failed observation remains
+retained. A report-only diagnostic was formatted and completed scratch was
+preserved intact outside the report; the global format check then passed.
+Final9 completed all 5,865 unique tests exactly once: 5,856 passed, two failed,
+and seven skipped. Its quiet 17-case concurrency gate passed. The failures are:
+an extracted map-status test
+omits the real copilotPreviewState dependency, and the responsiveness test did
+not enter its controlled compiler pause within its existing five-second setup
+bound. Its cached health response was 0.312 seconds and the preview was eligible;
+that does not establish the required paused-compiler witness. Assertions and
+bounds remain unchanged. No current full offline pass is claimed.
+
+Registered07 completed all 72 native cases: 67 raw pytest passes and five
+failures. Independent verification credits 66 cases across 20 complete suites;
+three suites remain failed with three coverage findings. All 23 suites verified
+cleanup, and all 281 canonical plus five auxiliary source inputs stayed unchanged.
+Map recovery has two failures, build coherence two, and waypoint-pointer one.
+One map health response proves map_probe_timeout; its specific probe URL/cause
+was not retained. Untyped PMTiles aborts remain failed observations. The waypoint
+case returned routing_timeout HTTP 503 before any draft change. No RAM-causality
+or benign-cancellation inference is made from these old records.
+
+After both old jobs ended, ten reviewed test/verifier/helper files were updated;
+six README feature lines were also added before freezing the new 1,008 inputs.
+Runtime code and build 71f5 remain unchanged. Both legacy browser consumers now
+reuse the existing typed network policy and preserve all raw/HTTP observations.
+The Retry verifier records the product's existing one-to-three attempts, binds
+health/config chronology to the trusted click, and requires integer ordinals
+and actual final readiness. API/HTTP/foreign failures remain blocking. The old
+untyped bundles are not reclassified. Canonical checks pass 275 cases; three
+Node modules pass 44 with one conditional skip. Host-level global Ruff lint and
+format checks pass (527 files); the restricted-view access failure is retained.
+
+Fresh isolated native follow-up passes all six cases and their independent
+verification: waypoint1 (55.31 seconds), map recovery3 (131.59 seconds) and build2
+(110.33 seconds). All 1,008 source hashes stay at5157 before/after; the driver also
+stays unchanged. Original failed07 observations remain separate, and the earlier
+routing timeout's cause remains unresolved.
+
+Three real local PostgreSQL cases now pass (7.25 seconds, no skips), with a
+nonsuperuser owner, synthetic browser roles, actual advisory-lock/state I/O, RLS
+flags and denied schema usage checked. The task container/network were removed.
+Two prior harness/setup failures remain retained. This separate supplement does
+not restart PostgreSQL, exercise real Supabase Auth/TLS or start the Linux app.
+
+Fresh paid-website-release4 passes replacement and combined profiles with two
+new actual responses and videos, on228 unchanged canonical inputs plus a
+pre-run-bound wrapper/archive. This phase now records51 unique actual responses
+(44 API + seven website, including earlier failed-wrapper observations), with
+estimated captured-rate cost USD0.10503375 and an uncached-usage bound0.20007375;
+these are not invoice amounts. Earlier49 evidence remains retained.
+
+Full10 completed all5,963 unique offline cases exactly once:5,955 passed,
+one failed and seven skipped. All six groups are terminal. The sole failure
+was the custom r10-alignment basetemp precondition (padding-8); the original
+atomic-append assertions were not reached. The original whole attempt remains
+failed. A separate unchanged one-case invocation in short tmp/lp10/t now passes,
+including its real atomic I/O evidence. Source1,008, both execution harnesses,
+original failed receipt, and all retained raw/durable pairs remain unchanged.
+The consolidated evidence checker and independent Kepler peer review pass;
+the parent accepted the scoped current-source prerequisite in a separate receipt.
+The result is5,956 passed/seven skipped across5,963 distinct cases, with5,964
+attempt observations including the original failure. This is not a single-attempt whole pass, exact-once across attempts,
+coverage or CI success. Unchanged concurrency17 and responsiveness1 pass;
+the latter retains the controlled-pause witness and cached health0.078 seconds
+against the unchanged0.8-second bound. The98 added cases remove zero full9 nodes.
+No browser, PG or Docker job overlapped this offline execution. Registered08
+ended failed:36 native attempts across eight suites all stopped at the unchanged
+OSRM identity check; the other36 cases/15 suites were not run after the conversation
+lifecycle proof was incomplete. Semantic credit is zero. Actual post-run process
+and port observations are empty, while seven completed suites retain cleanup proof.
+The original raw PBF was missing from the existing data junction's target. The
+running graph still returned one local route successfully; that is not source
+attestation. The exact1,319,908,507-byte original was recovered from the verified
+project owner's Recycle Bin and restored to its original path with no overwrite.
+Its SHA256 matches the pinned5a8313... source; the unchanged strict OSRM checker
+now passes. No product/source/validator/provenance or running service changed.
+Closed09 executed all72 native cases:71 passed, one pointer case failed, and
+all23 suite cleanups were reconciled. Its6,936 retained artifact hashes,281+5
+browser source inputs and terminal1,008-file5157 map independently reconcile.
+The restricted reader's artifact mismatch was an access-view limitation; the
+same canonical host-context verifier passed artifact/source binding and refused
+the failed suite. Both observations and the original failed09 remain unchanged.
+
+The pointer failure was measured before implementation: OSRM returnedHTTP200
+in2,586.35ms after the application's1-second deadline. The reviewed runtime now
+separates the1-second health probe from its established3-second interactive
+budget. The snap handler offloads blocking work and rechecks authoritative
+revision/accepted-plan context before atomic ephemeral publication. Explicit
+pre-publication disconnect and controlled cancellation boundaries are tested;
+revocation after atomic publication begins is not promised.
+
+New tests on old production reproduced the transport timeout and blocking
+health/selection behavior (7failed/3passed; not seven distinct product defects).
+After the four-file repair,171 affected checks pass. A fresh actual native
+add/relocate/two-Undo/reload journey passes in67.31seconds on unchangeda8e559,
+with7 original screenshots. Three screenshots were visually reviewed. The local
+map's existing detailed-coverage warning remains; this is not statewide street
+map proof. The initial green setup typo stopped before any test bodies and is
+retained separately. See pointer-fix-native-01 and regression/pointer-budget-fix.
+
+Whole09 also retains3 coverage findings:60 missing conditional-control receipts
+(including a stalev2/v3 retry projection), and enabledreplan_trip without complete
+runtime evidence in both baseline contexts. Meaningful native control and trip
+journeys are being staged before another full freeze/run. No registry waiver,
+provider-output fabrication or weakening of the zero-egress contract is allowed.
+New full offline/native acceptance, current image/startup qualification and the
+independent phase audit remain pending. Old71f5 proofs are not relabeled17a.
+
+Actual Linux hosted startup passes in6.813 seconds with real local TLS PostgreSQL,
+UID10001, matching build71f5, public asset/CORS/readiness and unauthenticated401
+checks. Idle cgroup peak is401,829,888 bytes under a1GiB app cap and includes the
+measurement helper; this is not solver-load or free-tier512MiB capacity proof.
+Both task containers were removed; no live provider or external network was used.
+Two prior task-harness failures remain retained (hostTLS output path and first
+probe before container readiness); product source/assertions/90s bound unchanged.
+Completed-test cleanup removed32 verified matrix duplicates (503,580,977 logical
+bytes); all71 result pairs and canonical originals were rechecked and retained.
+
+Historical full7 remains 5,801 passed / seven skipped. Historical registered06
+remains 69 raw passes / three failures, with 16 coverage findings. Neither is
+current full acceptance, and cases are not assembled across source epochs.
+CP-010/E2E-1 remain in progress; G5 stays blocked pending the remaining gates.
+The Linux image now passes actual hosted startup as UID10001. Physical phone
+keyboard evidence, current crowded-overlay/per-concern closeout and independent
+phase audit remain open. Live Supabase authentication, real ORS, loaded capacity,
+fresh CI and public backend publication retain their separate acceptance gates.
+The chosen Pages/Railway/Supabase/ORS architecture is retained; a free Supabase
+project exists, and no paid hosting resource has been provisioned.
+
+Evidence-preserving cleanup previously removed 10,373,521,538 logical duplicate
+bytes plus 712 scratch bytes; 127 raw/durable proof pairs and canonical matrices
+were rechecked. Two extracted baseline sources (523,398 bytes) were later removed
+only after matching retained ZIP members. Source, unique evidence, screenshots,
+active data, rollback material and reparse entries are preserved. Logical size
+is not a measured net physical-space gain. A further 643,332,963 logical duplicate
+bytes were removed after source/archive and output-pair verification: the completed
+299-file Docker context copy and 32 completed final9 matrix copies. Unique failed
+fixtures, logs, screenshots, source and the runnable image remain retained.
+
+## November 1 Copilot failure repair — verified final formatted source
+
+The completed-response contract-rejection path now retains actual provider
+identity and usage under an explicit evidence discriminator. Exact verifiers
+must replay the same rejection through the real adapter with an offline client;
+invalid proposals remain failed cases. Missing/forged usage, identities,
+local/provider relabeling, automatic actions and duplicate receipts are rejected.
+Prompt V9 clarifies review-only null fields and exact scope, and a bounded local
+guard refuses forged conversation/workspace section tags before dispatch.
+
+Final product build is `c35d6c7d2e4ee29b`. The formatted-source registered run
+passes **low 24/24 and medium 24/24**, with full V4 verification, 44 real HTTP 200
+responses and 4 replayed local results. All 245 frozen inputs remain unchanged;
+raw usages exactly match case/summary totals. The earlier repaired preformat
+run also passes both efforts. Total actual calls across those two repair runs
+are 88, estimated $0.1431933 including caching, within the shared $1 cap.
+Original V8 failures remain untouched. See
+[final report](../reports/copilot_failure_repair_formatted_20261101/README.md).
+
+Validation: 523 integration checks passed before formatting; the four formatted
+files have identical ASTs; 128 relevant checks and Ruff pass on final source.
+Other SDK/transport failure representations are unchanged; the new evidence
+path specifically certifies completed structured responses rejected by contract
+validation. Browser aggregate, complete current regression and hosted release
+remain separate open gates. No public push, deployment or accepted-state change
+occurred.
+
+## November 1 registered live fixed24 comparison checkpoint
+
+The bounded current-prompt run completed **46 real OpenAI HTTP 200 responses**
+and **2 replayable local results** across low/medium. Low passes **24/24**, with
+its original V4 case, exact-I/O, summary and file-manifest checks independently
+reproduced. Medium passes **21/24** and fails its semantic thresholds. Its
+failures are an inadmissible repair-intent field, an extra day reference, and
+clarification instead of the required refusal for a prompt-injection case.
+No automatic action or itinerary mutation occurred. See
+[report](../reports/registered_live_acceptance_20261101/README.md).
+
+The complete V4 comparison remains **failed**, with
+`exact_response_identity_mismatch`: the writer drops response identity and
+zeros case usage after an adapter contract rejection, although the raw HTTP
+witness contains a completed, billable response. Original artifacts and the
+failure are retained; costs must use all 46 raw transport usages. Source build
+`999a6d8fe524de9e` and all 243 frozen inputs remain unchanged. Low is the
+runner's recommendation; this checkpoint does not adopt a runtime change.
+Full registered comparison, browser aggregate, current complete regression,
+hosted acceptance and release remain open. No push or deployment occurred.
+
+## November 1 local-guard provenance and accounting repair
+
+Local completion is now an explicit, independently replayed evidence type with
+zero attempts/usage and no invented provider metadata. Writers and V1–V4
+verification paths handle the mixed corpus; final scoped checks pass **89/89**.
+Two synthetic efforts contain 48 logical cases, 2 local results and 46 mock
+provider/transport entries. Actual provider calls and fees are zero. See
+[report](../reports/local_guard_20261101/README.md).
+
+Product build remains `999a6d8fe524de9e`; all 240 recorded source inputs match.
+The accounting prerequisite is closed, while registered live language/browser
+acceptance, full regression and hosted readiness remain open. No public push,
+deployment or paid provision occurred; earlier failed observations stay intact.
+
+## November 1 V3 canonical-response projection repair
+
+The V3 clarification-copy mismatch is locally repaired: canonical state/intents/
+permission now match the actual adapter, and raw highlights remain exact. Final
+scoped tests pass **41/41**, and a complete **48-case synthetic** chain produces
+identical V3/V4 results. No provider call or fee occurred. Product build remains
+`999a6d8fe524de9e`; all 239 source inputs match the final guard. See
+[report](../reports/v3_projection_20261101/README.md).
+
+Next known gate defect: the aggregate treats genuine local `keep_01` completion
+as provider output, requiring a provider model and 1–2 attempts despite zero
+actual calls. This requires explicit local provenance before registered live
+acceptance. Full browser/provider gates, regression, hosting and release remain
+open; no public push or deployment occurred.
+
+## November 1 prompt-identity evidence repair
+
+EVID-001 is locally repaired and verified by **34 passing tests**: the evidence
+writers and four verifier entrypoints bind the current v8 identity and reject
+rehashed wrong versions/hashes. Independent review found no bypass in scope.
+Build `999a6d8fe524de9e`, 183 prior runtime/config inputs and 65 prior report
+files remain unchanged; all 239 current source inputs match their manifest.
+See [report](../reports/prompt_identity_20261101/README.md).
+
+The new 72-row summary and 48-case chain are synthetic, with zero provider calls.
+This closes the metadata defect, not live language acceptance, the registered
+browser aggregate, full regression or hosted readiness. No deployment or public
+push occurred; prior source epochs and failed observations remain retained.
+
+## November 1 reference repair, superseding keyword-based day cleanup
+
+Final build `999a6d8fe524de9e` clarifies explicit multi-object references,
+selection fallback, Chinese nearby wording and the existing payment boundary.
+The date-keyword cleanup was removed after independent review found legitimate
+scope deletion. The original extra-segment/missing-stop cases meet unchanged
+expectations in final targeted live checks. Final **7 API +1 actual website**
+checks and **180 scoped offline tests** pass; all 239 final source inputs match.
+
+Across separate V7/V8 source epochs, **40 actual OpenAI responses** cost an
+estimated **$0.06873840**, not an invoice. Seventeen actual screenshots retain
+both the V7 map-origin fallback and final ready geographic map. V7 fixed24 is
+23/24 and its six variants 5/6; those failed observations remain. V8 did not
+rerun the full fixed24. No draft, optimizer or acceptance action was taken.
+See [report](../reports/review_reference_repair_20261101/README.md) and
+[gallery](../reports/review_reference_repair_20261101/review.html).
+
+The pre-existing registered aggregate writer/verifier still use stale v1 prompt
+labels. Resolving that evidence defect is next; full registered browser/provider
+gates, full regression, cloud acceptance and release remain open. No commit,
+push or deployment. Earlier keyword-cleanup conclusions are historical only.
+
+## November 1 review-highlight repair and fresh paid evidence
+
+Build `e5798996b8adf8de` repairs the original unrequested selected-day highlight
+within a bounded EN/ZH review policy. Authentic failed-response replay passes;
+the fresh unchanged fixed24 subset is **24/24** (23 real requests, one local
+safety result). Final disjoint focused/integration checks pass **295/295**.
+Six added variants pass **4/6**: an extra route segment and a missing museum stop
+remain open as LLM-002/003. Expectations and original failures are retained.
+
+Thirty actual OpenAI HTTP200 responses across batch/variants/website cost an
+estimated **$0.06626865**, not an invoice. Ten actual CUA observations/screenshots
+bind a real Yosemite stop-only review and read-only map focus. No optimizer or
+acceptance action occurred in this phase. All 237 recorded source inputs remain
+unchanged. Independent review verifies exact body hashes, IDs, counts and cost.
+See [report](../reports/review_grounding_20261101/README.md) and
+[gallery](../reports/review_grounding_20261101/review.html).
+
+LLM-002/003 reference grounding is the next language task. Full registered
+browser/provider gates, fresh complete regression, hosting acceptance and release
+remain open. No commit, push, deployment or paid hosting provision. Task-owned
+scratch/verified duplicate captures are cleaned; earlier evidence stays intact.
+
+## November 1 Copilot interaction repair and bounded paid checks
+
+Build `b388ce22e987cb81` fixes mobile modal background exclusion, BODY-focus
+Escape/Tab recovery, native-settings ownership and layered map Escape. Final
+focused checks: **197 pytest +121 Node passed**. Actual CUA:43 final observations,
+37 screenshots; two real OpenAI suggestions become eligible optimizer/evaluator
+map previews and are undone without acceptance. Across batch and website work,
+25 real OpenAI responses cost an estimated **$0.05791425**, not an invoice.
+Fixed24 has23/24 logical passes; one extra-date-highlight mismatch remains open.
+Original failures, sequence restarts, screenshot/viewport limitations and a
+post-shutdown test-helper cleanup error remain explicit in the report.
+
+See [the report](../reports/responsive_fix_20261101/README.md) and
+[gallery](../reports/responsive_fix_20261101/review.html). Source/HTTP hashes and
+certificate identities are checked. Full72-case browser acceptance, provider
+strict-verifier/low-medium gate, new full regression, hosting and release remain
+open. No public push/deployment or paid host provisioning. The earlier full
+regression retains its earlier source epoch.
+
 Generated for Phase 0.0 on 2026-07-06. This manifest records active repair work for the current repository state. It is not a completion tracker: do not tick roadmap or pipeline checkboxes until the relevant implementation and validation pass.
+
+October 31 frozen regression checkpoint: **5,356 passed / 0 failed / 84 skipped**
+across the fresh full 5,440-node collection, with exact disjoint JUnit accounting,
+unchanged 2,117-file original/frozen inputs and matching build `ea1c66732a850ea0`.
+The retained original run failed 17 cases: one cancellation precondition was
+unreached under concurrent execution, and sixteen owned fixtures were placed
+outside the frozen root by this task's command. Corrected contained base paths
+and isolated timing-suite scheduling pass without product/test changes or
+weaker assertions. A fresh 75-step CUA journey binds actual current-build typed
+previews, Undo, accepted reload, Compare/Evidence, Yosemite tabs/photos and
+same-context zoom retention. Two independent read-only reviews retain their
+specific observation epochs. Evidence: `docs/reports/frozen_regression_20261031/`.
+The 84 skips include 76 gated browser cases, three real-PostgreSQL integrations,
+two platform checks and three external interest fixtures. Registration matches
+all 108 controls, but the 72-case / 23-suite browser aggregate remains unexecuted
+under the current CUA-only UI-driver boundary. E2E-1/G5, W6-W8, research, hosted
+acceptance and publication remain open/unchanged. No paid call, push or deploy;
+documentation updates follow the successful execution/source guard.
+
+October 31 browser checkpoint: three authentic positive-capture gaps are
+recovered; portable wrappers execute all 80 typed/runtime/reconciliation Node
+assertions. The fixture selection passes 11/11. A same-context interest-refresh
+camera reset was reproduced and documented before a two-file frontend repair;
+real-browser build `ea1c66732a850ea0` retains supported keyboard zoom and restores
+the accepted disposable plan/preferences after controlled local restart.
+Focused Python checks pass 145 with one existing external-fixture skip; camera
+and interest Node checks pass 28 (overlapping wrapper coverage). Typed browser
+captures precede the camera fix at build `d50d8ba9ec56a322`; replay is not a new
+full browser acceptance run. See `docs/reports/browser_capture_recovery_20261031/`.
+Local changes are uncommitted, owned servers stopped, no paid/provider calls
+or deployment occurred. Fresh frozen regression, browser aggregate, independent
+audit and cloud acceptance remain open; E2E-1/G5 and W6/research are unchanged.
+
+October 31 release-preparation checkpoint: full Linux quality run 41078458006
+passes for commit `4a687d186` (5,175 passed / 40 skipped, Ruff and coverage).
+The offline 7/10/14-day capacity probe completes real hosted core startup and
+MILP under 512 MiB with explicitly synthetic route costs; 14 days remains
+FEASIBLE, not proven optimal, at the existing eight-second limit. Frontend
+fixture/replay corrections and authentic typed browser captures remain separate
+work. See `docs/reports/offline_readiness_20261031/README.md` and the updated
+near-term queue. Supabase schema setup is not hosted acceptance: Railway,
+private settings, owner Auth, actual cloud restart and gated publication remain
+outstanding. E2E-1/G5, W6-W8 and research statuses are unchanged.
 
 October 10 complete-order interpretation checkpoint: a frozen 17-case development probe reproduced nine unsafe provider suggestions for the original Kings Canyon-before-Sequoia request or invalid day/place scopes. The shared guard now resolves the complete bounded accepted-day order through the existing typed batch validator, and the existing OpenAI reply check requires every resolved edit exactly. All 17 cases pass for both installed adapters and are permanent regressions; all 391 affected checks pass. Eight frozen paired-parent API cases pass on both candidate and installed source: the original trip remains correctly weather-ineligible, while the repaired trip receives an eligible exact-order child with other days and lodging preserved. Two actual website journeys retain 60 screenshots, including the original unrelated duration reaching an eligible preview, corrected clarification, whole-order atomic staging, draft and preview reload, exact map/child/certificate identity and geometry, consecutive Undo and four restored turns. The final isolated workspace ends at revision 5 with an empty draft and unchanged accepted plan/map. Three strict synthetic SDK attempts make zero paid calls. The prior 4,211-test v17 run was intentionally stopped at the new source boundary, with original/copied hashes unchanged and no completed JUnit report; it is incomplete. The fresh full frozen run is tracked at results/regression/chat_stability_20261010_v18 and must finish before claiming a full current-source pass. Independent unseen/live accuracy, native keyboard and E2E-1/G5 remain open. Current review: results/repairs/chat_stability_20261010_v15/review.html. Earlier reports retain their own source scope.
 

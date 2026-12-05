@@ -27,11 +27,22 @@ from test_e2e1_live_copilot_chat import (
     _http_record,
     _independent_geometry_hash,
     _map_ack,
+    _open_visit_details,
     _preserve_browser_evidence,
     _sse_events,
+    _wait_evidence_route,
     _write_json,
     expect,
     sync_playwright,
+)
+from test_e2e1_vertical_slice_live import _cohort_capture_network, _cohort_close_network, _cohort_observe_network
+from verify_e2e1_network_observations import verify_settled_map_network
+from waypoint_ui_fixture import (
+    CURRENT_MAP,
+    OBSERVE_REAL_MAPS,
+    browser_network_record,
+    classify_browser_network,
+    map_cancellation_policy,
 )
 
 BASE_URL = os.environ.get("PRODUCT_E2E_BASE_URL", "http://127.0.0.1:8127")
@@ -54,6 +65,10 @@ def journey(
     evidence.mkdir(parents=True, exist_ok=False)
     run_id = os.environ.get("PRODUCT_E2E_RUN_ID", "conversation_browser") + "_" + name
     http, turns, errors, failures, draft_requests = [], [], [], [], []
+    phase = "conversation_journey"
+    owned_network = registry_path is not None
+    completed = False
+    network_assets = network_config = network_ack = None
     # Keep complete state artifacts under this run while bounding Windows paths.
     state_root = root.parent / "_state" / hashlib.sha256(name.encode()).hexdigest()[:12]
     with conversation_server(
@@ -69,10 +84,15 @@ def journey(
                 headless=True, **({"executable_path": str(CHROME)} if CHROME.is_file() else {})
             )
             context = browser.new_context(viewport={"width": 1440, "height": 900})
+            context.add_init_script(OBSERVE_REAL_MAPS)
             page = context.new_page()
+            cohort_network = None if owned_network else _cohort_observe_network(page, evidence, lambda: phase)
+            if not owned_network:
+                failures = cohort_network["records"]
             page.on("pageerror", lambda error: errors.append(str(error)))
             page.on("console", lambda message: errors.append(message.text) if message.type == "error" else None)
-            page.on("requestfailed", lambda request: failures.append({"url": request.url, "failure": request.failure}))
+            if owned_network:
+                page.on("requestfailed", lambda request: failures.append(browser_network_record(request, phase)))
 
             def record_draft_request(request):
                 if request.method != "POST" or not request.url.endswith(
@@ -95,6 +115,8 @@ def journey(
             page.on("request", record_draft_request)
 
             def record(response, raw=None, *, complete=True):
+                if owned_network and response.status >= 400:
+                    failures.append(browser_network_record(response.request, phase, http_status=response.status))
                 if not urlsplit(response.url).path.startswith("/api/"):
                     return
                 if response.url.endswith("/copilot/messages") and raw is None:
@@ -209,89 +231,186 @@ def journey(
                 expect(page.locator("#copilot-submit")).to_be_enabled()
                 return deleted.value.json()
 
-            with _preserve_browser_evidence(
-                context, page, evidence, {"console_errors": errors, "request_failures": failures}
-            ):
-                try:
-                    page.goto(f"{BASE_URL}/app/itinerary", wait_until="domcontentloaded")
-                    initial = _map_ack(page)
-                    if plan_context == "accepted_child":
-                        initial = _accepted_baseline(page, evidence, initial, http, server)
-                    _capture_ready(page, evidence / "initial.png")
-                    control_http_start = len(http)
-                    page.locator("#open-copilot").click()
-                    yield SimpleNamespace(
-                        page=page,
-                        evidence=evidence,
-                        server=server,
-                        http=http,
-                        turns=turns,
-                        errors=errors,
-                        failures=failures,
-                        initial=initial,
-                        send=send,
-                        reset=reset,
-                        record=record,
-                        scenario=name,
-                        plan_context=plan_context,
-                        control_http_start=control_http_start,
-                    )
-                    if plan_context == "accepted_child":
-                        restored = json.loads(
-                            (evidence / "accepted_setup_restored_http.json").read_text(encoding="utf-8")
+            def classify_owned_network():
+                policy = map_cancellation_policy(
+                    network_config, {"sources": network_assets["vector_sources"], "sprite": network_assets["sprite"]}
+                )
+                result = {
+                    "map_configuration_http_file": network_assets["map_configuration_http_file"],
+                    "rendered_map_asset_sources_file": "map_asset_sources.json",
+                    **classify_browser_network(failures, policy),
+                }
+                _write_json(evidence / "network_classification.json", result)
+                assert result["blocking_failure_indexes"] == [], result
+
+            try:
+                with _preserve_browser_evidence(
+                    context, page, evidence, {"console_errors": errors, "request_failures": failures}
+                ):
+                    try:
+                        page.goto(f"{BASE_URL}/app/itinerary", wait_until="domcontentloaded")
+                        initial = _map_ack(page)
+                        if plan_context == "accepted_child":
+                            initial = _accepted_baseline(page, evidence, initial, http, server)
+                        _capture_ready(page, evidence / "initial.png")
+                        control_http_start = len(http)
+                        page.locator("#open-copilot").click()
+                        yield SimpleNamespace(
+                            page=page,
+                            evidence=evidence,
+                            server=server,
+                            http=http,
+                            turns=turns,
+                            errors=errors,
+                            failures=failures,
+                            initial=initial,
+                            send=send,
+                            reset=reset,
+                            record=record,
+                            scenario=name,
+                            plan_context=plan_context,
+                            control_http_start=control_http_start,
                         )
-                        sid = json.loads(restored["response_body_utf8"])["session"]["session_id"]
-                        final = observe_context(server, sid, evidence, "control_final")
-                        final_map = _map_ack(page) if combined else initial
-                        assert final["accepted_plan_id"] == final_map["active_plan_id"]
-                        assert final["accepted_plan_content_hash"] == final_map["active_plan_content_hash"]
-                        assert tuple(row["type"] for row in final["draft_operations"]) == expected_final_draft_types
-                    if name != "clarification_reload" and not combined:
-                        assert not [
-                            row
-                            for row in http[control_http_start:]
-                            if row["method"] == "POST"
-                            and row["url"].endswith(
-                                ("/draft/operations", "/preview", "/accept", "/keep-original", "/rollback")
+                        if plan_context == "accepted_child":
+                            restored = json.loads(
+                                (evidence / "accepted_setup_restored_http.json").read_text(encoding="utf-8")
                             )
-                        ]
-                    assert len({row["file"] for row in http}) == len(http)
-                    assert not errors
-                    unexpected = [
-                        row
-                        for row in failures
-                        if not (
-                            fake_sdk
-                            and row["url"].endswith("/copilot/messages")
-                            and "ERR_ABORTED" in str(row["failure"])
+                            sid = json.loads(restored["response_body_utf8"])["session"]["session_id"]
+                            final = observe_context(server, sid, evidence, "control_final")
+                            final_map = _map_ack(page) if combined else initial
+                            assert final["accepted_plan_id"] == final_map["active_plan_id"]
+                            assert final["accepted_plan_content_hash"] == final_map["active_plan_content_hash"]
+                            assert tuple(row["type"] for row in final["draft_operations"]) == expected_final_draft_types
+                        if name != "clarification_reload" and not combined:
+                            assert not [
+                                row
+                                for row in http[control_http_start:]
+                                if row["method"] == "POST"
+                                and row["url"].endswith(
+                                    ("/draft/operations", "/preview", "/accept", "/keep-original", "/rollback")
+                                )
+                            ]
+                        assert len({row["file"] for row in http}) == len(http)
+                        assert not errors
+                        if owned_network:
+                            trace = json.loads((evidence / "trace.json").read_text(encoding="utf-8"))
+                            expected_ack = trace.get("reloaded", trace.get("accepted_map"))
+                            assert isinstance(expected_ack, dict)
+                            phase = "network_settled"
+                            # Real read-only navigation creates terminal readiness after earlier cancellations.
+                            page.locator('[data-route="/app/evidence"]').first.click()
+                            _wait_evidence_route(page)
+                            page.locator('[data-route="/app/itinerary"]').first.click()
+                            network_ack = _map_ack(page)
+                            assert network_ack == expected_ack
+                            _capture_ready(page, evidence / "network_settled.png")
+                            network_assets = page.evaluate(
+                                """() => {const map="""
+                                + CURRENT_MAP
+                                + """,style=map.getStyle();
+                                return {observed_at:new Date().toISOString(),container_id:map.getContainer().id,
+                                  map_dataset:{...map.getContainer().dataset},sprite:style.sprite??null,
+                                  vector_sources:Object.fromEntries(Object.entries(style.sources).filter(([,s])=>s.type==='vector'))};}"""
+                            )
+                            config_file = [
+                                row["file"]
+                                for row in http
+                                if urlsplit(row["url"]).path == "/api/map/config" and row["status"] == 200
+                            ][-1]
+                            network_config = json.loads(
+                                json.loads((evidence / config_file).read_text(encoding="utf-8"))["response_body_utf8"]
+                            )
+                            network_assets.update(
+                                schema_version="real-map-asset-sources-v1",
+                                context=name,
+                                phase=phase,
+                                map_configuration_http_file=config_file,
+                            )
+                            _write_json(evidence / "map_asset_sources.json", network_assets)
+                            classify_owned_network()
+                        else:
+                            trace = json.loads((evidence / "trace.json").read_text(encoding="utf-8"))
+                            base_name = name.removesuffix("_accepted_child")
+                            if base_name == "clarification_reload":
+                                expected_ack = trace["rendered"]
+                            elif base_name in {"combined_chat", "combined_chat_one_click"}:
+                                expected_ack = trace["accepted_map"]
+                            else:
+                                expected_ack = trace["final"]
+                            phase = "network_settled"
+                            page.locator('[data-route="/app/evidence"]').first.click()
+                            _wait_evidence_route(page)
+                            page.locator('[data-route="/app/itinerary"]').first.click()
+                            sdk_urls = {
+                                row["url"]
+                                for row in http
+                                if row["method"] == "POST" and row["url"].endswith("/copilot/messages")
+                            }
+                            _cohort_capture_network(
+                                page, evidence, cohort_network, expected_ack, sdk_urls=sdk_urls if fake_sdk else ()
+                            )
+                        assert not [row for row in http if row["status"] >= 400]
+                        completed = True
+                    finally:
+                        _write_json(
+                            evidence / "control_clicks.json", page.evaluate("window.__conversationControlClicks || []")
                         )
-                    ]
-                    assert not unexpected, unexpected
-                    assert not [row for row in http if row["status"] >= 400]
+                        _write_json(evidence / "http_index.json", http)
+                        _write_json(evidence / "console_errors.json", errors)
+                        _write_json(evidence / "network_failures.json", failures)
+                        phase = "context_close"
+                        _write_json(
+                            evidence / "provider_scope.json",
+                            {
+                                "live_provider_call_count": 0,
+                                "mode": "actual_openai_adapter_fake_sdk_transport" if fake_sdk else "deterministic",
+                                "fake_sdk_attempt_count": len(server.sdk.calls) if fake_sdk else 0,
+                                "llm_input_artifact": "fake_sdk_io.json" if fake_sdk else None,
+                                "llm_output_artifact": "fake_sdk_io.json" if fake_sdk else None,
+                                "real_chat_endpoint": True,
+                                "internal_api_mocked": False,
+                                "live_openai_connectivity_proven": False,
+                            },
+                        )
+            finally:
+                # Context-close callbacks remain in the complete raw evidence even
+                # when a UI assertion failed. Let exceptions reach server isolation.
+                _write_json(evidence / "http_index.json", http)
+                _write_json(evidence / "console_errors.json", errors)
+                _write_json(evidence / "network_failures.json", failures)
+                try:
+                    if not owned_network:
+                        _cohort_close_network(
+                            context,
+                            evidence,
+                            cohort_network,
+                            completed=completed,
+                            legacy_files=(
+                                (evidence / "http_index.json", http),
+                                (evidence / "console_errors.json", errors),
+                                (evidence / "network_failures.json", failures),
+                            ),
+                        )
+                    if completed:
+                        assert not errors
+                        assert not [row for row in http if row["status"] >= 400]
+                        if owned_network:
+                            classify_owned_network()
+                            _write_json(
+                                evidence / "network_settled.json",
+                                {
+                                    "schema_version": "conversation-network-settled-v1",
+                                    "context": name,
+                                    "phase": "network_settled",
+                                    "ack": network_ack,
+                                    "context_closed": True,
+                                    "raw_record_count": len(failures),
+                                    "completed_at": datetime.now(UTC).isoformat(),
+                                },
+                            )
+                            verify_settled_map_network(evidence.resolve(), BASE_URL, network_ack, name)
                 finally:
-                    _write_json(
-                        evidence / "control_clicks.json", page.evaluate("window.__conversationControlClicks || []")
-                    )
-                    _write_json(evidence / "http_index.json", http)
-                    _write_json(evidence / "console_errors.json", errors)
-                    _write_json(evidence / "network_failures.json", failures)
-                    _write_json(
-                        evidence / "provider_scope.json",
-                        {
-                            "live_provider_call_count": 0,
-                            "mode": "actual_openai_adapter_fake_sdk_transport" if fake_sdk else "deterministic",
-                            "fake_sdk_attempt_count": len(server.sdk.calls) if fake_sdk else 0,
-                            "llm_input_artifact": "fake_sdk_io.json" if fake_sdk else None,
-                            "llm_output_artifact": "fake_sdk_io.json" if fake_sdk else None,
-                            "real_chat_endpoint": True,
-                            "internal_api_mocked": False,
-                            "live_openai_connectivity_proven": False,
-                        },
-                    )
-            # Closing the context may complete one final response callback. Seal
-            # the index only after that boundary so it inventories every file.
-            _write_json(evidence / "http_index.json", http)
-            browser.close()
+                    browser.close()
     guard = json.loads((evidence / "provider_isolation.json").read_text(encoding="utf-8"))
     assert guard["finalized"] and guard["sent_provider_calls"] == 0 and guard["blocked_attempts"] == []
 
@@ -304,6 +423,7 @@ def _accepted_baseline(page, evidence, original, http, server):
         page.locator('.day-card[data-day="5"]').click()
     _map_ack(page)
     page.locator("#map-edit-button").click()
+    _open_visit_details(page)
     page.locator("#inspect-edit-stop").click()
     expect(page.locator("#map-edit-dialog")).to_be_visible()
     shortcuts = page.locator(".legacy-edit-controls")

@@ -124,9 +124,9 @@ def test_proposal_actions_are_explicit_and_never_accept_a_plan() -> None:
     assert 'interpretation?.state === "proposal_ready"' in controller
     assert 'window.confirm("Add this typed Copilot suggestion' not in controller
     assert 'window.confirm("Run the deterministic repair' not in controller
-    assert 'button("Show on map"' in controller
+    assert 'button("map", "Show on map"' in controller
     assert 'alreadyAdded ? "Added to draft" : "Add to draft"' in controller
-    assert 'button("Cannot add to draft"' in controller
+    assert 'button("blocked", "Cannot add to draft"' in controller
     assert "copilotDraftability(intent, getState().workspace)" in controller
     assert "repair-preview or discovery-only stop" in controller
     assert "This exact suggestion is staged" in controller
@@ -140,8 +140,8 @@ def test_proposal_actions_are_explicit_and_never_accept_a_plan() -> None:
     assert "previewIntentFromCopilot" in controller
     assert "copilotOneClickEligibility" in controller
     assert "sameCopilotDraftOperation" in controller
-    assert 'button("Compare"' in controller
-    assert 'button("Review evidence"' in controller
+    assert 'button("compare", "Compare"' in controller
+    assert 'button("evidence", "Review evidence"' in controller
     proposal_actions = controller[
         controller.index("function buildProposalActions") : controller.index("function validSet")
     ]
@@ -160,7 +160,7 @@ def test_copilot_draftability_guard_is_executable() -> None:
         cwd=ROOT,
         check=False,
         capture_output=True,
-        text=True,
+        encoding="utf-8",
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert "copilot draftability and atomic combined eligibility contract passed" in result.stdout
@@ -176,6 +176,18 @@ def test_copilot_preview_rechecks_exact_draft_after_pending_selection() -> None:
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert "Actual preview boundary rejects changed Copilot drafts after selection" in result.stdout
+
+
+def test_ineligible_preview_evidence_is_bound_to_the_current_result() -> None:
+    result = subprocess.run(
+        ["node", "--test", str(ROOT / "tests/product_app/ineligible_preview_evidence.test.mjs")],
+        cwd=ROOT,
+        check=False,
+        capture_output=True,
+        encoding="utf-8",
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_capacity_block_executes_real_controller_without_unknown_retry() -> None:
@@ -259,7 +271,7 @@ def test_transcript_deletion_requires_confirmation_and_restores_focus() -> None:
     assert 'confirmation: "delete_all_conversations"' in controller
     assert 'headers: { "X-Session-Id": state.session.session_id }' in controller
     assert "settingsOpener?.focus()" in controller
-    assert "dockOpener?.focus()" in controller
+    assert "dockOpener?.focus({ preventScroll: true })" in controller
 
 
 def test_copilot_layout_remains_responsive_and_utf8_is_valid() -> None:

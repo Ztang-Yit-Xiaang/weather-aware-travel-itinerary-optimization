@@ -34,11 +34,11 @@ CLIENT_MESSAGE_ID = "client_message_" + "b" * 32
 STREAM_REQUEST_ID = "copilot_request_" + "c" * 32
 
 
-def test_historical_replay_is_not_relabelled_as_current_source_evidence(recorded_runtime_inputs) -> None:
+def test_historical_replay_is_not_relabelled_as_current_source_evidence(recorded_runtime_inputs, tmp_path) -> None:
     root = recorded_runtime_inputs / HARDENED_REPLAY_EVIDENCE
     with pytest.raises(verifier.LiveE2E1VerificationError, match="e2e1_live_manifest_fields_invalid"):
         verifier.verify(root)
-    provider = json.loads((root / "live_copilot_chat/provider_exact_llm_io.json").read_text(encoding="utf-8"))
+    provider = json.loads(_synthetic_provider_path(tmp_path).read_text(encoding="utf-8"))
     records, context, _ = verifier._verify_provider_records(provider, allow_historical_schema=True)
     assert len(records) == 1 and context["schema_version"] == "copilot-context-v1"
 
@@ -100,7 +100,9 @@ def _request(context: dict[str, object] | None = None) -> dict[str, object]:
     }
 
 
-def _record(request: dict[str, object] | None = None) -> dict[str, object]:
+def _record(
+    request: dict[str, object] | None = None, *, projection: dict[str, object] | None = None
+) -> dict[str, object]:
     request_text = json.dumps(request or _request(), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     response_text = json.dumps(
         {
@@ -111,7 +113,9 @@ def _record(request: dict[str, object] | None = None) -> dict[str, object]:
                 "output_tokens": 266,
                 "total_tokens": 4_504,
             },
-            "output": [],
+            "output": []
+            if projection is None
+            else [{"type": "message", "content": [{"type": "output_text", "text": json.dumps(projection)}]}],
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -153,6 +157,43 @@ def _provider_document(records: list[dict[str, object]] | None = None) -> dict[s
     }
     value["content_hash"] = verifier._canonical_sha256(value)
     return value
+
+
+def _historical_request() -> dict[str, object]:
+    # Golden public inputs preserve the real V1 allowlist, never a recorded model response.
+    contract = json.loads(
+        (ROOT / "tests/product_app/fixtures/copilot_legacy_public_contract.json").read_text(encoding="utf-8")
+    )
+    assert contract["schema_version"] == "copilot-public-historical-contract-v1"
+    assert _sha256_text(contract["instructions"]) == (
+        "6685aabbddd7a94d2d594331a5d9c780953c838bdb2f80a92e14f0ba9b11d711"
+    )
+    assert verifier._canonical_sha256(contract["output_schema"]) == (
+        "0e3115581815d32954bea65cfee3534a1ea7887e448f4c385e5de8da7ac41027"
+    )
+    context = contract["normalized_context"]
+    assert _sha256_text(live._canonical_prompt_json(context)) == (
+        "9e11b56b6d6e61481f9f4cc55ef6210d7303fa25dd6ea124ae2579ad79f3eb62"
+    )
+    context["session_id"] = SESSION_ID
+    request = _request(context)
+    request["instructions"] = contract["instructions"]
+    request["text"]["format"].update(name="OpenAIInterpretationSchemaV1", schema=contract["output_schema"])
+    return request
+
+
+def _synthetic_provider_path(root: Path) -> Path:
+    """Generate unit-only exact I/O, with invented output/usage and no provider identifiers."""
+    projection = live.OpenAIInterpretationSchemaV1(
+        schema_version="copilot-interpretation-v1",
+        state="proposal_ready",
+        assistant_message="Synthetic unit proposal; not a live provider result.",
+        intents=[{"type": "replace_nearby", "target_stop_id": verifier.TARGET, "candidate_id": verifier.CANDIDATE}],
+    ).model_dump(mode="json")
+    path = root / live.SCENARIO / "provider_exact_llm_io.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    live._write_json(path, _provider_document([_record(_historical_request(), projection=projection)]))
+    return path
 
 
 def _http_record(session_id: str = SESSION_ID) -> dict[str, object]:
@@ -322,47 +363,232 @@ def test_combined_runtime_verifier_checks_final_evaluation_and_optimizer(recorde
             verifier._verify_runtime_execution(changed)
 
 
-def test_combined_paid_bundle_has_no_leftover_single_operation_assumption(recorded_runtime_inputs, monkeypatch) -> None:
-    # Checks recorded semantics only, not current-source or new paid-call proof.
-    root = recorded_runtime_inputs / "results/e2e/combined_paid_website_20261007_v1"
-    lifecycle = json.loads((root / "run_lifecycle.json").read_text())
-    trace = json.loads((root / live.SCENARIO / "trace.json").read_text())
-    manifest = live.build_manifest(
-        root,
-        command=lifecycle["command"],
-        pytest_exit_code=0,
-        health={},
-        trace=trace,
-        base_url=lifecycle["base_url"],
-        source_inputs=[],
-    )
-    with pytest.raises(verifier.LiveE2E1VerificationError, match="e2e1_live_provider_controls_invalid"):
-        verifier._verify_bundle(root, manifest)
-    # Retain the old bytes and check semantics under their pinned old contract.
-    provider_path = root / live.SCENARIO / "provider_exact_llm_io.json"
-    original = provider_path.read_bytes()
-    recorded = json.loads(json.loads(original)["records"][0]["request_body_utf8"])
-    assert _sha256_text(recorded["instructions"]) == "2b0d9433261534d0a21225f53110e77b1fac66f3af277cebaa2a20fcc1ba8041"
-    assert (
-        verifier._canonical_sha256(recorded["text"]["format"]["schema"])
-        == "ce00cc9926a9a8e6ff26d81de2bc35dd1617e6ef691f642855d8533440446365"
-    )
-    monkeypatch.setattr(verifier, "to_strict_json_schema", lambda model: recorded["text"]["format"]["schema"])
-
-    def pinned_historical_context(value):
-        normalized = {**value, "session_id": "<SESSION_ID>"}
-        assert _sha256_text(verifier._canonical_prompt_json(normalized)) == (
-            "f350c66602a66de56de9539191602d506433dea56ae6e43496323a7bdd300e2a"
+@pytest.fixture
+def current_combined_mutation():
+    # Current paid2 wire envelope and server receipt; no provider or app call.
+    request = {
+        "operations": [
+            {
+                "type": "replace_nearby",
+                "target": verifier.TARGET,
+                "parameters": {"candidate_id": verifier.CANDIDATE},
+                "source": "copilot",
+            },
+            {
+                "type": "set_stop_duration",
+                "target": "griffith_observatory",
+                "parameters": {
+                    "duration": {
+                        "maximum_minutes": 90,
+                        "minimum_minutes": 90,
+                        "mode": "exact",
+                        "preferred_minutes": 90,
+                    }
+                },
+                "source": "copilot",
+            },
+        ],
+        "expected_revision": 1,
+        "mutation_id": "mutation_fa26b75dccf5419f865c5c8a0ca81a3c",
+    }
+    operations = [
+        {
+            **copy.deepcopy(row),
+            "operation_id": identity,
+            "created_at": "2026-11-02T20:30:54.432852+00:00",
+            "evidence_refs": [],
+        }
+        for row, identity in zip(
+            request["operations"],
+            ("operation_6cfc84684b0842e3bc5e6883c1b27e3a", "operation_88f3754e68ee43c8a2f92aa88ab1b47d"),
+            strict=True,
         )
+    ]
+    response = {
+        "operations": operations,
+        "session": {"revision": 2, "draft": copy.deepcopy(operations)},
+        "mutation_receipt": {
+            "action": "operations",
+            "committed_revision": 2,
+            "expected_revision": 1,
+            "mutation_id": request["mutation_id"],
+            "request_sha256": "33453197ce35e48ef1a2d9468fd3eb0f59d87f8404dbb71b1dc7a1b52274069c",
+        },
+    }
+    return {"request": request, "response": response}
 
-    monkeypatch.setattr(verifier, "_verify_current_context_extensions", pinned_historical_context)
-    monkeypatch.setattr(verifier, "DEVELOPER_INSTRUCTIONS", recorded["instructions"])
-    monkeypatch.setattr(
-        verifier,
-        "EXPECTED_NORMALIZED_CONTEXT_SHA256",
-        "f350c66602a66de56de9539191602d506433dea56ae6e43496323a7bdd300e2a",
+
+def test_combined_current_mutation_envelope_matches_server_receipt(current_combined_mutation) -> None:
+    verifier._verify_combined_mutation(**current_combined_mutation, expected_revision=1)
+
+
+@pytest.mark.parametrize(
+    ("path", "value"),
+    [
+        pytest.param(("request", "unexpected"), True, id="request_extra"),
+        pytest.param(("response", "unexpected"), True, id="response_extra"),
+        pytest.param(("request", "mutation_id"), "mutation_bad", id="nonce_short"),
+        pytest.param(("request", "mutation_id"), "mutation_" + "A" * 32, id="nonce_uppercase"),
+        pytest.param(("request", "mutation_id"), 123, id="nonce_type"),
+        pytest.param(("request", "operations"), {}, id="operations_type"),
+        pytest.param(("response", "mutation_receipt"), [], id="receipt_type"),
+        pytest.param(("response", "mutation_receipt", "unexpected"), True, id="receipt_extra"),
+        pytest.param(("response", "mutation_receipt", "mutation_id"), "mutation_" + "b" * 32, id="nonce_mismatch"),
+        pytest.param(("response", "mutation_receipt", "action"), "selection", id="action"),
+        pytest.param(("response", "mutation_receipt", "request_sha256"), "0" * 64, id="digest"),
+        pytest.param(("response", "mutation_receipt", "expected_revision"), True, id="receipt_expected_bool"),
+        pytest.param(("response", "mutation_receipt", "expected_revision"), 0, id="receipt_expected_mismatch"),
+        pytest.param(("response", "mutation_receipt", "committed_revision"), 3, id="receipt_commit_mismatch"),
+        pytest.param(("response", "mutation_receipt", "committed_revision"), 2.0, id="receipt_commit_float"),
+        pytest.param(("response", "session", "revision"), 3, id="session_revision_mismatch"),
+        pytest.param(("response", "session", "revision"), 2.0, id="session_revision_float"),
+    ],
+)
+def test_combined_current_mutation_rejects_tampering(current_combined_mutation, path, value) -> None:
+    target = current_combined_mutation
+    for key in path[:-1]:
+        target = target[key]
+    target[path[-1]] = value
+    with pytest.raises(verifier.LiveE2E1VerificationError, match="e2e1_live_combined_staging_invalid"):
+        verifier._verify_combined_mutation(**current_combined_mutation, expected_revision=1)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        pytest.param(("request", "mutation_id"), id="legacy_request"),
+        pytest.param(("response", "mutation_receipt"), id="legacy_response"),
+        pytest.param(("response", "mutation_receipt", "mutation_id"), id="receipt_nonce"),
+        pytest.param(("response", "mutation_receipt", "action"), id="receipt_action"),
+        pytest.param(("response", "mutation_receipt", "request_sha256"), id="receipt_digest"),
+        pytest.param(("response", "mutation_receipt", "expected_revision"), id="receipt_expected"),
+        pytest.param(("response", "mutation_receipt", "committed_revision"), id="receipt_committed"),
+    ],
+)
+def test_combined_current_mutation_requires_complete_envelope(current_combined_mutation, path) -> None:
+    target = current_combined_mutation
+    for key in path[:-1]:
+        target = target[key]
+    del target[path[-1]]
+    with pytest.raises(verifier.LiveE2E1VerificationError, match="e2e1_live_combined_staging_invalid"):
+        verifier._verify_combined_mutation(**current_combined_mutation, expected_revision=1)
+
+
+@pytest.mark.parametrize("revision", [True, 1.0, -1, 2], ids=["bool", "float", "negative", "other_context"])
+def test_combined_current_mutation_rejects_self_consistent_wrong_revision(current_combined_mutation, revision) -> None:
+    request, response = current_combined_mutation["request"], current_combined_mutation["response"]
+    request["expected_revision"] = revision
+    response["mutation_receipt"].update(
+        expected_revision=revision,
+        committed_revision=revision + 1,
+        request_sha256=verifier._canonical_sha256({"action": "operations", "payload": request}),
     )
-    verifier._verify_bundle(root, manifest)
+    response["session"]["revision"] = revision + 1
+    with pytest.raises(verifier.LiveE2E1VerificationError, match="e2e1_live_combined_staging_invalid"):
+        verifier._verify_combined_mutation(request, response, expected_revision=1)
+
+
+@pytest.mark.parametrize("mutation", ["payload_only", "nonce_omitted", "wrong_action", "changed_operation"])
+def test_combined_current_mutation_hash_binds_action_and_entire_payload(current_combined_mutation, mutation) -> None:
+    request, response = current_combined_mutation["request"], current_combined_mutation["response"]
+    if mutation == "payload_only":
+        response["mutation_receipt"]["request_sha256"] = verifier._canonical_sha256(request)
+    elif mutation == "nonce_omitted":
+        response["mutation_receipt"]["request_sha256"] = verifier._canonical_sha256(
+            {"action": "operations", "payload": {key: value for key, value in request.items() if key != "mutation_id"}}
+        )
+    elif mutation == "wrong_action":
+        response["mutation_receipt"]["action"] = "selection"
+        response["mutation_receipt"]["request_sha256"] = verifier._canonical_sha256(
+            {"action": "selection", "payload": request}
+        )
+    else:
+        request["operations"][1]["parameters"]["duration"]["preferred_minutes"] = 91
+    with pytest.raises(verifier.LiveE2E1VerificationError, match="e2e1_live_combined_staging_invalid"):
+        verifier._verify_combined_mutation(request, response, expected_revision=1)
+
+
+def test_historical_combined_paid_bundle_rejects_legacy_mutation_envelope(
+    recorded_runtime_inputs, tmp_path, current_combined_mutation
+) -> None:
+    # Retain the historical negative's name, but generate exact unit I/O instead of paid wire data.
+    base = tmp_path / live.SCENARIO
+    base.mkdir()
+    interpretation = json.loads(
+        (
+            recorded_runtime_inputs
+            / "results/e2e/combined_chat_final_regression_20261007_v4/exact_io/combined_fake_complete.json"
+        ).read_text()
+    )["validated_local_output"]
+    request = _request()
+    request["input"] = request["input"].replace(
+        live._canonical_prompt_json(live.APPROVED_PROMPT), live._canonical_prompt_json(live.COMBINED_PROMPT)
+    )
+    turn = {
+        "user_message": live.COMBINED_PROMPT,
+        "client_message_id": CLIENT_MESSAGE_ID,
+        "provider": "openai",
+        "model": live.MODEL,
+        "interpretation": interpretation,
+    }
+    events = verifier._sse_events(_sse_raw())
+    events[-1]["payload"]["turn"] = turn
+    sse = "\n\n".join(f"data: {json.dumps(event)}" for event in events) + "\n\n"
+    mutation = copy.deepcopy(current_combined_mutation)
+    # The current complete envelope is valid before removing only its legacy-missing fields.
+    verifier._verify_combined_mutation(**mutation, expected_revision=1)
+    del mutation["request"]["mutation_id"]
+    del mutation["response"]["mutation_receipt"]
+    for name, endpoint, payload, response_text in (
+        (
+            "copilot",
+            "copilot/messages",
+            {"expected_revision": 1, "client_message_id": CLIENT_MESSAGE_ID, "message": live.COMBINED_PROMPT},
+            sse,
+        ),
+        ("draft", "draft/operations", mutation["request"], json.dumps(mutation["response"])),
+        ("preview", "preview", {}, "{}"),
+    ):
+        http = _http_record()
+        request_text = json.dumps(payload)
+        http.update(
+            url=f"http://127.0.0.1:49152/api/sessions/{SESSION_ID}/{endpoint}",
+            request_body_utf8=request_text,
+            request_body_sha256=_sha256_text(request_text),
+            request_original_body_sha256=_sha256_text(request_text),
+            response_body_utf8=response_text,
+            response_body_sha256=_sha256_text(response_text),
+            response_original_body_sha256=_sha256_text(response_text),
+        )
+        live._write_json(base / f"product_{name}_http_io.json", http)
+    for name, value in (
+        (
+            "browser_context.json",
+            {
+                "approved_prompt": live.COMBINED_PROMPT,
+                "context_chips": [],
+                "selected_day": 5,
+                "selected_stop_id": verifier.TARGET,
+                "session_id": SESSION_ID,
+            },
+        ),
+        ("trace.json", {}),
+        ("copilot_stream_events.json", events),
+        ("copilot_turn.json", turn),
+        ("typed_interpretation.json", interpretation),
+    ):
+        live._write_json(base / name, value)
+    manifest = {"base_url": "http://127.0.0.1:49152", "authorization": {"execution_mode": "live_openai"}}
+    provider_path = base / "provider_exact_llm_io.json"
+    obsolete = copy.deepcopy(request)
+    obsolete["instructions"] = "Synthetic obsolete unit instructions."
+    live._write_json(provider_path, _provider_document([_record(obsolete, projection=interpretation)]))
+    with pytest.raises(verifier.LiveE2E1VerificationError, match="e2e1_live_provider_controls_invalid"):
+        verifier._verify_bundle(tmp_path, manifest)
+    live._write_json(provider_path, _provider_document([_record(request, projection=interpretation)]))
+    original = provider_path.read_bytes()
+    with pytest.raises(verifier.LiveE2E1VerificationError, match="e2e1_live_combined_staging_invalid"):
+        verifier._verify_bundle(tmp_path, manifest)
     assert provider_path.read_bytes() == original
 
 
@@ -760,6 +986,85 @@ def test_live_metrics_use_evaluated_child_identity_and_exact_visible_values() ->
         forged["metrics"][index]["value"] = "Wrong value"
         with pytest.raises(verifier.LiveE2E1VerificationError, match="metrics_values_mismatch"):
             verifier._verify_visible_metrics(forged, proposal)
+
+
+def test_live_assessed_metrics_bind_the_saved_plan_assessment_and_its_arithmetic() -> None:
+    certificate = {
+        "certificate_id": "certificate",
+        "content_hash": "certificate_hash",
+        "plan_id": "child",
+        "plan_content_hash": "child_hash",
+        "evaluation_status": "PASSED",
+    }
+    proposal = {
+        "child_plan_id": "child",
+        "child_plan_content_hash": "child_hash",
+        "certificate_id": "certificate",
+        "certificate_content_hash": "certificate_hash",
+        "eligibility": "eligible",
+        "runtime_execution": {"evaluation_certificate": certificate},
+        "geography_plan": {"validated_legs": {"features": [{"properties": {"duration_s": 7200}}]}},
+        "repair": {
+            "tradeoffs": {"preservation_rate": 0.875, "weather_risk_delta": None, "weighted_edit_cost": 5.0},
+            "plan_assessment": {
+                "schema_version": "plan-assessment-v1",
+                "content_hash": "assessment_hash",
+                "plan_id": "child",
+                "plan_content_hash": "child_hash",
+                "certificate_id": "certificate",
+                "certificate_content_hash": "certificate_hash",
+                "weather": {"state": "complete", "mean": 0.1975, "total": 1.58, "known_stop_count": 8, "stop_count": 8},
+                "preservation": {"rate": 0.875, "preserved_stop_count": 7, "reference_stop_count": 8},
+                "edit_cost": {
+                    "weighted": 5.0,
+                    "change_count": 2,
+                    "components": [
+                        {"kind": "deleted_stops", "count": 1, "cost": 2.0},
+                        {"kind": "road_changes", "count": 1, "cost": 3.0},
+                    ],
+                },
+            },
+        },
+    }
+    identity = {"planId": "child", "planContentHash": "child_hash"}
+    snapshot = {
+        "scope": {**identity, "evaluationId": "certificate", "assessmentHash": "assessment_hash"},
+        "metrics": [
+            {"scope": dict(identity), "label": label, "value": value}
+            for label, value in (
+                ("Route time", "2 h 00 min"),
+                ("Weather exposure", "0.1975"),
+                ("Stop preservation", "88%"),
+                ("Edit cost", "5 points"),
+                ("Certificate", "Passed"),
+            )
+        ],
+    }
+    verifier._verify_visible_metrics(snapshot, proposal)
+    for field, value in (("assessmentHash", "foreign_assessment"), ("evaluationId", "foreign_certificate")):
+        forged = copy.deepcopy(snapshot)
+        forged["scope"][field] = value
+        with pytest.raises(verifier.LiveE2E1VerificationError, match="metrics_identity_mismatch"):
+            verifier._verify_visible_metrics(forged, proposal)
+    for index in range(5):
+        forged = copy.deepcopy(snapshot)
+        forged["metrics"][index]["value"] = "Wrong value"
+        with pytest.raises(verifier.LiveE2E1VerificationError, match="metrics_values_mismatch"):
+            verifier._verify_visible_metrics(forged, proposal)
+    for path, value in (
+        (("weather", "mean"), 0.2),
+        (("preservation", "rate"), 0.75),
+        (("edit_cost", "weighted"), 6.0),
+        (("edit_cost", "change_count"), 3),
+    ):
+        forged_proposal = copy.deepcopy(proposal)
+        forged_proposal["repair"]["plan_assessment"][path[0]][path[1]] = value
+        with pytest.raises(verifier.LiveE2E1VerificationError, match="metrics_assessment_invalid"):
+            verifier._verify_visible_metrics(snapshot, forged_proposal)
+    forged_proposal = copy.deepcopy(proposal)
+    forged_proposal["repair"]["plan_assessment"]["plan_id"] = "parent"
+    with pytest.raises(verifier.LiveE2E1VerificationError, match="metrics_identity_mismatch"):
+        verifier._verify_visible_metrics(snapshot, forged_proposal)
 
 
 def test_independent_geometry_digest_ignores_key_order_but_preserves_coordinates() -> None:

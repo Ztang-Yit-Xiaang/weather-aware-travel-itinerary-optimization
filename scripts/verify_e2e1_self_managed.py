@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -375,11 +376,45 @@ def queued_preview_control_receipt(read, *, name):
         "queued_mutation_inventory_invalid",
     )
     stage_request = json.loads(stages[0]["request_body_utf8"])
-    staged = json.loads(stages[0]["response_body_utf8"])["session"]
+    stage_response = json.loads(stages[0]["response_body_utf8"])
+    staged = stage_response["session"]
+    mutation_receipt = stage_response.get("mutation_receipt")
+    require(
+        isinstance(mutation_receipt, dict)
+        and all(
+            type(value) is int and value >= 0
+            for value in (
+                stage_request.get("expected_revision"),
+                staged.get("revision"),
+                mutation_receipt.get("expected_revision"),
+                mutation_receipt.get("committed_revision"),
+            )
+        )
+        and (not combined or set(stage_request) == {"operations", "expected_revision", "mutation_id"})
+        and isinstance(stage_request.get("mutation_id"), str)
+        and re.fullmatch(r"mutation_[0-9a-f]{32}", stage_request["mutation_id"]) is not None
+        and mutation_receipt
+        == {
+            "action": "operations",
+            "mutation_id": stage_request["mutation_id"],
+            "expected_revision": stage_request["expected_revision"],
+            "committed_revision": staged["revision"],
+            "request_sha256": hashlib.sha256(
+                json.dumps(
+                    {"action": "operations", "payload": stage_request},
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    ensure_ascii=False,
+                    allow_nan=False,
+                ).encode("utf-8")
+            ).hexdigest(),
+        },
+        "queued_mutation_receipt_unbound",
+    )
     operations = (
         stage_request["operations"]
         if combined
-        else [{key: val for key, val in stage_request.items() if key != "expected_revision"}]
+        else [{key: val for key, val in stage_request.items() if key not in {"expected_revision", "mutation_id"}}]
     )
     duration = {"duration": {"mode": "exact", "preferred_minutes": 90, "minimum_minutes": 90, "maximum_minutes": 90}}
     expected = (
@@ -1080,17 +1115,16 @@ def _conversation(root, run_id, process, nodes, *, cases=None):
         )
         require(load(case / "console_errors.json") == [], "conversation_console_error")
         failures = load(case / "network_failures.json")
+        chat_urls = {row["url"] for row in chats if row["method"] == "POST"}
+        raw_network = load(case / "network_observations.json")
         require(
-            isinstance(failures, list)
-            and (
-                not failures
-                or fake
-                and all(
-                    row["url"].endswith("/copilot/messages") and "ERR_ABORTED" in str(row["failure"])
-                    for row in failures
-                )
+            failures
+            == (
+                [{key: row[key] for key in ("url", "failure")} for row in raw_network]
+                if name == "selection_conversation_generation"
+                else raw_network
             ),
-            "conversation_network_failure",
+            "conversation_network_projection_unbound",
         )
         mutations = [
             row
@@ -1335,6 +1369,20 @@ def _conversation(root, run_id, process, nodes, *, cases=None):
             labels = ("accepted_setup_original", "accepted_setup_preview", *labels)
             plan_ids.add(core._load(case / "accepted_baseline_artifacts.json")["original"]["active_plan_id"])
         core._verify_journey_captures(case, labels, plan_ids)
+        network_ack = (
+            trace["rendered"]
+            if name == "clarification_reload"
+            else trace["accepted_map"]
+            if name.startswith("combined_chat") and name not in QUEUED_PREVIEW_CASES
+            else trace["final"]
+        )
+        core._verify_cohort_map_network(
+            case,
+            "http://127.0.0.1:8127",
+            {"main": network_ack},
+            lifecycles={"main": receipt},
+            fake_sdk_chat_urls=chat_urls if fake else (),
+        )
         witnesses.append(
             {
                 "case": name,
@@ -1370,18 +1418,18 @@ def _private_input_universe(repository):
     return {path.relative_to(repository).as_posix() for path in paths}
 
 
-def _private_build_id(repository, rows, registry_body):
+def _private_build_id(repository, rows, registry_body, *, source_overrides=None):
     # Recompute the documented fingerprint bytes, without trusting reported IDs.
-    suffixes = {".css", ".html", ".js", ".json", ".py", ".svg", ".webmanifest"}
+    suffixes = {".css", ".html", ".js", ".json", ".py", ".svg", ".webmanifest", ".woff"}
     paths = {"scripts/run_product_app.py", "configs/product_app_registry.json", "configs/product_route_delta.json"}
     paths.add(core._load(repository / "configs/product_route_delta.json")["descriptor_path"])
     paths.update(
         path.relative_to(repository).as_posix() for path in (repository / "configs/interest_regions").glob("*.json")
     )
     paths.update(
-        row["path"]
-        for row in rows
-        if row["path"].startswith("src/itinerary_system/product_app/") and Path(row["path"]).suffix.lower() in suffixes
+        path.relative_to(repository).as_posix()
+        for path in (repository / "src/itinerary_system/product_app").rglob("*")
+        if path.is_file() and "__pycache__" not in path.parts and path.suffix.lower() in suffixes
     )
     paths.update({"src/itinerary_system/interest_model.py", "src/itinerary_system/interest_surface.py"})
     paths.update(
@@ -1390,13 +1438,14 @@ def _private_build_id(repository, rows, registry_body):
         if path.is_file() and "__pycache__" not in path.parts
     )
     require(paths <= {row["path"] for row in rows}, "private_build_input_missing")
+    overrides = {"configs/product_app_registry.json": registry_body, **(source_overrides or {})}
+    require(
+        overrides.keys() <= paths and all(isinstance(body, bytes) for body in overrides.values()),
+        "private_build_override_invalid",
+    )
     digest = hashlib.sha256()
     for relative in sorted(paths, key=lambda value: repository / value):
-        body = (
-            registry_body
-            if relative == "configs/product_app_registry.json"
-            else core._safe_path(repository, relative).read_bytes()
-        )
+        body = overrides[relative] if relative in overrides else core._safe_path(repository, relative).read_bytes()
         digest.update(relative.encode() + b"\0" + body + b"\0")
     return digest.hexdigest()[:16]
 
@@ -1974,13 +2023,61 @@ def _build_case(base, context, run_id, process, nodes):
     )
     browser_errors = core._load(base / "browser_errors.json")
     require(
-        browser_errors["page_errors"] == browser_errors["request_failures"] == []
+        browser_errors["page_errors"] == []
         and all(
             "server responded with a status of" in message
             and any(" " + str(status) + " " in message for status in (409, 503))
             for message in browser_errors["console_errors"]
         ),
         "build_unexpected_browser_errors",
+    )
+    from verify_e2e1_network_observations import verify as verify_network
+    from verify_e2e1_network_observations import verify_asset_observation
+
+    network_records = json.loads((base / "network_failures.json").read_text(encoding="utf-8"))
+    network_assets = core._load(base / "map_asset_sources.json")
+    network_completion = core._load(base / "network_completion.json")
+    require(
+        browser_errors["request_failures"]
+        == [{"url": row["url"], "failure": row["failure"]} for row in network_records]
+        and network_completion["context"] == context
+        and network_completion["context_closed"] is True
+        and type(network_completion["raw_record_count"]) is int
+        and network_completion["raw_record_count"] == len(network_records)
+        and network_completion["final_state"] == "source_guard_latched"
+        and all(stamp(row["observed_at"]) <= stamp(network_completion["completed_at"]) for row in network_records),
+        "build_network_complete",
+    )
+    verify_asset_observation(network_assets, rendered, context, phase="generation_b_reloaded")
+    verify_network(
+        base,
+        "http://127.0.0.1:8127",
+        network_records,
+        {"sources": network_assets["vector_sources"], "sprite": network_assets["sprite"]},
+        asset_observation=network_assets,
+    )
+    response_errors = json.loads((base / "response_errors.json").read_text(encoding="utf-8"))
+    require(
+        len(response_errors) == len(errors) == 2
+        and all(
+            set(row)
+            == {"event", "url", "method", "resource_type", "phase", "observed_at", "range", "failure", "http_status"}
+            and row["event"] == "http_error"
+            and row["failure"] is None
+            and row["range"] is None
+            and row["resource_type"] in {"fetch", "xhr"}
+            and all(row[key] == record[key] for key in ("url", "method", "phase"))
+            and row["http_status"] == record["response_status_code"]
+            and stamp(row["observed_at"]) <= stamp(network_completion["completed_at"])
+            for row, record in zip(response_errors, errors, strict=True)
+        )
+        and core._load(base / "product_server_build_changed_visible_recovery.json")["app_shell_hidden"] is True
+        and core._load(base / "product_server_build_changed_visible_recovery.json")["reload_visible"] is True
+        and stamp(ready["screenshot_completed_at"])
+        <= stamp(network_assets["observed_at"])
+        <= stamp(core._load(base / "product_server_build_changed_visible_recovery.json")["captured_at"])
+        <= stamp(network_completion["completed_at"]),
+        "build_network_final_guard",
     )
     require(not any(row["url"].endswith("/copilot/messages") for row in records), "build_unexpected_chat")
     return witnesses

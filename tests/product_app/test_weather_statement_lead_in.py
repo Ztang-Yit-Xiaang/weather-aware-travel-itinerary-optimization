@@ -24,13 +24,13 @@ REPLACEMENT_QUESTION = "Which nearby place should replace Bixby Creek Bridge Vie
         "Day 5 has heavy rain, can you replace it with something safer?",
     ],
 )
-def test_weather_lead_in_reaches_the_replacement_question(client, message):
+def test_weather_lead_in_reaches_the_replacement_question(client, message):  # noqa: F811 (pytest fixture)
     [turn] = _conversation(client, [message])
     assert turn["state"] == "clarification_required"
     assert turn["assistant_message"].startswith(REPLACEMENT_QUESTION), turn["assistant_message"]
 
 
-def test_weather_lead_in_with_a_delegated_choice_is_proposed(client):
+def test_weather_lead_in_with_a_delegated_choice_is_proposed(client):  # noqa: F811 (pytest fixture)
     [turn] = _conversation(client, ["Heavy rain on day 5. Replace Bixby Creek Bridge with something nearby"])
     assert turn["state"] == "proposal_ready", turn["assistant_message"]
     assert turn["intents"][0]["target_stop_id"] == "bixby_creek_bridge_viewpoint"

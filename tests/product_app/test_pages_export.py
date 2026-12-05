@@ -15,9 +15,7 @@ class HealthResponse(io.BytesIO):
     status = 200
 
 
-def export(
-    tmp_path, monkeypatch, *, health=None, key="sb_publishable_test", api="https://api.example.test", **flags
-):
+def export(tmp_path, monkeypatch, *, health=None, key="sb_publishable_test", api="https://api.example.test", **flags):
     monkeypatch.setattr("scripts.export_product_pages.product_build_id", lambda _: "build-123")
     payload = (
         health

@@ -55,9 +55,13 @@ def test_anchored_day_without_lodging_or_stops_is_still_driven():
         route_matrix(),
         cells={**route_matrix().cells, ("hotel_end", "airport"): cell("hotel_end", "airport", 200)},
     )
-    two_days = {"start_anchor_by_day": {1: "hotel_start", 2: "hotel_end"}, "end_anchor_by_day": {1: "hotel_end", 2: "airport"}}
+    two_days = {
+        "start_anchor_by_day": {1: "hotel_start", 2: "hotel_end"},
+        "end_anchor_by_day": {1: "hotel_end", 2: "airport"},
+    }
     certificate = _evaluator(slow, **two_days).evaluate_final_plan(plan())
     assert certificate.comparison_eligibility == "ineligible"
-    assert any("2" in finding.evidence_refs or "day 2" in finding.message.lower() or "Day 2" in finding.message for finding in certificate.failures), [
-        (f.code, f.message) for f in certificate.failures
-    ]
+    assert any(
+        "2" in finding.evidence_refs or "day 2" in finding.message.lower() or "Day 2" in finding.message
+        for finding in certificate.failures
+    ), [(f.code, f.message) for f in certificate.failures]

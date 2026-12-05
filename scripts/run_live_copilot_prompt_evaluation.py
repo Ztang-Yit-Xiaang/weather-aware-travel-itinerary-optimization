@@ -70,6 +70,11 @@ SOURCE_INPUTS = (
     "src/itinerary_system/product_app/models.py",
     "src/itinerary_system/product_app/openai_copilot.py",
     "src/itinerary_system/product_app/service.py",
+    "src/itinerary_system/product_app/proposal_evidence.py",
+    "src/itinerary_system/product_app/proposal_integrity.py",
+    "src/itinerary_system/product_app/service_copilot.py",
+    "src/itinerary_system/product_app/service_places.py",
+    "src/itinerary_system/product_app/service_support.py",
     "tests/product_app/fixtures/copilot_prompt_cases_v1.json",
 )
 

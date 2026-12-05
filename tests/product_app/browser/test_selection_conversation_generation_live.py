@@ -115,7 +115,18 @@ def run_selection_conversation_generation(evidence, run_id, *, state_root=None):
     files = [Path(__file__), ROOT / "tests/product_app/browser/copilot_conversation_fixture.py"]
     files.extend(
         ROOT / "src/itinerary_system/product_app" / name
-        for name in ("api.py", "service.py", "workspace.py", "static/js/app.js", "static/js/copilot.js")
+        for name in (
+            "api.py",
+            "service.py",
+            "proposal_evidence.py",
+            "proposal_integrity.py",
+            "service_copilot.py",
+            "service_places.py",
+            "service_support.py",
+            "workspace.py",
+            "static/js/app.js",
+            "static/js/copilot.js",
+        )
     )
     sources = {str(path.relative_to(ROOT)): hashlib.sha256(path.read_bytes()).hexdigest() for path in files}
     _write_json(evidence / "source_identity_before.json", sources)

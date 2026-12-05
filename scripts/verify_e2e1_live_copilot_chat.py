@@ -942,6 +942,10 @@ def _independent_geometry_hash(geography: dict[str, Any]) -> str:
 def _verify_visible_metrics(snapshot: dict[str, Any], proposal: dict[str, Any]) -> None:
     """Bind the visible metric values to the independently evaluated map plan."""
     identity = {"planId": proposal["child_plan_id"], "planContentHash": proposal["child_plan_content_hash"]}
+    # Pages built from 2026-12-03 on show the saved-plan assessment and mark the strip with its hash.
+    if isinstance(snapshot.get("scope"), dict) and "assessmentHash" in snapshot["scope"]:
+        _verify_assessed_visible_metrics(snapshot, proposal, identity)
+        return
     _require(
         snapshot.get("scope") == {**identity, "evaluationId": proposal["certificate_id"]},
         "e2e1_live_visible_metrics_identity_mismatch",
@@ -951,33 +955,98 @@ def _verify_visible_metrics(snapshot: dict[str, Any], proposal: dict[str, Any]) 
         len(rows) == 5 and all(row.get("scope") == identity for row in rows),
         "e2e1_live_visible_metrics_identity_mismatch",
     )
-    legs = proposal["geography_plan"]["validated_legs"]["features"]
-    route_minutes = sum(leg["properties"]["duration_s"] / 60 for leg in legs)
     tradeoffs = proposal["repair"]["tradeoffs"]
-
-    def display(value: float | None) -> str:
-        return "Unavailable" if value is None else f"{value:.2f}".rstrip("0").rstrip(".")
-
-    def hours_and_minutes(minutes: float) -> str:
-        # Same rule as renderMetrics: round to whole minutes, then split.
-        whole = int(Decimal(str(minutes)).quantize(Decimal(1), rounding=ROUND_HALF_UP))
-        if whole < 60:
-            return display(minutes) + " min"
-        return f"{whole // 60} h {whole % 60:02d} min"
-
     preservation = tradeoffs["preservation_rate"]
     expected = {
-        "Contextual risk": display(tradeoffs["weather_risk_delta"]),
+        "Contextual risk": _metric_display(tradeoffs["weather_risk_delta"]),
         "Preservation": "Unavailable" if preservation is None else f"{int(preservation * 100 + 0.5)}%",
-        "Edit cost": display(tradeoffs["weighted_edit_cost"]),
+        "Edit cost": _metric_display(tradeoffs["weighted_edit_cost"]),
         "Certificate": proposal["eligibility"],
     }
     visible = {row.get("label"): row.get("value") for row in rows}
+    _require(
+        visible.pop("Route time", None) in _route_time_formats(proposal) and visible == expected,
+        "e2e1_live_visible_metrics_values_mismatch",
+    )
+
+
+def _metric_display(value: float | None, places: int = 2) -> str:
+    """The page's number text: fixed decimals, then trailing zeros dropped."""
+    return "Unavailable" if value is None else f"{value:.{places}f}".rstrip("0").rstrip(".")
+
+
+def _route_time_formats(proposal: dict[str, Any]) -> set[str]:
+    """Route time of the evaluated legs as the page may show it."""
+    legs = proposal["geography_plan"]["validated_legs"]["features"]
+    minutes = sum(leg["properties"]["duration_s"] / 60 for leg in legs)
+    # Same rule as renderMetrics: round to whole minutes, then split.
+    whole = int(Decimal(str(minutes)).quantize(Decimal(1), rounding=ROUND_HALF_UP))
+    plain = _metric_display(minutes) + " min"
     # Bundles recorded before 2026-11-26 show route time in minutes only;
     # later pages show hours and minutes. Both encode the same evaluated legs.
-    route_formats = {hours_and_minutes(route_minutes), display(route_minutes) + " min"}
+    return {plain, plain if whole < 60 else f"{whole // 60} h {whole % 60:02d} min"}
+
+
+_EVALUATION_LABELS = {"PASSED": "Passed", "PASSED_WITH_WARNINGS": "Passed with warnings", "FAILED": "Failed"}
+
+
+def _verify_assessed_visible_metrics(
+    snapshot: dict[str, Any], proposal: dict[str, Any], identity: dict[str, str]
+) -> None:
+    """Bind the assessed metric strip to the child plan, its certificate and its saved-plan assessment."""
+    assessment = proposal["repair"].get("plan_assessment")
+    certificate = (proposal.get("runtime_execution") or {}).get("evaluation_certificate") or {}
     _require(
-        visible.pop("Route time", None) in route_formats and visible == expected,
+        isinstance(assessment, dict)
+        and assessment.get("schema_version") == "plan-assessment-v1"
+        and assessment.get("plan_id") == proposal["child_plan_id"]
+        and assessment.get("plan_content_hash") == proposal["child_plan_content_hash"]
+        and assessment.get("certificate_id") == proposal["certificate_id"]
+        and assessment.get("certificate_content_hash") == proposal["certificate_content_hash"]
+        and certificate.get("certificate_id") == proposal["certificate_id"]
+        and certificate.get("content_hash") == proposal["certificate_content_hash"]
+        and certificate.get("plan_id") == proposal["child_plan_id"]
+        and certificate.get("plan_content_hash") == proposal["child_plan_content_hash"]
+        and snapshot.get("scope")
+        == {**identity, "evaluationId": proposal["certificate_id"], "assessmentHash": assessment.get("content_hash")},
+        "e2e1_live_visible_metrics_identity_mismatch",
+    )
+    rows = snapshot.get("metrics", [])
+    _require(
+        len(rows) == 5 and all(row.get("scope") == identity for row in rows),
+        "e2e1_live_visible_metrics_identity_mismatch",
+    )
+    weather, retained, cost = assessment["weather"], assessment["preservation"], assessment["edit_cost"]
+    tradeoffs = proposal["repair"]["tradeoffs"]
+    # Check the assessment's own arithmetic and its agreement with the repair tradeoffs.
+    mean = weather["mean"]
+    _require(
+        (
+            mean is None
+            if weather["state"] != "complete"
+            else weather["known_stop_count"] == weather["stop_count"] > 0
+            and abs(mean - weather["total"] / weather["known_stop_count"]) <= 1e-9
+        )
+        and retained["rate"] == tradeoffs["preservation_rate"]
+        and (
+            retained["rate"] is None
+            or abs(retained["rate"] - retained["preserved_stop_count"] / retained["reference_stop_count"]) <= 1e-9
+        )
+        and cost["weighted"] == tradeoffs["weighted_edit_cost"]
+        and abs(cost["weighted"] - sum(row["cost"] for row in cost["components"])) <= 1e-9
+        and cost["change_count"] == sum(row["count"] for row in cost["components"]),
+        "e2e1_live_visible_metrics_assessment_invalid",
+    )
+    rate = retained["rate"]
+    expected = {
+        "Weather exposure": _metric_display(mean, places=4),
+        "Stop preservation": "Unavailable" if rate is None else f"{int(rate * 100 + 0.5)}%",
+        "Edit cost": f"{_metric_display(cost['weighted'])} points",
+        "Certificate": _EVALUATION_LABELS.get(certificate.get("evaluation_status"), proposal["eligibility"]),
+    }
+    visible = {row.get("label"): row.get("value") for row in rows}
+    _require(
+        visible.pop("Route time", None) in _route_time_formats(proposal) and visible == expected,
         "e2e1_live_visible_metrics_values_mismatch",
     )
 

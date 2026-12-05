@@ -988,6 +988,85 @@ def test_live_metrics_use_evaluated_child_identity_and_exact_visible_values() ->
             verifier._verify_visible_metrics(forged, proposal)
 
 
+def test_live_assessed_metrics_bind_the_saved_plan_assessment_and_its_arithmetic() -> None:
+    certificate = {
+        "certificate_id": "certificate",
+        "content_hash": "certificate_hash",
+        "plan_id": "child",
+        "plan_content_hash": "child_hash",
+        "evaluation_status": "PASSED",
+    }
+    proposal = {
+        "child_plan_id": "child",
+        "child_plan_content_hash": "child_hash",
+        "certificate_id": "certificate",
+        "certificate_content_hash": "certificate_hash",
+        "eligibility": "eligible",
+        "runtime_execution": {"evaluation_certificate": certificate},
+        "geography_plan": {"validated_legs": {"features": [{"properties": {"duration_s": 7200}}]}},
+        "repair": {
+            "tradeoffs": {"preservation_rate": 0.875, "weather_risk_delta": None, "weighted_edit_cost": 5.0},
+            "plan_assessment": {
+                "schema_version": "plan-assessment-v1",
+                "content_hash": "assessment_hash",
+                "plan_id": "child",
+                "plan_content_hash": "child_hash",
+                "certificate_id": "certificate",
+                "certificate_content_hash": "certificate_hash",
+                "weather": {"state": "complete", "mean": 0.1975, "total": 1.58, "known_stop_count": 8, "stop_count": 8},
+                "preservation": {"rate": 0.875, "preserved_stop_count": 7, "reference_stop_count": 8},
+                "edit_cost": {
+                    "weighted": 5.0,
+                    "change_count": 2,
+                    "components": [
+                        {"kind": "deleted_stops", "count": 1, "cost": 2.0},
+                        {"kind": "road_changes", "count": 1, "cost": 3.0},
+                    ],
+                },
+            },
+        },
+    }
+    identity = {"planId": "child", "planContentHash": "child_hash"}
+    snapshot = {
+        "scope": {**identity, "evaluationId": "certificate", "assessmentHash": "assessment_hash"},
+        "metrics": [
+            {"scope": dict(identity), "label": label, "value": value}
+            for label, value in (
+                ("Route time", "2 h 00 min"),
+                ("Weather exposure", "0.1975"),
+                ("Stop preservation", "88%"),
+                ("Edit cost", "5 points"),
+                ("Certificate", "Passed"),
+            )
+        ],
+    }
+    verifier._verify_visible_metrics(snapshot, proposal)
+    for field, value in (("assessmentHash", "foreign_assessment"), ("evaluationId", "foreign_certificate")):
+        forged = copy.deepcopy(snapshot)
+        forged["scope"][field] = value
+        with pytest.raises(verifier.LiveE2E1VerificationError, match="metrics_identity_mismatch"):
+            verifier._verify_visible_metrics(forged, proposal)
+    for index in range(5):
+        forged = copy.deepcopy(snapshot)
+        forged["metrics"][index]["value"] = "Wrong value"
+        with pytest.raises(verifier.LiveE2E1VerificationError, match="metrics_values_mismatch"):
+            verifier._verify_visible_metrics(forged, proposal)
+    for path, value in (
+        (("weather", "mean"), 0.2),
+        (("preservation", "rate"), 0.75),
+        (("edit_cost", "weighted"), 6.0),
+        (("edit_cost", "change_count"), 3),
+    ):
+        forged_proposal = copy.deepcopy(proposal)
+        forged_proposal["repair"]["plan_assessment"][path[0]][path[1]] = value
+        with pytest.raises(verifier.LiveE2E1VerificationError, match="metrics_assessment_invalid"):
+            verifier._verify_visible_metrics(snapshot, forged_proposal)
+    forged_proposal = copy.deepcopy(proposal)
+    forged_proposal["repair"]["plan_assessment"]["plan_id"] = "parent"
+    with pytest.raises(verifier.LiveE2E1VerificationError, match="metrics_identity_mismatch"):
+        verifier._verify_visible_metrics(snapshot, forged_proposal)
+
+
 def test_independent_geometry_digest_ignores_key_order_but_preserves_coordinates() -> None:
     first = {
         "validated_legs": {
